@@ -336,3 +336,43 @@ def small_surface_ensemble(small_bulk_ensemble, tmp_path_factory):
         "bulk_root": small_bulk_ensemble["root"],
         "result": result,
     }
+
+
+@pytest.fixture(scope="session")
+def small_campaign_plan(small_bulk_ensemble, small_surface_ensemble, tmp_path_factory):
+    """A complete campaign plan over the small PR3/PR4 test ensembles.
+
+    Never loads a model, never touches a GPU, and never opens the curated
+    experiment table.
+    """
+    from presage.campaign import store
+    from presage.campaign.config import load_campaign_config
+    from tests.campaign_helpers import plan_from_ensembles, write_small_campaign_config
+
+    base = tmp_path_factory.mktemp("campaign_plan")
+    config_path = write_small_campaign_config(base)
+    config = load_campaign_config(config_path)
+    plan = plan_from_ensembles(
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        config=config,
+    )
+    root = base / "campaign"
+    manifest = store.write_campaign_plan(
+        root=root,
+        plan=plan,
+        config=config,
+        config_path=config_path,
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        force=True,
+    )
+    return {
+        "root": root,
+        "plan": plan,
+        "config": config,
+        "config_path": config_path,
+        "manifest": manifest,
+        "bulk_root": small_bulk_ensemble["root"],
+        "surface_root": small_surface_ensemble["root"],
+    }

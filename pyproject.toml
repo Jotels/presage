@@ -6,7 +6,7 @@ readme = "README.md"
 authors = [
     { name = "jels", email = "jels@dtu.dk" }
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11,<3.12"
 dependencies = [
     "ase>=3.29.0",
     "fairchem-core>=2.22.0",
@@ -96,6 +96,10 @@ module = [
     "presage.ensemble.surface.sites",
     "presage.ensemble.surface.validate",
     "presage.ensemble.surface.water",
+    "presage.campaign.materialize",
+    "presage.campaign.md",
+    "presage.campaign.neb",
+    "presage.campaign.runner",
 ]
 disallow_untyped_calls = false
 

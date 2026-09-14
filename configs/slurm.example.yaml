@@ -1,0 +1,163 @@
+# PRESAGE Slurm execution profile -- EXAMPLE / TEMPLATE.
+#
+# Copy to configs/slurm.local.yaml and fill in your cluster's values:
+#
+#     cp configs/slurm.example.yaml configs/slurm.local.yaml
+#
+# configs/slurm.local.yaml is gitignored. Never commit an account code, a
+# partition assumption, or any credential.
+#
+# NOTHING IN THIS FILE AFFECTS SCIENTIFIC IDENTITY. Partition, account,
+# QoS, GPU model, walltime, bundle size, module names and scratch paths are
+# execution provenance only: changing any of them leaves every workflow
+# node ID and every CalculationSpec calculation_id bit-for-bit unchanged.
+# The campaign audit enforces this.
+
+schema_version: 1
+
+# Free-form label for this cluster profile, recorded as execution
+# provenance in rendered scripts.
+profile_name: example-gpu-cluster
+
+# --- Cluster identity (REQUIRED: replace all of these) -------------------
+# PRESAGE deliberately ships no real partition/account. Rendering fails
+# loudly if a required field is still null.
+cluster:
+  partition: null        # REQUIRED, e.g. "gpu"
+  account: null          # REQUIRED on most clusters, else set to "" to skip
+  qos: null              # OPTIONAL
+  constraint: null       # OPTIONAL, e.g. a GPU-model feature name
+  reservation: null      # OPTIONAL
+  # GPU request string passed to --gres, e.g. "gpu:1" or "gpu:a100:1".
+  # PRESAGE never assumes a GPU model.
+  gres: "gpu:1"
+  # Extra raw #SBATCH lines, rendered verbatim. Use for anything this
+  # schema does not model.
+  extra_sbatch_lines: []
+
+# --- Environment setup ----------------------------------------------------
+# Rendered verbatim into the batch script before the PRESAGE command runs.
+# Module names and CUDA versions are cluster-specific and are never
+# hard-coded by PRESAGE.
+environment:
+  modules: []            # e.g. ["cuda/12.4", "python/3.11"]
+  pre_commands: []       # e.g. ["source /path/to/venv/bin/activate"]
+  # Compute nodes are assumed to have NO Internet access. The gated
+  # uma-s-1p2p1 checkpoint must already be cached in a shared filesystem by
+  # `presage campaign preflight --mode login` on a login node.
+  # Tokens are NEVER stored here and never printed.
+  env:
+    HF_HOME: null            # e.g. "/shared/project/hf"
+    HF_HUB_CACHE: null       # e.g. "/shared/project/hf/hub"
+    TORCH_HOME: null         # e.g. "/shared/project/torch"
+    HF_HUB_OFFLINE: "1"
+    TOKENIZERS_PARALLELISM: "false"
+  # Working directory for the rendered scripts; null means "wherever
+  # sbatch was invoked from".
+  working_directory: null
+  # The uv/python entrypoint used inside the batch script.
+  presage_command: "uv run presage"
+
+# --- Job arrays -----------------------------------------------------------
+# One array task == one GPU worker process == one UMA predictor. PRESAGE
+# never shares a predictor across threads and never runs concurrent
+# inference inside one process.
+arrays:
+  # Slurm's %N concurrency limit appended to --array. null means unlimited.
+  max_concurrent_tasks: 8
+  # Ordinary (single-point / relaxation) nodes bundled into ONE array task,
+  # executed strictly sequentially so the loaded predictor is reused.
+  # Bundle size is pure execution policy: changing it cannot change a node
+  # ID or a scientific result.
+  bundle_size:
+    cpu_materialize: 64
+    omat_small_relax: 8
+    omat_bulk_large: 4
+    oc25_surface_small: 6
+    oc25_interface_medium: 4
+    oc25_interface_large: 2
+  # MD and NEB are one workflow per array element.
+  one_workflow_per_task: [omat_md, oc25_neb]
+
+# --- Per-resource-class requests -----------------------------------------
+# `walltime` is HH:MM:SS. These are requests only; they never enter node
+# identity. Tune freely after the first benchmark.
+resource_classes:
+  cpu_materialize:
+    gpu: false
+    cpus_per_task: 4
+    memory: "16G"
+    walltime: "02:00:00"
+  omat_small_relax:
+    gpu: true
+    cpus_per_task: 8
+    memory: "32G"
+    walltime: "04:00:00"
+  omat_bulk_large:
+    gpu: true
+    cpus_per_task: 8
+    memory: "48G"
+    walltime: "06:00:00"
+  omat_md:
+    gpu: true
+    cpus_per_task: 8
+    memory: "32G"
+    walltime: "12:00:00"
+  oc25_surface_small:
+    gpu: true
+    cpus_per_task: 8
+    memory: "32G"
+    walltime: "06:00:00"
+  oc25_interface_medium:
+    gpu: true
+    cpus_per_task: 8
+    memory: "48G"
+    walltime: "08:00:00"
+  oc25_interface_large:
+    gpu: true
+    cpus_per_task: 8
+    memory: "64G"
+    walltime: "12:00:00"
+  oc25_neb:
+    gpu: true
+    cpus_per_task: 8
+    memory: "64G"
+    walltime: "12:00:00"
+
+# --- Preemption / requeue -------------------------------------------------
+# Slurm re-runs a requeued batch script FROM THE BEGINNING. PRESAGE's
+# campaign resume logic skips completed nodes and continues resumable MD /
+# NEB workflows from their last checkpoint, so requeue is safe.
+preemption:
+  requeue: true
+  # Slurm sends this signal to the batch shell (the B: prefix) N seconds
+  # before the walltime kill, so the worker can checkpoint MD/NEB, stop
+  # cleanly, and leave NO completion marker behind.
+  signal: USR1
+  signal_seconds_before_end: 180
+  # The rendered script traps the signal and forwards it to the worker PID.
+  forward_signal_to_worker: true
+
+# --- Logs -----------------------------------------------------------------
+# %A = array job ID, %a = array task ID. Logs are runtime artifacts and are
+# never source-controlled.
+logs:
+  directory: "slurm_logs"
+  stdout_pattern: "{stage}_{resource_class}_%A_%a.out"
+  stderr_pattern: "{stage}_{resource_class}_%A_%a.err"
+
+# --- Runtime output roots -------------------------------------------------
+# Where production results, checkpoints and telemetry are written on the
+# cluster. These are NOT the source-controlled plan directory.
+runtime:
+  results_root: "runtime/production_v1/results"
+  scratch_root: null     # OPTIONAL node-local scratch, e.g. "$TMPDIR"
+
+# --- Telemetry override ---------------------------------------------------
+# Overrides the campaign config's telemetry block for this cluster only.
+# Offline by default: compute nodes may have no Internet. Sync later from a
+# login node with `wandb sync <dir>`. Never put an API key here.
+telemetry:
+  wandb:
+    mode: offline
+    directory: "runtime/production_v1/wandb"

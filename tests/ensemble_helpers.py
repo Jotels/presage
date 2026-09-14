@@ -31,8 +31,11 @@ def small_config_dict(**overrides: Any) -> dict[str, Any]:
     raw = yaml.safe_load(PRODUCTION_CONFIG_PATH.read_text())
     raw["sqs"].update(
         {
-            "fcc_x_Mo": [0.25],
-            "bcc_x_Mo": [0.50],
+            # Both compositions the small surface fixture builds slabs at,
+            # so a campaign plan over these ensembles has a relaxed bulk
+            # source for every production lattice parameter it needs.
+            "fcc_x_Mo": [0.25, 0.50],
+            "bcc_x_Mo": [0.25, 0.50],
             "n_atoms": 8,
             "replicates": 2,
             "n_steps": 20,
