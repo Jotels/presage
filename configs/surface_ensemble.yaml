@@ -1,0 +1,305 @@
+# PRESAGE Ni-Mo surface / interface hypothesis definition (PR4).
+#
+# This file holds the SCIENTIFIC decisions behind the surface, segregation,
+# defect, adsorbate and explicit-water hypothesis layer, so they are
+# reviewable as data rather than buried in code.
+#
+# Nothing here is informed by, derived from, or optimized against any HER
+# performance outcome. PR4 never opens the curated experiment table at all.
+# See docs/surface_interface_contract.md.
+
+schema_version: 1
+
+# Master seed for all deterministic SHA256-derived sub-seeds.
+project_seed: 42
+
+# --- Task routing (load-bearing contract) --------------------------------
+# OMat is the PR3 inorganic-bulk task. OC25 is the UMA task for
+# electrocatalytic / solid-liquid interfaces and is the ONLY task PR4
+# structures route to. OMat and OC25 are different levels of theory, so no
+# energy difference may ever subtract an OMat energy from an OC25 energy.
+task_routing:
+  primary_surface_task: oc25
+  task_reason: >-
+    OC25 is the UMA task trained on electrocatalytic interfaces and
+    explicit solid-liquid environments (RPBE+D3, VASP, dipole
+    corrections). Every PR4 clean slab, segregation variant, stepped
+    surface, vacancy, adsorbate, oxygen-covered surface and explicit-water
+    interface is a catalysis/interface structure and therefore routes to
+    oc25.
+  cross_task_energy_differences_allowed: false
+  bulk_reference_policy: >-
+    A surface energy that needs a bulk chemical-potential reference must
+    use a MATCHING oc25 bulk reference calculation scheduled in PR5, never
+    the existing PR3 OMat bulk energies.
+
+# --- Production materialization ------------------------------------------
+# PR3 bulk alloy cells have not yet received production OMat relaxations,
+# so every PR4 slab here is a deterministic PREVIEW geometry.
+production:
+  preview_geometry: true
+  preview_lattice_source: >-
+    PR3 atomic-volume interpolation (configs/bulk_ensemble.yaml elemental
+    lattice constants); NOT a relaxed lattice constant.
+  production_materialization_stage: >-
+    OMat bulk relaxation -> extract relaxed volume-per-atom / relaxed
+    ordered parent -> rematerialize this same frozen surface recipe ->
+    oc25 surface/interface calculation. Frozen in PR5.
+  disordered_parent_policy: >-
+    Orientation-controlled slab built from the KNOWN PARENT LATTICE at the
+    PR3 interpolated lattice constant for this composition. Miller planes
+    are never cut from the 40-atom PR3 SQS supercell, whose supercell basis
+    has a nontrivial orientation and whose supercell Miller indices are not
+    clean parent-lattice facets.
+  ordered_parent_policy: >-
+    Built from the exact PR3 ordered parent PortableStructure; production
+    rematerializes from the relaxed ordered parent.
+
+# --- Disordered FCC backbone ---------------------------------------------
+disordered_fcc:
+  x_Mo: [0.00, 0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+  facets:
+    - [1, 1, 1]
+    - [1, 0, 0]
+    - [1, 1, 0]
+  size: [4, 4, 5]
+  vacuum_A: 15.0
+  replicates: 2
+  expected_metal_atoms: 80
+  # Segregation variants are concentrated on the Ni-rich close-packed
+  # facet rather than exploded across every facet.
+  segregation_facet: [1, 1, 1]
+  segregation_states: [ni_rich_top, mo_rich_top, mo_rich_subsurface]
+  segregation_min_x_Mo: 0.05
+
+# --- Disordered BCC backbone ---------------------------------------------
+disordered_bcc:
+  x_Mo: [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50, 1.00]
+  facets:
+    - [1, 1, 0]
+    - [1, 0, 0]
+  size: [4, 4, 5]
+  vacuum_A: 15.0
+  replicates: 2
+  expected_metal_atoms: 80
+  segregation_facet: [1, 1, 0]
+  segregation_states: [ni_rich_top, mo_rich_top, mo_rich_subsurface]
+  # Pure bcc Mo is an elemental reference surface with no Ni to segregate.
+  segregation_max_x_Mo: 0.50
+
+# --- Stepped surfaces ------------------------------------------------------
+stepped:
+  facet: [2, 1, 1]
+  lattice_family: fcc
+  x_Mo: [0.10, 0.20, 0.30, 0.40]
+  # ASE fcc211 requires the first size dimension to be divisible by 3.
+  size: [3, 4, 5]
+  vacuum_A: 15.0
+  expected_metal_atoms: 60
+  states: [bulk_like, mo_rich_top]
+
+# --- Ordered Ni3Mo / Ni4Mo surfaces ---------------------------------------
+ordered:
+  min_slab_size_A: 10.0
+  min_vacuum_size_A: 15.0
+  center_slab: true
+  min_in_plane_length_A: 8.5
+  max_clean_slab_atoms: 180
+  max_terminations_per_facet: 2
+  require_stoichiometric: true
+  phases:
+    - name: Ni3Mo
+      expected_reduced_formula: Ni3Mo
+      facets:
+        - [1, 0, 1]
+        - [1, 0, 0]
+        - [0, 1, 0]
+        - [0, 0, 1]
+        - [1, 1, 1]
+    - name: Ni4Mo
+      expected_reduced_formula: Ni4Mo
+      facets:
+        - [0, 0, 1]
+        - [1, 0, 0]
+        - [1, 1, 0]
+        - [1, 0, 1]
+        - [1, 1, 1]
+  # Surface Ni/Mo swap variants only on these designated facets, on the
+  # first native stoichiometric termination.
+  swap_variant_facets:
+    - {phase: Ni3Mo, miller: [1, 0, 1]}
+    - {phase: Ni3Mo, miller: [1, 1, 1]}
+    - {phase: Ni4Mo, miller: [0, 0, 1]}
+    - {phase: Ni4Mo, miller: [1, 1, 0]}
+  swap_variant_states: [mo_surface_enriched_swap, ni_surface_enriched_swap]
+
+# --- Constraints -----------------------------------------------------------
+constraints:
+  # Exactly ONE consolidated ASE FixAtoms per slab. PR2 exact structure
+  # identity does not preserve multiple separate FixAtoms objects as
+  # distinct objects on round-trip.
+  disordered_fixed_layer_count: 2
+  # Ordered pymatgen slabs have far finer z-layering (16-32 thin levels)
+  # than the 5-layer ASE slabs, so their fixed substrate is defined by
+  # thickness (~2 close-packed interlayer spacings); the equivalent
+  # detected layer count is recorded per structure.
+  ordered_fixed_thickness_A: 4.0
+  # Seed-anchored (non-chaining) z-clustering tolerance for layer detection.
+  layer_tolerance_A: 0.4
+
+# --- Substitutional layout -------------------------------------------------
+substitution:
+  # Mo is distributed as evenly as integer arithmetic permits across the
+  # metal layers; within a layer, positions are chosen by a deterministic
+  # farthest-point (spacing-aware) rule rather than clustering.
+  layer_balance: even
+  within_layer_rule: farthest_point
+  replicate_offset_rule: deterministic_lateral_rotation
+
+# --- Surface vacancy defects -----------------------------------------------
+defects:
+  states: [surface_vacancy_Ni, surface_vacancy_Mo]
+  disordered_parents:
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: bulk_like, replicate: 0}
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.30, state: bulk_like, replicate: 0}
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.40, state: bulk_like, replicate: 0}
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: mo_rich_top, replicate: 0}
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.30, state: mo_rich_top, replicate: 0}
+    - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.40, state: mo_rich_top, replicate: 0}
+  ordered_parents:
+    - {phase: Ni3Mo, miller: [1, 0, 1]}
+    - {phase: Ni3Mo, miller: [1, 1, 1]}
+    - {phase: Ni4Mo, miller: [0, 0, 1]}
+    - {phase: Ni4Mo, miller: [1, 1, 0]}
+
+# --- Catalytic core --------------------------------------------------------
+# Adsorbates are NOT applied to every dry slab; only to this curated core.
+catalytic_core:
+  disordered:
+    - {lattice: fcc, miller: [1, 1, 1], state: bulk_like, replicate: 0,
+       x_Mo: [0.00, 0.10, 0.20, 0.30, 0.40, 0.50]}
+    - {lattice: fcc, miller: [1, 1, 1], state: mo_rich_top, replicate: 0,
+       x_Mo: [0.20, 0.30, 0.40]}
+    - {lattice: fcc, miller: [1, 0, 0], state: bulk_like, replicate: 0,
+       x_Mo: [0.20, 0.30]}
+  ordered:
+    - {phase: Ni3Mo, miller: [1, 0, 1]}
+    - {phase: Ni3Mo, miller: [1, 1, 1]}
+    - {phase: Ni4Mo, miller: [0, 0, 1]}
+    - {phase: Ni4Mo, miller: [1, 1, 0]}
+
+# --- Adsorption site catalog -----------------------------------------------
+adsorption_sites:
+  # pymatgen AdsorbateSiteFinder public API.
+  finder_distance_A: 2.0
+  site_positions: [ontop, bridge, hollow]
+  symm_reduce: 0.01
+  near_reduce: 0.01
+  no_obtuse_hollow: true
+  # Full 3D radius within which a surface metal atom counts as coordinating
+  # a site (a site sits ~2 A above its ensemble, so an in-plane-only cutoff
+  # would report an ontop site as 3-coordinated).
+  neighbour_radius_A: 2.8
+  # Metal atoms within this depth of the topmost metal atom are treated as
+  # the chemically exposed surface. Finely layered ordered slabs split the
+  # exposed surface across several thin z-levels.
+  surface_z_window_A: 1.5
+  max_classes_per_surface: 8
+  # Deterministic preference order when several classes compete for a slot.
+  class_priority:
+    - ontop_Mo
+    - ontop_Ni
+    - bridge_NiMo
+    - hollow_Ni2Mo
+    - hollow_NiMo2
+    - bridge_MoMo
+    - hollow_Mo3
+    - bridge_NiNi
+    - hollow_Ni3
+
+# --- Adsorbates ------------------------------------------------------------
+adsorbates:
+  # Initial anchor heights above the coordinating surface site. Geometry
+  # heuristics only; oc25 relaxation determines real geometry.
+  anchor_height_A:
+    H: 1.5
+    O: 1.8
+    OH: 1.8
+    H2O: 2.2
+  oh_bond_length_A: 0.97
+  # Tilt of the O-H bond away from the surface normal (degrees).
+  oh_tilt_deg: 20.0
+  water_oh_bond_length_A: 0.96
+  water_hoh_angle_deg: 104.5
+  # Water O points at the surface; H atoms are tilted up and away.
+  water_tilt_deg: 40.0
+  site_plan:
+    H: [ontop_Ni, ontop_Mo, bridge_NiMo, hollow]
+    OH: [ontop_Ni, ontop_Mo, bridge_mixed]
+    O: [hollow_Mo_containing, bridge_mixed, hollow_any]
+  max_H_sites: 4
+  max_OH_sites: 2
+  max_O_sites: 1
+
+# --- Volmer water-dissociation pairs ---------------------------------------
+volmer:
+  states: [volmer_initial, volmer_final]
+  # Prefer a Mo-containing site for the water/OH and an adjacent
+  # Ni-containing site for the dissociated H.
+  prefer_mo_site_for_water: true
+  h_partner_min_separation_A: 2.8
+  h_partner_max_separation_A: 5.5
+
+# --- Oxygen coverage -------------------------------------------------------
+# Adsorbed O can reverse Mo segregation and stabilize surface Mo, so clean
+# and O-covered states are kept as SEPARATE hypotheses; Mo atoms are never
+# moved in response to O during generation.
+oxygen_coverage:
+  states:
+    low: 0.0625
+    high: 0.25
+  min_oxygen_atoms: 1
+  greedy_min_separation_A: 3.0
+  parents:
+    disordered:
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: bulk_like, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.30, state: bulk_like, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: mo_rich_top, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.30, state: mo_rich_top, replicate: 0}
+    ordered:
+      - {phase: Ni3Mo, miller: [1, 1, 1]}
+
+# --- Explicit-water interfaces ---------------------------------------------
+explicit_water:
+  target_density_g_cm3: 1.0
+  solvent_thickness_A: 6.0
+  lower_offset_above_metal_A: 2.3
+  min_vacuum_above_solvent_A: 8.0
+  min_water_oxygen_separation_A: 2.7
+  min_water_metal_separation_A: 2.2
+  max_attempts_per_molecule: 4000
+  max_restarts: 24
+  states: [solvated_clean, solvated_volmer_initial, solvated_volmer_final]
+  parents:
+    disordered:
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.00, state: bulk_like, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: bulk_like, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.20, state: mo_rich_top, replicate: 0}
+      - {lattice: fcc, miller: [1, 1, 1], x_Mo: 0.30, state: bulk_like, replicate: 0}
+    ordered:
+      - {phase: Ni3Mo, miller: [1, 1, 1]}
+      - {phase: Ni3Mo, miller: [1, 0, 1]}
+
+# --- Sanity thresholds -----------------------------------------------------
+# Bonded O-H distances are intentionally ~1 A, so a single naive global
+# minimum-distance floor would be wrong. Each contact class has its own.
+sanity:
+  min_metal_metal_A: 1.80
+  min_adsorbate_metal_A: 1.20
+  min_nonbonded_A: 1.60
+  water_OH_bond_min_A: 0.85
+  water_OH_bond_max_A: 1.15
+  min_vacuum_A: 8.0
+  max_atoms_per_structure: 400
+  allowed_metal_species: [Ni, Mo]
+  allowed_interface_species: [Ni, Mo, H, O]

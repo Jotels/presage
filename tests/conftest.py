@@ -303,3 +303,36 @@ def small_bulk_ensemble(tmp_path_factory):
         "result": result,
         "experiments_path": experiments,
     }
+
+
+@pytest.fixture(scope="session")
+def small_surface_ensemble(small_bulk_ensemble, tmp_path_factory):
+    """A tiny but complete generated surface/interface ensemble.
+
+    Built on the small bulk ensemble, at slab sizes far below production so
+    the suite never runs production-scale generation.
+    """
+    from presage.ensemble.surface.generator import generate_surface_ensemble
+    from tests.ensemble_helpers import PRODUCTION_CONFIG_PATH as BULK_CONFIG_PATH
+    from tests.surface_helpers import small_surface_config, write_small_surface_config
+
+    base = tmp_path_factory.mktemp("surface_ensemble")
+    config_path = write_small_surface_config(base)
+    config = small_surface_config(base)
+    root = base / "surface"
+    result = generate_surface_ensemble(
+        bulk_root=small_bulk_ensemble["root"],
+        output_root=root,
+        config=config,
+        bulk_config=small_bulk_ensemble["config"],
+        config_path=config_path,
+        bulk_config_path=BULK_CONFIG_PATH,
+        force=True,
+    )
+    return {
+        "root": root,
+        "config": config,
+        "config_path": config_path,
+        "bulk_root": small_bulk_ensemble["root"],
+        "result": result,
+    }
