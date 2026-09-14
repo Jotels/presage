@@ -62,21 +62,31 @@ module = [
     "pyarrow.*",
     "yaml.*",
     "fairchem.*",
+    "icet.*",
 ]
 ignore_missing_imports = true
 
-# ASE and fairchem-core ship without type stubs / a py.typed marker. Their
-# public APIs are otherwise straightforward (Atoms, Calculator, optimizers,
-# MLIPPredictUnit); rather than littering call sites across the codebase
-# with per-line `# type: ignore[no-untyped-call]`, the small set of modules
-# that directly call into these libraries is exempted from
-# `disallow_untyped_calls` here. Everything else in `presage` stays strict.
+# ASE, fairchem-core, and icet ship without type stubs / a py.typed marker.
+# Their public APIs are otherwise straightforward (Atoms, Calculator,
+# optimizers, MLIPPredictUnit, ClusterSpace); rather than littering call
+# sites across the codebase with per-line `# type: ignore[no-untyped-call]`,
+# the set of modules that directly call into these libraries is exempted
+# from `disallow_untyped_calls` here. Everything else in `presage` stays
+# strict.
 [[tool.mypy.overrides]]
 module = [
     "presage.structures.model",
     "presage.calc.engine",
     "presage.uma.smoke",
     "presage.uma.cli",
+    "presage.ensemble.distortions",
+    "presage.ensemble.elemental",
+    "presage.ensemble.generator",
+    "presage.ensemble.melt",
+    "presage.ensemble.ordered",
+    "presage.ensemble.sqs",
+    "presage.ensemble.store",
+    "presage.ensemble.validate",
 ]
 disallow_untyped_calls = false
 
@@ -84,4 +94,9 @@ disallow_untyped_calls = false
 testpaths = ["tests"]
 markers = [
     "uma_integration: opt-in test that loads the real gated UMA checkpoint; requires PRESAGE_RUN_UMA_INTEGRATION=1.",
+]
+filterwarnings = [
+    # Third-party noise: pymatgen's symmetry calls trigger a spglib
+    # deprecation warning that PRESAGE cannot act on.
+    "ignore:Set OLD_ERROR_HANDLING to false:DeprecationWarning:spglib.*",
 ]

@@ -1,0 +1,13 @@
+composition_hypothesis_id,schema_version,x_Mo,x_Ni,support_tier,is_deposit_candidate,is_elemental_reference,rationale
+comp_db1fdba72a14,1,0.0,1.0,primary,True,True,limiting deposited-film hypothesis and elemental reference endpoint
+comp_c255fb63958b,1,0.05,0.95,primary,True,False,global_support_no_measured_solid_composition
+comp_fdd12af04b68,1,0.1,0.9,primary,True,False,global_support_no_measured_solid_composition
+comp_20d1cede2766,1,0.15,0.85,primary,True,False,global_support_no_measured_solid_composition
+comp_c34d6c3cae89,1,0.2,0.8,primary,True,False,global_support_no_measured_solid_composition
+comp_b032c9954a23,1,0.25,0.75,primary,True,False,global_support_no_measured_solid_composition
+comp_f377a3261dd7,1,0.3,0.7,primary,True,False,global_support_no_measured_solid_composition
+comp_893a08b3f5d3,1,0.35,0.65,primary,True,False,global_support_no_measured_solid_composition
+comp_be7cdbde4d42,1,0.4,0.6,extended,True,False,global_support_no_measured_solid_composition
+comp_1183a181ce75,1,0.45,0.55,extended,True,False,global_support_no_measured_solid_composition
+comp_c9f322ef7193,1,0.5,0.5,extended,True,False,global_support_no_measured_solid_composition
+comp_790d9684364a,1,1.0,0.0,elemental_reference,False,True,elemental reference endpoint for later energy references; not a deposited-film hypothesis for aqueous Ni-Mo induced codeposition

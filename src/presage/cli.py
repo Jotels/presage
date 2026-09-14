@@ -8,6 +8,7 @@ import typer
 import yaml
 
 from presage.config import PresageConfig, load_config
+from presage.ensemble.cli import ensemble_app
 from presage.ingest.pipeline import run_legacy_ingest, write_manifest, write_outputs
 from presage.uma.cli import uma_app
 
@@ -20,6 +21,7 @@ app = typer.Typer(
     add_completion=False,
 )
 app.add_typer(uma_app, name="uma")
+app.add_typer(ensemble_app, name="ensemble")
 
 
 @app.command("config-show")

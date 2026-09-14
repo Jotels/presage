@@ -270,3 +270,36 @@ def build_full_experiment(
             dt_s=dt_s,
         )
     return exp_dir
+
+
+@pytest.fixture(scope="session")
+def small_bulk_ensemble(tmp_path_factory):
+    """A tiny but complete generated bulk ensemble, shared across tests.
+
+    Deliberately far smaller than the production ensemble: tests must never
+    run production-size SQS generation.
+    """
+    from presage.ensemble.generator import generate_bulk_ensemble
+    from tests.ensemble_helpers import small_config, write_experiments_csv
+
+    base = tmp_path_factory.mktemp("bulk_ensemble")
+    config_path = base / "bulk_ensemble_small.yaml"
+    config = small_config(base)
+    experiments = write_experiments_csv(
+        base, ["S1_aaa0001", "S2_bbb0002", "S3_ccc0003"]
+    )
+    root = base / "bulk"
+    result = generate_bulk_ensemble(
+        experiments_path=experiments,
+        output_root=root,
+        config=config,
+        config_path=config_path if config_path.is_file() else None,
+        force=True,
+    )
+    return {
+        "root": root,
+        "config": config,
+        "config_path": config_path,
+        "result": result,
+        "experiments_path": experiments,
+    }

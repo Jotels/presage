@@ -1,0 +1,166 @@
+# PRESAGE bulk Ni-Mo structure-ensemble definition (PR3).
+#
+# This file holds the SCIENTIFIC decisions behind the bulk hypothesis
+# ensemble so they are reviewable as data rather than buried in code.
+#
+# Nothing here is informed by, derived from, or optimized against any HER
+# performance outcome. No CatBot experiment has a measured deposited solid
+# composition, so the composition grid below is a deliberately broad
+# SUPPORT -- not a prior, not a posterior, and not a claim about the films.
+# See docs/bulk_ensemble_contract.md.
+
+schema_version: 1
+
+# Master seed for all deterministic SHA256-derived sub-seeds.
+project_seed: 42
+
+# Documented STARTING geometries only. UMA cell relaxation may adjust
+# them later. They also anchor the atomic-volume interpolation used to
+# initialize alloy starting cells.
+elemental:
+  ni:
+    symbol: Ni
+    lattice: fcc
+    a_A: 3.52
+  mo:
+    symbol: Mo
+    lattice: bcc
+    a_A: 3.147
+
+composition_support:
+  # Deposited-film candidate support points (Mo atomic fraction).
+  x_mo_grid:
+    - 0.00
+    - 0.05
+    - 0.10
+    - 0.15
+    - 0.20
+    - 0.25
+    - 0.30
+    - 0.35
+    - 0.40
+    - 0.45
+    - 0.50
+  # x_Mo <= this is tier "primary"; above it (through
+  # deposit_candidate_max_x_Mo) is tier "extended".
+  primary_max_x_Mo: 0.35
+  deposit_candidate_max_x_Mo: 0.50
+  # Pure-element endpoints needed for later energy references. x_Mo = 0.00
+  # is BOTH a plausible limiting deposited-film hypothesis and the
+  # elemental Ni reference; x_Mo = 1.00 is a reference ONLY -- pure bcc Mo
+  # is not a plausible product of this aqueous induced-codeposition
+  # experiment and is excluded from experiment composition support.
+  elemental_reference_x_Mo:
+    - 0.00
+    - 1.00
+  rationale: global_support_no_measured_solid_composition
+
+sqs:
+  # Substitutionally disordered solid solutions on each parent lattice.
+  fcc_x_Mo: [0.05, 0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+  bcc_x_Mo: [0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50]
+  # 40 atoms: every 5 at.% increment is exactly representable, while the
+  # cell stays modest enough for production UMA calculations.
+  n_atoms: 40
+  replicates: 2
+  pair_cutoff_A: 5.0
+  triplet_cutoff_A: 3.5
+  n_steps: 30000
+  include_smaller_cells: false
+
+# Known equilibrium ordered Ni-Mo phases, recovered from the locally
+# packaged pymatgen AFLOW prototype library. Coordinates are never
+# invented: a phase that cannot be recovered becomes an explicit issue.
+ordered_phases:
+  - name: Ni4Mo
+    aflow_label: AB4_tI10_87_a_h
+    strukturbericht: D1_a
+    expected_x_Mo: 0.20
+    expected_reduced_formula: Ni4Mo
+    expected_space_group_number: 87
+    species_map: {}
+    rescale_to_interpolated_volume: false
+    note: >-
+      D1a ordered phase. The packaged AFLOW prototype is already stored
+      with Ni/Mo species, so its reference lattice and internal
+      coordinates are preserved exactly.
+  - name: Ni3Mo
+    aflow_label: A3B_oP8_59_bf_a
+    strukturbericht: D0_a
+    expected_x_Mo: 0.25
+    expected_reduced_formula: Ni3Mo
+    expected_space_group_number: 59
+    species_map:
+      Cu: Ni
+      Ti: Mo
+    rescale_to_interpolated_volume: true
+    note: >-
+      D0a ordered phase. The packaged AFLOW record stores this prototype
+      under its type-representative species (beta-Cu3Ti), so Cu->Ni and
+      Ti->Mo substitution is required. Fractional coordinates and cell
+      shape are preserved exactly; the cell is isotropically rescaled to
+      the interpolated Ni-Mo atomic volume because the stored lattice
+      parameters are those of Cu3Ti, not Ni3Mo.
+  - name: NiMo
+    aflow_label: null
+    strukturbericht: null
+    expected_x_Mo: 0.50
+    expected_reduced_formula: NiMo
+    expected_space_group_number: 19
+    species_map: {}
+    rescale_to_interpolated_volume: true
+    note: >-
+      Orthorhombic delta phase, reported with P2_12_12_1 (space group 19)
+      symmetry and a large (oP56) unit cell. It is NOT present in the
+      packaged AFLOW prototype library shipped with pymatgen, and PRESAGE
+      refuses to invent coordinates or substitute an unrelated AB
+      structure. Generation records an explicit issue instead.
+
+distortions:
+  # Applied to a representative subset of crystalline parents: the first
+  # SQS replicate of each lattice/composition, plus each ordered anchor.
+  parent_sqs_replicate_index: 0
+  include_ordered_parents: true
+  # TOTAL CELL VOLUME scales (not linear-axis scales).
+  volume_compressed: 0.94
+  volume_expanded: 1.06
+  rattle_sigma_A: 0.05
+  strain_rattle_sigma_A: 0.03
+  # Deterministic symmetric strain tensor, max |component| = 0.02.
+  strain_matrix:
+    - [0.020, 0.008, -0.006]
+    - [0.008, -0.014, 0.010]
+    - [-0.006, 0.010, 0.004]
+
+melt_quench_precursor:
+  x_Mo: [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40]
+  # 60 atoms: every 5 at.% increment is exactly representable.
+  n_atoms: 60
+  replicates: 2
+  volume_scale: 1.08
+  min_distance_A: 2.0
+  max_attempts_per_atom: 20000
+  max_restarts: 64
+  protocol_note: >-
+    Randomized, low-overlap starting configurations only. No molecular
+    dynamics is run in PR3. These are intended for a later HPC workflow:
+    mandatory pre-relaxation / energy minimization before high-temperature
+    melt MD, equilibration, controlled quench, and final relaxation. The
+    production MD protocol -- including the pre-relaxation criteria -- will
+    be frozen before HPC in PR5.
+
+sanity:
+  # Hard floor: any structure below this is an error, never written.
+  min_pair_distance_floor_A: 1.70
+  # Per-family expectations for physically sensible starting geometries.
+  family_min_pair_distance_A:
+    elemental_reference: 2.20
+    sqs: 2.20
+    ordered: 2.20
+    distorted: 2.00
+    melt_quench_precursor: 2.0
+  # Numerical slack when comparing a precursor against its packing
+  # threshold (the packing check itself is exact).
+  melt_precursor_distance_tolerance_A: 1.0e-6
+  # Slack when comparing realized vs target Mo atomic fraction.
+  composition_tolerance: 1.0e-9

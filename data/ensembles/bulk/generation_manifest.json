@@ -1,0 +1,66 @@
+{
+  "composition_weighting_status": "unweighted",
+  "config_path": "configs/bulk_ensemble.yaml",
+  "config_schema_version": 1,
+  "config_sha256": "02a01d2bb79ad236412cdb58af41f87ea8bf405bc5903e5989e74841f2990c73",
+  "experiments_input_columns_read": [
+    "presage_experiment_id"
+  ],
+  "experiments_input_path": "data/processed/legacy_experiments.parquet",
+  "experiments_input_sha256": "da53590bb1acd29a0db8153aaa0dc6578695b1541a5ed196b66e7f8a284526db",
+  "generated_at": "2026-09-14T12:13:31.375632+00:00",
+  "generation_schema_version": 1,
+  "issues_by_code": {
+    "ordered_phase_prototype_unavailable": 1
+  },
+  "n_composition_hypotheses": 12,
+  "n_deposit_candidate_compositions": 11,
+  "n_experiment_composition_links": 2035,
+  "n_experiments": 185,
+  "n_issues": 1,
+  "n_structures": 128,
+  "no_her_performance_labels_used": true,
+  "output_sha256": {
+    "composition_hypotheses.csv": "9bc931c14a197e738351ece4504db26c3414a90426d875fe2e77629b7fad2537",
+    "composition_hypotheses.parquet": "caf7b49ccf90f4733b288355911ca05f3e28815c1ca50db021a7c71bf1f7e15d",
+    "experiment_composition_support.csv": "e9df83d0baff77674a87f7d10502a2c8e40f23509737fc8977a41456aa7f9438",
+    "experiment_composition_support.parquet": "ef95d09119a7bcb594d5ee96920365e77855082e1e677cdb1cee93440e144f11",
+    "generation_issues.csv": "d0cd98ec8106f856030571c1cdcb326cf5e4b58aafa23106980f02b633c3f5ca",
+    "structures.csv": "e84b73fb85de5b7dd9f1b158e08967638b75799697a94aff0a7fd7f8ceaebeb2",
+    "structures.parquet": "f6e22501f45a5607d7381f283dc91b3c2804096b8bfe2c999384ccf32393f1b6"
+  },
+  "package_versions": {
+    "ase": "3.29.0",
+    "icet": "4.0",
+    "numpy": "2.4.6",
+    "pandas": "3.0.5",
+    "presage": "0.1.0",
+    "pymatgen": "2026.5.4",
+    "pymatgen-core": "2026.8.30",
+    "python": "3.11.15"
+  },
+  "project_seed": 42,
+  "structures_by_family": {
+    "distorted": 76,
+    "elemental_reference": 2,
+    "melt_quench_precursor": 14,
+    "ordered": 2,
+    "sqs": 34
+  },
+  "structures_by_target_x_Mo": {
+    "0.00": 1,
+    "0.05": 6,
+    "0.10": 8,
+    "0.15": 8,
+    "0.20": 19,
+    "0.25": 19,
+    "0.30": 14,
+    "0.35": 14,
+    "0.40": 14,
+    "0.45": 12,
+    "0.50": 12,
+    "1.00": 1
+  },
+  "structures_dir": "structures",
+  "uma_calculations_performed": false
+}
