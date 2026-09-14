@@ -24,6 +24,13 @@ This repository currently implements:
   anchors recovered from the packaged AFLOW prototype library, controlled
   distorted variants, melt-quench precursors, and a `presage ensemble ...`
   CLI with an independent integrity audit.
+- A Ni-Mo surface, segregation, defect, adsorbate and explicit-water
+  interface hypothesis layer: orientation-controlled disordered slabs,
+  ordered-phase terminations, stepped surfaces, surface vacancies, an
+  alloy-aware adsorption-site catalog, H/OH/O/H2O states, Volmer
+  water-dissociation pairs, oxygen coverages, explicit-water interface
+  precursors, and a matching `presage ensemble ...-surface` CLI with its
+  own independent audit.
 
 **UMA model access requires gated Hugging Face authentication**, done by
 the user, separately from PRESAGE:
@@ -35,12 +42,14 @@ uv run hf auth login
 PRESAGE never reads, stores, or prints your Hugging Face token; it never
 appears in any file this project writes.
 
-Surfaces, defects, adsorbates, descriptors, formation energies, energy
-above hull, and the physics-informed PRESAGE score itself are future work,
-built on top of the execution contract in
-`docs/uma_execution_contract.md` and the bulk hypotheses in
-`docs/bulk_ensemble_contract.md`. **No UMA production calculation has been
-run over the bulk ensemble yet** -- PR3 generates structures only.
+Descriptors, adsorption and formation energies, energy above hull,
+reaction barriers, and the physics-informed PRESAGE score itself are
+future work, built on top of the execution contract in
+`docs/uma_execution_contract.md`, the bulk hypotheses in
+`docs/bulk_ensemble_contract.md`, and the surface/interface hypotheses in
+`docs/surface_interface_contract.md`. **No UMA production calculation has
+been run over either ensemble yet** -- PR3 and PR4 generate structures
+only.
 
 ## Setup
 
@@ -201,6 +210,61 @@ atomic fractions (0.00-0.50 in 5 at.% steps), plus a pure-Mo elemental
 reference endpoint that is excluded from experiment support.
 Recipe-conditioned weighting is deliberately left to later work.
 
+## Ni-Mo surface and interface hypotheses
+
+The surface layer turns the bulk hypotheses into concrete surface,
+segregation, defect, adsorbate, and explicit-water interface candidates.
+See `docs/surface_interface_contract.md` for the scientific reasoning and
+`docs/surface_interface_manifest.md` for the contents of the generated
+ensemble.
+
+```bash
+uv run presage ensemble generate-surface \
+    --bulk-root data/ensembles/bulk \
+    --output data/ensembles/surface
+
+uv run presage ensemble audit-surface --root data/ensembles/surface
+uv run presage ensemble summary-surface --root data/ensembles/surface
+```
+
+`generate-surface` supports `--config` and `--force`, and takes roughly
+two minutes. Outputs under `data/ensembles/surface/` -- the structures
+table, the adsorption-site catalog, generation issues, the manifest, and
+one portable JSON plus EXTXYZ per structure -- **are intended to be
+source controlled**.
+
+`audit-surface` independently reloads every authoritative structure JSON
+and re-verifies structure IDs, file hashes, manifest consistency,
+constraints, per-contact-class distances, PR3 parent links, reaction-pair
+composition equality, task routing, and the anti-leakage flags. It exits
+non-zero on any integrity failure.
+
+A local UMA validation pass over deterministically chosen representative
+surfaces is available. It is **not** a production campaign, and its output
+directory is gitignored:
+
+```bash
+uv run presage ensemble uma-smoke-surface \
+    --root data/ensembles/surface \
+    --device cpu \
+    --output data/smoke/pr4-surface
+```
+
+Unrelaxed preview geometry legitimately produces large forces; pass
+`--allow-high-forces` to report them instead of failing.
+
+### Everything here is a hypothesis, and everything here is OC25
+
+No structure in this layer is claimed to be the real electrodeposited
+Ni-Mo catalyst surface. Every surface/interface structure routes to the
+**OC25** task, and **an OC25 energy may never be differenced against a
+PR3 OMat energy** -- the two tasks are trained against different DFT
+references, so such a difference is not a physical quantity. Any surface
+quantity needing a bulk reference must use a matching OC25 bulk
+calculation. The PR3 bulk cells are unrelaxed, so these slabs are
+explicitly marked `preview_geometry`; production geometry is
+rematerialized from relaxed bulk cells later.
+
 ## `catbot_legacy_data/` is read-only, local-only, and never committed
 
 `catbot_legacy_data/` contains irreplaceable legacy CatBot experiment
@@ -220,6 +284,11 @@ ECSA-derived performance, BO objective, or any other HER performance
 target -- even though the raw testing CSV containing that information is
 inventoried for provenance. See docs/catbot_legacy_semantics.md for the
 rationale.
+
+The surface/interface layer goes further: it does not open the curated
+experiment table at all. Its only inputs are the generated bulk ensemble
+and the two config files, and its manifest records
+`experiment_table_read: false`, which the audit enforces.
 
 The same separation holds for the bulk ensemble: its generator reads
 exactly one column from the curated table (`presage_experiment_id`) by

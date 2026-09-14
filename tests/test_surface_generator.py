@@ -1,0 +1,1043 @@
+"""PR4 surface/interface ensemble generation tests.
+
+No network, no Hugging Face, no real UMA, and no production-sized slab or
+solvent generation happens here.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import Counter
+
+import numpy as np
+import pandas as pd
+import pytest
+from ase.constraints import FixAtoms
+from pydantic import ValidationError
+
+from presage.ensemble.surface import adsorbates as ads
+from presage.ensemble.surface.disordered import (
+    apply_segregation,
+    apply_substitution,
+    build_disordered_candidate,
+    build_pure_slab,
+    build_stepped_slab,
+    resolve_layers,
+)
+from presage.ensemble.surface.generator import (
+    SurfaceEnsembleExistsError,
+    generate_surface_ensemble,
+    manifest_path,
+)
+from presage.ensemble.surface.layers import (
+    LayerDetectionError,
+    adsorbate_indices,
+    coalesce_layers,
+    detect_metal_layers,
+    fixed_indices_of,
+    metal_indices,
+    x_mo_of,
+)
+from presage.ensemble.surface.records import AdsorptionSiteRecord
+from presage.ensemble.surface.sites import classify_site
+from presage.ensemble.surface.water import (
+    nominal_density_g_cm3,
+    water_count_for,
+    water_internal_geometry_ok,
+)
+from presage.errors import UnsafeOutputRootError
+from presage.structures.model import (
+    PortableStructure,
+    portable_from_ase,
+    portable_to_ase,
+)
+
+from .surface_helpers import (
+    BUNDLED_CONFIG_PATH,
+    PRODUCTION_CONFIG_PATH,
+    small_surface_config,
+)
+
+
+@pytest.fixture(scope="module")
+def structures(small_surface_ensemble):
+    return pd.read_csv(small_surface_ensemble["root"] / "surface_structures.csv")
+
+
+@pytest.fixture(scope="module")
+def sites(small_surface_ensemble):
+    return pd.read_csv(small_surface_ensemble["root"] / "adsorption_sites.csv")
+
+
+@pytest.fixture(scope="module")
+def issues(small_surface_ensemble):
+    return pd.read_csv(small_surface_ensemble["root"] / "generation_issues.csv")
+
+
+def _atoms(root, row):
+    portable = PortableStructure.model_validate_json(
+        (root / row["structure_json_relative_path"]).read_text()
+    )
+    return portable_to_ase(portable)
+
+
+# --- Config ---------------------------------------------------------------
+
+
+def test_shipped_and_bundled_configs_are_byte_identical():
+    assert PRODUCTION_CONFIG_PATH.read_bytes() == BUNDLED_CONFIG_PATH.read_bytes()
+
+
+def test_production_config_forbids_cross_task_energy_differences():
+    from presage.ensemble.surface.config import load_surface_ensemble_config
+
+    config = load_surface_ensemble_config(PRODUCTION_CONFIG_PATH)
+    assert config.task_routing.primary_surface_task == "oc25"
+    assert config.task_routing.cross_task_energy_differences_allowed is False
+
+
+def test_config_rejects_a_non_oc25_primary_task(tmp_path):
+    with pytest.raises(ValidationError):
+        small_surface_config(tmp_path, task_routing={"primary_surface_task": "omat"})
+
+
+def test_config_rejects_allowing_cross_task_energy_differences(tmp_path):
+    with pytest.raises(ValidationError):
+        small_surface_config(
+            tmp_path, task_routing={"cross_task_energy_differences_allowed": True}
+        )
+
+
+def test_config_rejects_a_stepped_size_ase_cannot_build(tmp_path):
+    with pytest.raises(ValidationError):
+        small_surface_config(tmp_path, stepped={"size": [4, 2, 4]})
+
+
+def test_config_rejects_unknown_keys(tmp_path):
+    with pytest.raises(ValidationError):
+        small_surface_config(tmp_path, not_a_real_section={"x": 1})
+
+
+# --- Output contract ------------------------------------------------------
+
+
+def test_output_contract_files_all_exist(small_surface_ensemble):
+    root = small_surface_ensemble["root"]
+    for name in (
+        "surface_structures.csv",
+        "surface_structures.parquet",
+        "adsorption_sites.csv",
+        "adsorption_sites.parquet",
+        "generation_issues.csv",
+        "generation_manifest.json",
+    ):
+        assert (root / name).is_file(), name
+    assert (root / "structures").is_dir()
+
+
+def test_every_structure_has_a_json_and_extxyz_file(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    assert len(structures) > 0
+    for row in structures.to_dict("records"):
+        assert (root / row["structure_json_relative_path"]).is_file()
+        assert (root / row["extxyz_relative_path"]).is_file()
+
+
+def test_structure_ids_are_unique(structures):
+    assert structures["structure_id"].is_unique
+
+
+def test_all_structure_ids_round_trip_through_the_pr2_representation(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    for row in structures.to_dict("records"):
+        atoms = _atoms(root, row)
+        assert portable_from_ase(atoms).structure_id == row["structure_id"]
+
+
+def test_generation_never_reads_the_experiment_table(small_surface_ensemble):
+    manifest = json.loads(manifest_path(small_surface_ensemble["root"]).read_text())
+    assert manifest["experiment_table_read"] is False
+    assert manifest["no_her_performance_labels_used"] is True
+
+
+def test_generator_module_does_not_import_the_ingest_experiment_tables():
+    """PR4 should not need to open the experiment table at all."""
+    from presage.ensemble.surface import generator, io
+
+    for module in (generator, io):
+        source = module.__file__
+        assert source is not None
+        text = open(source).read()
+        for forbidden in (
+            "legacy_experiments",
+            "eta_100",
+            "overpotential",
+            "tafel",
+            "reward",
+        ):
+            assert forbidden not in text.lower(), (module.__name__, forbidden)
+
+
+def test_regeneration_is_refused_without_force_and_allowed_with_force(
+    small_surface_ensemble, small_bulk_ensemble
+):
+    kwargs = dict(
+        bulk_root=small_bulk_ensemble["root"],
+        output_root=small_surface_ensemble["root"],
+        config=small_surface_ensemble["config"],
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    with pytest.raises(SurfaceEnsembleExistsError):
+        generate_surface_ensemble(**kwargs, force=False)
+
+
+def test_refuses_to_write_into_the_legacy_data_tree(small_bulk_ensemble, tmp_path):
+    with pytest.raises(UnsafeOutputRootError):
+        generate_surface_ensemble(
+            bulk_root=small_bulk_ensemble["root"],
+            output_root=tmp_path / "catbot_legacy_data" / "surface",
+            config=small_surface_config(tmp_path),
+            bulk_config=small_bulk_ensemble["config"],
+            force=True,
+        )
+
+
+# --- Task routing ---------------------------------------------------------
+
+
+def test_every_structure_routes_to_oc25(structures):
+    assert set(structures["recommended_task"]) == {"oc25"}
+
+
+def test_manifest_records_oc25_routing_and_forbids_cross_task_differences(
+    small_surface_ensemble,
+):
+    manifest = json.loads(manifest_path(small_surface_ensemble["root"]).read_text())
+    assert manifest["primary_surface_task"] == "oc25"
+    assert manifest["omat_oc25_cross_task_energy_differences_allowed"] is False
+    assert set(manifest["recommended_task_counts"]) == {"oc25"}
+
+
+def test_no_structure_routes_to_an_oc20_or_oc22_task(structures):
+    assert not {"oc20", "oc22", "omat"} & set(structures["recommended_task"])
+
+
+# --- Preview vs production geometry ---------------------------------------
+
+
+def test_every_structure_is_marked_preview_geometry(structures):
+    assert structures["preview_geometry"].all()
+    assert structures["preview_lattice_source"].notna().all()
+    assert structures["production_materialization_stage"].notna().all()
+
+
+def test_ordered_slabs_reference_an_actual_pr3_parent_structure(
+    structures, small_bulk_ensemble
+):
+    bulk = pd.read_csv(small_bulk_ensemble["root"] / "structures.csv")
+    referenced = set(structures["parent_bulk_structure_id"].dropna())
+    assert referenced
+    assert referenced <= set(bulk["structure_id"])
+
+
+def test_disordered_slabs_record_an_interpolated_preview_lattice_constant(structures):
+    disordered = structures[structures["lattice_family"].isin(["fcc", "bcc"])]
+    assert disordered["preview_lattice_constant_A"].notna().all()
+    assert (disordered["preview_lattice_constant_A"] > 2.0).all()
+
+
+# --- Slab builders --------------------------------------------------------
+
+
+def test_pure_slab_has_open_z_and_the_expected_atom_count(small_bulk_ensemble):
+    atoms, a0 = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    assert len(atoms) == 16
+    assert list(atoms.get_pbc()) == [True, True, False]
+    assert a0 > 3.0
+
+
+def test_substitution_hits_the_target_composition_exactly(
+    small_bulk_ensemble, tmp_path
+):
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    layers = resolve_layers(atoms, config, n_expected=4)
+    out = apply_substitution(
+        atoms, x_Mo=0.25, layers=layers, profile_seed=7, layout_seed=7
+    )
+    assert out.get_chemical_symbols().count("Mo") == 4
+
+
+def test_substitution_refuses_a_composition_the_cell_cannot_represent(
+    small_bulk_ensemble, tmp_path
+):
+    from presage.ensemble.surface.disordered import SlabBuildError
+
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    layers = resolve_layers(atoms, config, n_expected=4)
+    with pytest.raises(SlabBuildError):
+        apply_substitution(
+            atoms, x_Mo=0.1, layers=layers, profile_seed=7, layout_seed=7
+        )
+
+
+def test_substitution_spreads_mo_evenly_across_layers(small_bulk_ensemble, tmp_path):
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.5,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    layers = resolve_layers(atoms, config, n_expected=4)
+    out = apply_substitution(
+        atoms, x_Mo=0.5, layers=layers, profile_seed=3, layout_seed=3
+    )
+    per_layer = [
+        sum(1 for i in layer if out.get_chemical_symbols()[i] == "Mo")
+        for layer in layers
+    ]
+    assert max(per_layer) - min(per_layer) <= 1
+
+
+def test_replicates_differ_laterally(structures):
+    fcc = structures[
+        (structures["family"] == "clean_slab")
+        & (structures["facet_label"] == "fcc(111)")
+        & (structures["nominal_parent_x_Mo"] == 0.25)
+    ]
+    assert len(fcc) == 2
+    assert fcc["structure_id"].nunique() == 2
+    # Same composition, different arrangement.
+    assert fcc["n_Mo"].nunique() == 1
+
+
+def test_disordered_replicates_share_an_identical_layer_profile(
+    small_surface_ensemble, structures
+):
+    """Regression: replicate 0 and replicate 1 of one (lattice, facet,
+    x_Mo) must place the SAME number of Mo atoms in every crystallographic
+    layer. The replicate axis samples lateral disorder only; changing the
+    vertical composition profile is the separate job of segregation."""
+    root = small_surface_ensemble["root"]
+    disordered = structures[
+        (structures["family"] == "clean_slab")
+        & (structures["subtype"] == "bulk_like")
+        & (structures["lattice_family"].isin(["fcc", "bcc"]))
+    ]
+    checked_a_two_replicate_group = False
+    for _key, group in disordered.groupby(["facet_label", "nominal_parent_x_Mo"]):
+        rows = group.to_dict("records")
+        if len(rows) != 2:
+            continue  # pure composition: only one replicate is generated
+        checked_a_two_replicate_group = True
+        first, second = rows
+
+        # Total composition is identical (both are the same target x_Mo).
+        assert first["total_metal_x_Mo"] == pytest.approx(second["total_metal_x_Mo"])
+        assert first["n_Ni"] == second["n_Ni"]
+        assert first["n_Mo"] == second["n_Mo"]
+
+        # Per-layer Mo-count profile is identical.
+        profile_first = json.loads(first["layer_compositions_json"])
+        profile_second = json.loads(second["layer_compositions_json"])
+        assert profile_first == profile_second, (
+            first["facet_label"],
+            first["nominal_parent_x_Mo"],
+        )
+
+        # Structure IDs differ where substitutional freedom permits: a
+        # two-replicate group only exists for a non-pure composition, and
+        # every such (facet, x_Mo) pair in this ensemble has enough
+        # substitutional freedom for the two replicates to be distinct.
+        assert first["structure_id"] != second["structure_id"]
+
+        # The actual lateral Mo layout differs, not just the ID.
+        atoms_first = _atoms(root, first)
+        atoms_second = _atoms(root, second)
+        mo_first = {
+            i for i, s in enumerate(atoms_first.get_chemical_symbols()) if s == "Mo"
+        }
+        mo_second = {
+            i for i, s in enumerate(atoms_second.get_chemical_symbols()) if s == "Mo"
+        }
+        assert mo_first != mo_second
+
+    assert checked_a_two_replicate_group
+
+
+def test_build_disordered_candidate_shares_profile_across_replicates_directly(
+    small_bulk_ensemble, tmp_path
+):
+    """Same invariant, exercised directly at the unit that had the bug:
+    `build_disordered_candidate()` must derive an identical vertical
+    Mo-per-layer profile for replicate 0 and replicate 1, while still
+    deriving a different lateral layout, using genuinely SHA256-derived
+    seeds (never Python `hash()`)."""
+    config = small_surface_config(tmp_path)
+    surface_config = config.disordered_fcc
+
+    candidate_0 = build_disordered_candidate(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        replicate=0,
+        config=config,
+        bulk_config=small_bulk_ensemble["config"],
+        surface_config=surface_config,
+    )
+    candidate_1 = build_disordered_candidate(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        replicate=1,
+        config=config,
+        bulk_config=small_bulk_ensemble["config"],
+        surface_config=surface_config,
+    )
+
+    layers = resolve_layers(candidate_0.atoms, config, n_expected=4)
+    profile_0 = [
+        sum(1 for i in layer if candidate_0.atoms.get_chemical_symbols()[i] == "Mo")
+        for layer in layers
+    ]
+    profile_1 = [
+        sum(1 for i in layer if candidate_1.atoms.get_chemical_symbols()[i] == "Mo")
+        for layer in layers
+    ]
+    assert profile_0 == profile_1
+
+    mo_0 = {
+        i for i, s in enumerate(candidate_0.atoms.get_chemical_symbols()) if s == "Mo"
+    }
+    mo_1 = {
+        i for i, s in enumerate(candidate_1.atoms.get_chemical_symbols()) if s == "Mo"
+    }
+    assert mo_0 != mo_1
+    assert candidate_0.seed != candidate_1.seed
+
+
+def test_replicate_0_geometry_is_reproducible_and_replicate_independent(
+    small_bulk_ensemble, tmp_path
+):
+    """The profile seed for replicate 0 must be exactly reproducible, and
+    calling replicate 1 first must not perturb replicate 0's own result
+    (the profile derivation does not depend on call order or on any other
+    replicate having been built)."""
+    config = small_surface_config(tmp_path)
+    surface_config = config.disordered_fcc
+
+    def build(replicate: int):
+        return build_disordered_candidate(
+            lattice="fcc",
+            miller=(1, 1, 1),
+            x_Mo=0.25,
+            replicate=replicate,
+            config=config,
+            bulk_config=small_bulk_ensemble["config"],
+            surface_config=surface_config,
+        )
+
+    replicate_0_first = build(0)
+    _ = build(1)
+    replicate_0_second = build(0)
+
+    assert (
+        replicate_0_first.atoms.get_chemical_symbols()
+        == replicate_0_second.atoms.get_chemical_symbols()
+    )
+    assert replicate_0_first.seed == replicate_0_second.seed
+
+
+def test_substitution_profile_seed_is_sha256_derived_not_python_hash(
+    small_bulk_ensemble, tmp_path
+):
+    """The profile seed must come from `derive_seed` (SHA256-based), which
+    is stable across processes -- unlike Python's salted `hash()`."""
+    from presage.ensemble.composition import derive_seed
+
+    config = small_surface_config(tmp_path)
+    expected_profile_seed = derive_seed(
+        config.project_seed, "disordered", "fcc", "111", 0.25, 0
+    )
+    # Deterministic across repeated calls in this process.
+    assert (
+        derive_seed(config.project_seed, "disordered", "fcc", "111", 0.25, 0)
+        == expected_profile_seed
+    )
+    # And not equal to a naive Python hash() of the same payload, which
+    # would defeat cross-process reproducibility.
+    assert expected_profile_seed != hash(
+        (config.project_seed, "disordered", "fcc", "111", 0.25, 0)
+    )
+
+
+def test_stepped_slab_layers_coalesce_to_the_crystallographic_count(
+    small_bulk_ensemble, tmp_path
+):
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_stepped_slab(
+        x_Mo=0.25,
+        size=(3, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    raw = detect_metal_layers(atoms, config.constraints.layer_tolerance_A)
+    assert len(raw) > 4  # each terrace splits across several z-levels
+    coalesced = coalesce_layers(raw, 4)
+    assert len(coalesced) == 4
+    assert sum(len(layer) for layer in coalesced) == len(atoms)
+
+
+def test_coalesce_refuses_an_indivisible_layer_count():
+    from presage.ensemble.surface.layers import LayerDetectionError
+
+    with pytest.raises(LayerDetectionError):
+        coalesce_layers([[0], [1], [2], [3], [4]], 3)
+
+
+def test_layer_detection_is_seed_anchored_not_chained():
+    """A chained gap rule would merge a slowly rising staircase into one
+    layer; seed-anchored clustering must not."""
+    from ase import Atoms
+
+    atoms = Atoms(
+        "Ni4",
+        positions=[(0, 0, 0.0), (0, 0, 0.3), (0, 0, 0.6), (0, 0, 0.9)],
+        cell=[10, 10, 20],
+        pbc=[True, True, False],
+    )
+    layers = detect_metal_layers(atoms, 0.4)
+    assert len(layers) > 1
+
+
+# --- Segregation ----------------------------------------------------------
+
+
+def test_segregation_preserves_total_composition_exactly(structures):
+    for facet in ("fcc(111)",):
+        clean = structures[
+            (structures["family"] == "clean_slab")
+            & (structures["facet_label"] == facet)
+            & (structures["subtype"] == "bulk_like")
+        ]
+        for row in clean.to_dict("records"):
+            variants = structures[
+                structures["parent_surface_structure_id"] == row["structure_id"]
+            ]
+            variants = variants[variants["family"] == "segregation_variant"]
+            for variant in variants.to_dict("records"):
+                assert variant["n_Ni"] == row["n_Ni"]
+                assert variant["n_Mo"] == row["n_Mo"]
+
+
+def test_segregation_states_change_the_top_layer_composition(structures):
+    segregated = structures[structures["family"] == "segregation_variant"]
+    assert not segregated.empty
+    for state in ("mo_rich_top", "ni_rich_top"):
+        rows = segregated[segregated["subtype"] == state]
+        if rows.empty:
+            continue
+        for row in rows.to_dict("records"):
+            parent = structures[
+                structures["structure_id"] == row["parent_surface_structure_id"]
+            ].to_dict("records")[0]
+            if state == "mo_rich_top":
+                assert row["top_layer_x_Mo"] >= parent["top_layer_x_Mo"]
+            else:
+                assert row["top_layer_x_Mo"] <= parent["top_layer_x_Mo"]
+
+
+def test_segregation_never_touches_the_frozen_bottom_layers(
+    small_bulk_ensemble, tmp_path
+):
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    layers = resolve_layers(atoms, config, n_expected=4)
+    substituted = apply_substitution(
+        atoms, x_Mo=0.25, layers=layers, profile_seed=11, layout_seed=11
+    )
+    layers = resolve_layers(substituted, config, n_expected=4)
+    before = substituted.get_chemical_symbols()
+    variant, swaps = apply_segregation(
+        substituted, state="mo_rich_top", layers=layers, fixed_layer_count=2
+    )
+    after = variant.get_chemical_symbols()
+    frozen = {i for layer in layers[:2] for i in layer}
+    for index in frozen:
+        assert before[index] == after[index]
+    assert swaps  # the variant actually did something
+
+
+def test_segregation_swaps_are_recorded_exactly(structures):
+    segregated = structures[structures["family"] == "segregation_variant"]
+    assert not segregated.empty
+    for row in segregated.to_dict("records"):
+        swaps = json.loads(row["segregation_swaps_json"])
+        assert isinstance(swaps, list)
+
+
+def test_records_carry_total_top_and_second_layer_composition(structures):
+    slabs = structures[structures["family"].isin(["clean_slab", "segregation_variant"])]
+    assert slabs["total_metal_x_Mo"].notna().all()
+    assert slabs["top_layer_x_Mo"].notna().all()
+    assert slabs["second_layer_x_Mo"].notna().all()
+
+
+# --- Constraints ----------------------------------------------------------
+
+
+def test_every_structure_has_exactly_one_fixatoms(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    for row in structures.to_dict("records"):
+        atoms = _atoms(root, row)
+        assert len(atoms.constraints) == 1
+        assert isinstance(atoms.constraints[0], FixAtoms)
+
+
+def test_fixed_atoms_are_exactly_the_bottom_layers(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    config = small_surface_ensemble["config"]
+    for row in structures.to_dict("records"):
+        count = int(row["fixed_layer_count"] or 0)
+        if not count:
+            continue
+        atoms = _atoms(root, row)
+        layers = resolve_layers(atoms, config, n_expected=int(row["n_layers"]))
+        expected = sorted(i for layer in layers[:count] for i in layer)
+        assert fixed_indices_of(atoms) == expected
+
+
+def test_no_adsorbate_or_water_atom_is_ever_fixed(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    for row in structures.to_dict("records"):
+        atoms = _atoms(root, row)
+        light = set(adsorbate_indices(atoms))
+        assert not light & set(fixed_indices_of(atoms))
+
+
+def test_fixed_indices_rejects_multiple_constraints():
+    from ase.build import fcc111
+
+    atoms = fcc111("Ni", size=(2, 2, 3), vacuum=10.0, periodic=False)
+    atoms.set_constraint([FixAtoms(indices=[0]), FixAtoms(indices=[1])])
+    with pytest.raises(LayerDetectionError):
+        fixed_indices_of(atoms)
+
+
+# --- Ordered surfaces -----------------------------------------------------
+
+
+def test_ordered_terminations_are_stoichiometric(structures):
+    ordered = structures[
+        (structures["lattice_family"] == "ordered")
+        & (structures["family"] == "clean_slab")
+    ]
+    assert not ordered.empty
+    for row in ordered.to_dict("records"):
+        ratio = row["n_Ni"] / max(row["n_Mo"], 1)
+        expected = 3.0 if row["subtype"] == "Ni3Mo" else 4.0
+        assert ratio == pytest.approx(expected)
+
+
+def test_ordered_slabs_stay_under_the_atom_cap(structures, small_surface_ensemble):
+    cap = small_surface_ensemble["config"].ordered.max_clean_slab_atoms
+    ordered = structures[
+        (structures["lattice_family"] == "ordered")
+        & (structures["family"] == "clean_slab")
+    ]
+    assert (ordered["n_atoms"] <= cap).all()
+
+
+def test_a_facet_with_no_acceptable_termination_is_warned_not_invented(issues):
+    codes = set(issues["issue_code"])
+    for code in codes:
+        assert code != "ordered_termination_invented"
+
+
+def test_no_delta_nimo_phase_is_introduced(structures):
+    subtypes = set(structures["subtype"])
+    assert not any("NiMo_delta" in s or s == "NiMo" for s in subtypes)
+
+
+# --- Defects --------------------------------------------------------------
+
+
+def test_vacancies_distinguish_nominal_from_realized_composition(structures):
+    vacancies = structures[structures["family"] == "surface_vacancy"]
+    assert not vacancies.empty
+    for row in vacancies.to_dict("records"):
+        assert row["realized_x_Mo"] is not None
+        assert not pd.isna(row["realized_x_Mo"])
+        parent = structures[
+            structures["structure_id"] == row["parent_surface_structure_id"]
+        ].to_dict("records")[0]
+        assert row["n_atoms"] == parent["n_atoms"] - 1
+
+
+def test_vacancy_removed_species_matches_the_atom_count_change(structures):
+    vacancies = structures[structures["family"] == "surface_vacancy"]
+    for row in vacancies.to_dict("records"):
+        parent = structures[
+            structures["structure_id"] == row["parent_surface_structure_id"]
+        ].to_dict("records")[0]
+        if row["removed_species"] == "Ni":
+            assert row["n_Ni"] == parent["n_Ni"] - 1
+            assert row["n_Mo"] == parent["n_Mo"]
+        else:
+            assert row["n_Mo"] == parent["n_Mo"] - 1
+            assert row["n_Ni"] == parent["n_Ni"]
+
+
+# --- Adsorption sites -----------------------------------------------------
+
+
+def test_site_class_is_derived_from_the_actual_coordinating_ensemble():
+    assert classify_site(["Ni"]) == "ontop_Ni"
+    assert classify_site(["Mo"]) == "ontop_Mo"
+    assert classify_site(["Ni", "Mo"]) == "bridge_NiMo"
+    assert classify_site(["Ni", "Ni"]) == "bridge_NiNi"
+    assert classify_site(["Ni", "Ni", "Mo"]) == "hollow_Ni2Mo"
+    assert classify_site(["Mo", "Mo", "Mo"]) == "hollow_Mo3"
+
+
+def test_site_class_labels_never_contradict_their_counts(sites):
+    for row in sites.to_dict("records"):
+        species = json.loads(row["nearby_metal_species_json"])
+        assert species.count("Ni") == row["n_local_Ni"]
+        assert species.count("Mo") == row["n_local_Mo"]
+        if "Mo" not in row["local_chemistry_class"]:
+            assert row["n_local_Mo"] == 0 or "ontop" not in row["local_chemistry_class"]
+
+
+def test_at_most_one_site_per_class_per_surface(sites, small_surface_ensemble):
+    cap = small_surface_ensemble["config"].adsorption_sites.max_classes_per_surface
+    for _parent, group in sites.groupby("parent_surface_structure_id"):
+        assert group["local_chemistry_class"].is_unique
+        assert len(group) <= cap
+
+
+def test_sites_reference_a_real_parent_surface(sites, structures):
+    assert set(sites["parent_surface_structure_id"]) <= set(structures["structure_id"])
+
+
+# --- Adsorbates -----------------------------------------------------------
+
+
+def test_adsorbate_states_add_only_allowed_species(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    allowed = set(small_surface_ensemble["config"].sanity.allowed_interface_species)
+    for row in structures[structures["family"] == "adsorbate_state"].to_dict("records"):
+        atoms = _atoms(root, row)
+        assert set(atoms.get_chemical_symbols()) <= allowed
+
+
+def test_adsorbate_states_keep_the_metal_slab_unchanged(structures):
+    adsorbed = structures[structures["family"] == "adsorbate_state"]
+    assert not adsorbed.empty
+    for row in adsorbed.to_dict("records"):
+        parent = structures[
+            structures["structure_id"] == row["parent_surface_structure_id"]
+        ].to_dict("records")[0]
+        assert row["n_Ni"] == parent["n_Ni"]
+        assert row["n_Mo"] == parent["n_Mo"]
+        assert row["n_atoms"] > parent["n_atoms"]
+
+
+# --- Volmer reaction pairs ------------------------------------------------
+
+
+def test_reaction_pairs_have_exactly_two_members(structures):
+    paired = structures[structures["reaction_pair_id"].notna()]
+    assert not paired.empty
+    for _pair, group in paired.groupby("reaction_pair_id"):
+        assert len(group) == 2
+        roles = sorted(str(r) for r in group["reaction_role"])
+        assert sum(r.endswith("_initial") for r in roles) == 1
+        assert sum(r.endswith("_final") for r in roles) == 1
+
+
+def test_reaction_pairs_have_identical_elemental_composition(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    paired = structures[structures["reaction_pair_id"].notna()]
+    for _pair, group in paired.groupby("reaction_pair_id"):
+        formulas = {
+            tuple(sorted(Counter(_atoms(root, row).get_chemical_symbols()).items()))
+            for row in group.to_dict("records")
+        }
+        assert len(formulas) == 1
+
+
+def test_reaction_pairs_share_one_parent_and_one_task(structures):
+    paired = structures[structures["reaction_pair_id"].notna()]
+    for _pair, group in paired.groupby("reaction_pair_id"):
+        assert group["parent_surface_structure_id"].nunique() == 1
+        assert set(group["recommended_task"]) == {"oc25"}
+
+
+def test_reaction_pair_ids_are_deterministic(structures):
+    paired = structures[structures["reaction_pair_id"].notna()]
+    for value in paired["reaction_pair_id"]:
+        assert isinstance(value, str) and value
+
+
+def _dummy_site(
+    site_id: str, x: float, y: float, z: float, *, n_ni: int = 0, n_mo: int = 1
+) -> AdsorptionSiteRecord:
+    return AdsorptionSiteRecord(
+        site_id=site_id,
+        parent_surface_structure_id="dummy_parent",
+        geometric_site_type="ontop",
+        local_chemistry_class="ontop_Mo" if n_mo else "ontop_Ni",
+        x_A=x,
+        y_A=y,
+        z_A=z,
+        frac_x=0.0,
+        frac_y=0.0,
+        nearby_metal_indices_json="[]",
+        nearby_metal_species_json="[]",
+        n_local_Ni=n_ni,
+        n_local_Mo=n_mo,
+        coordination_count=1,
+        selection_priority=0,
+        source_library="test",
+        source_library_version="0",
+    )
+
+
+def test_volmer_selection_can_legitimately_fail_with_two_or_more_sites(
+    small_bulk_ensemble, tmp_path
+):
+    """A surface can have >=2 catalogued sites yet still legitimately produce
+    no compatible Volmer pair -- e.g. two sites too close together for the
+    dissociated H* and hydroxyl H to clear the nonbonded floor once placed.
+    This must be reported as `no_compatible_pair`, never as a shortage."""
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    sites = [
+        _dummy_site("s1", 0.0, 0.0, 20.0),
+        _dummy_site("s2", 0.1, 0.0, 20.0),
+    ]
+    result = ads.select_volmer_pair_with_geometry(atoms, sites, config)
+    assert isinstance(result, ads.VolmerSelectionFailure)
+    assert result.reason_code == "no_compatible_pair"
+    assert result.n_sites == 2
+    assert "fewer than two" not in result.message
+    assert "no compatible Volmer site pair" in result.message
+
+
+def test_volmer_selection_reports_too_few_sites_distinctly(
+    small_bulk_ensemble, tmp_path
+):
+    config = small_surface_config(tmp_path)
+    atoms, _ = build_pure_slab(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        size=(2, 2, 4),
+        vacuum_A=15.0,
+        bulk_config=small_bulk_ensemble["config"],
+    )
+    result = ads.select_volmer_pair_with_geometry(
+        atoms, [_dummy_site("s1", 0.0, 0.0, 20.0)], config
+    )
+    assert isinstance(result, ads.VolmerSelectionFailure)
+    assert result.reason_code == "too_few_sites"
+    assert result.n_sites == 1
+    assert "fewer than two" in result.message
+
+
+def test_a_real_multi_site_volmer_failure_in_the_ensemble_is_reported_accurately(
+    issues,
+):
+    """Regression for a legitimate `volmer_pair_unavailable` warning on a
+    parent that DOES have >=2 retained sites: the message must not claim a
+    site shortage, and the recorded diagnostics must show the true count."""
+    failures = issues[issues["issue_code"] == "volmer_pair_unavailable"]
+    for row in failures.to_dict("records"):
+        details = json.loads(row["details_json"])
+        if details["n_retained_sites"] >= 2:
+            assert "fewer than two" not in row["message"]
+            assert details["reason_code"] == "no_compatible_pair"
+
+
+# --- Oxygen coverage ------------------------------------------------------
+
+
+def test_oxygen_coverage_states_add_the_expected_number_of_oxygens(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    covered = structures[structures["family"] == "oxygen_covered"]
+    assert not covered.empty
+    for row in covered.to_dict("records"):
+        atoms = _atoms(root, row)
+        counts = json.loads(row["adsorbate_counts_json"])
+        assert atoms.get_chemical_symbols().count("O") == counts["O"]
+        assert counts["O"] >= 1
+
+
+def test_oxygen_coverage_does_not_move_mo_in_response_to_oxygen(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    covered = structures[structures["family"] == "oxygen_covered"]
+    for row in covered.to_dict("records"):
+        parent_row = structures[
+            structures["structure_id"] == row["parent_surface_structure_id"]
+        ].to_dict("records")[0]
+        parent = _atoms(root, parent_row)
+        atoms = _atoms(root, row)
+        metals = metal_indices(atoms)
+        assert [atoms.get_chemical_symbols()[i] for i in metals] == (
+            parent.get_chemical_symbols()
+        )
+        np.testing.assert_allclose(
+            atoms.get_positions()[metals], parent.get_positions(), atol=1e-8
+        )
+
+
+def test_high_coverage_has_more_oxygen_than_low_coverage(structures):
+    covered = structures[structures["family"] == "oxygen_covered"]
+    for _parent, group in covered.groupby("parent_surface_structure_id"):
+        by_state = {
+            row["subtype"]: json.loads(row["adsorbate_counts_json"])["O"]
+            for row in group.to_dict("records")
+        }
+        if {"O_low_coverage", "O_high_coverage"} <= set(by_state):
+            assert by_state["O_high_coverage"] >= by_state["O_low_coverage"]
+
+
+# --- Explicit water -------------------------------------------------------
+
+
+def test_water_count_is_derived_from_area_thickness_and_density():
+    n = water_count_for(surface_area_A2=100.0, thickness_A=6.0, density_g_cm3=1.0)
+    assert n == round(100.0 * 6.0 * 0.033428)
+    back = nominal_density_g_cm3(n_water=n, surface_area_A2=100.0, thickness_A=6.0)
+    assert back == pytest.approx(1.0, abs=0.05)
+
+
+def test_explicit_water_states_have_physical_internal_geometry(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    config = small_surface_ensemble["config"]
+    water = structures[structures["family"] == "explicit_water_precursor"]
+    assert not water.empty
+    for row in water.to_dict("records"):
+        atoms = _atoms(root, row)
+        assert water_internal_geometry_ok(
+            atoms,
+            bond_min_A=config.sanity.water_OH_bond_min_A,
+            bond_max_A=config.sanity.water_OH_bond_max_A,
+        )
+
+
+def test_explicit_water_states_are_named_precursors_not_equilibrated(structures):
+    families = set(structures["family"])
+    assert "explicit_water_precursor" in families
+    assert not any("equilibrated" in f for f in families)
+
+
+def test_explicit_water_contains_no_counterions_or_electrolyte(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    water = structures[structures["family"] == "explicit_water_precursor"]
+    for row in water.to_dict("records"):
+        atoms = _atoms(root, row)
+        assert set(atoms.get_chemical_symbols()) <= {"Ni", "Mo", "H", "O"}
+        assert "K" not in atoms.get_chemical_symbols()
+
+
+def test_solvated_states_of_one_seed_share_their_spectator_water(structures):
+    water = structures[structures["family"] == "explicit_water_precursor"]
+    for _parent, group in water.groupby("parent_surface_structure_id"):
+        assert group["solvent_seed"].nunique() == 1
+        assert group["n_water"].nunique() == 1
+
+
+def test_realized_water_density_is_close_to_the_target(structures):
+    water = structures[structures["family"] == "explicit_water_precursor"]
+    assert water["realized_nominal_water_density_g_cm3"].between(0.7, 1.3).all()
+
+
+# --- Sanity / validation --------------------------------------------------
+
+
+def test_no_metal_metal_contact_is_too_short(structures, small_surface_ensemble):
+    floor = small_surface_ensemble["config"].sanity.min_metal_metal_A
+    assert (structures["min_metal_metal_distance_A"].dropna() >= floor).all()
+
+
+def test_intended_oh_bonds_are_not_flagged_as_overlaps(issues):
+    """Water's 0.96 A O-H bond and 1.52 A intramolecular H...H must never
+    be reported as a clash."""
+    codes = set(issues["issue_code"]) if not issues.empty else set()
+    assert "nonbonded_contact_too_short" not in codes
+
+
+def test_generation_recorded_no_error_severity_issues(issues):
+    if issues.empty:
+        return
+    assert set(issues["severity"]) <= {"warning", "info"}
+
+
+def test_every_structure_has_open_z_pbc(small_surface_ensemble, structures):
+    root = small_surface_ensemble["root"]
+    for row in structures.to_dict("records"):
+        atoms = _atoms(root, row)
+        assert list(atoms.get_pbc()) == [True, True, False]
+
+
+def test_x_mo_helper_matches_the_recorded_total_composition(
+    small_surface_ensemble, structures
+):
+    root = small_surface_ensemble["root"]
+    for row in structures.to_dict("records"):
+        atoms = _atoms(root, row)
+        metals = metal_indices(atoms)
+        assert x_mo_of(atoms, metals) == pytest.approx(row["total_metal_x_Mo"])

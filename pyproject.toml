@@ -87,6 +87,15 @@ module = [
     "presage.ensemble.sqs",
     "presage.ensemble.store",
     "presage.ensemble.validate",
+    "presage.ensemble.surface.adsorbates",
+    "presage.ensemble.surface.audit",
+    "presage.ensemble.surface.disordered",
+    "presage.ensemble.surface.generator",
+    "presage.ensemble.surface.layers",
+    "presage.ensemble.surface.ordered",
+    "presage.ensemble.surface.sites",
+    "presage.ensemble.surface.validate",
+    "presage.ensemble.surface.water",
 ]
 disallow_untyped_calls = false
 
