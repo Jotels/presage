@@ -5,11 +5,11 @@ The scientific reasoning behind these choices is in [`surface_interface_contract
 
 **Every structure in this ensemble is a HYPOTHESIS.** None of them is claimed to be the real electrodeposited Ni-Mo catalyst surface, and no HER performance outcome informed their construction.
 
-- Generated at: 2026-09-14T15:34:54.921335+00:00
+- Generated at: 2026-09-14T17:57:56.333140+00:00
 - Generation schema version: 1
 - Project seed: 42
 - Config: `configs/surface_ensemble.yaml`
-- Config SHA256: `1b230db31960feb08b657d083a12dd351fda663b2fb89f91b80966e1c4e19f71`
+- Config SHA256: `41ecc46c7dde267897e750446a391f34c827a221d010fdcc50a217d295543e68`
 - PR3 bulk ensemble root: `data/ensembles/bulk`
 - Preview geometry: **True**
 - Primary task for every structure here: **oc25**
@@ -257,5 +257,5 @@ Water counts are DERIVED per surface from area x thickness x number density, not
 - `adsorption_sites.csv`: `c1653c0c702819b25feb39f54cca9dfcf9ae493bd926ee0eba2ed86babd6394a`
 - `adsorption_sites.parquet`: `35dbcb70e31c8d15d592e28aef3f4e5d289f0d6bb5a5cf3ff5e65ea94ada9613`
 - `generation_issues.csv`: `929809e6443bede5793486f035553f1d16aaa35592002ec10be4f2485ec43510`
-- `surface_structures.csv`: `08d531060c99c3e3b9670d169e25ed596340f920953a95f20c055ecb2b5dbd85`
-- `surface_structures.parquet`: `897643ff62454597d6dddf13ce0b42677e6fec9934d1ffa48cede385feb4f428`
+- `surface_structures.csv`: `8ceda83baf4b8d21b94d93fa3e8c24ba2f68de5caa02b1f7d762c5c13cad3f84`
+- `surface_structures.parquet`: `e8ec211f597748ef89a8f345d510c7808a39bc1a347d4ae619ef674f67a8b9d3`

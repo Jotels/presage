@@ -19,6 +19,7 @@ from presage.ensemble.surface import adsorbates as ads
 from presage.ensemble.surface.disordered import (
     apply_segregation,
     apply_substitution,
+    build_disordered_candidate,
     build_pure_slab,
     build_stepped_slab,
     resolve_layers,
@@ -277,7 +278,9 @@ def test_substitution_hits_the_target_composition_exactly(
         bulk_config=small_bulk_ensemble["config"],
     )
     layers = resolve_layers(atoms, config, n_expected=4)
-    out = apply_substitution(atoms, x_Mo=0.25, layers=layers, seed=7)
+    out = apply_substitution(
+        atoms, x_Mo=0.25, layers=layers, profile_seed=7, layout_seed=7
+    )
     assert out.get_chemical_symbols().count("Mo") == 4
 
 
@@ -297,7 +300,9 @@ def test_substitution_refuses_a_composition_the_cell_cannot_represent(
     )
     layers = resolve_layers(atoms, config, n_expected=4)
     with pytest.raises(SlabBuildError):
-        apply_substitution(atoms, x_Mo=0.1, layers=layers, seed=7)
+        apply_substitution(
+            atoms, x_Mo=0.1, layers=layers, profile_seed=7, layout_seed=7
+        )
 
 
 def test_substitution_spreads_mo_evenly_across_layers(small_bulk_ensemble, tmp_path):
@@ -311,7 +316,9 @@ def test_substitution_spreads_mo_evenly_across_layers(small_bulk_ensemble, tmp_p
         bulk_config=small_bulk_ensemble["config"],
     )
     layers = resolve_layers(atoms, config, n_expected=4)
-    out = apply_substitution(atoms, x_Mo=0.5, layers=layers, seed=3)
+    out = apply_substitution(
+        atoms, x_Mo=0.5, layers=layers, profile_seed=3, layout_seed=3
+    )
     per_layer = [
         sum(1 for i in layer if out.get_chemical_symbols()[i] == "Mo")
         for layer in layers
@@ -329,6 +336,166 @@ def test_replicates_differ_laterally(structures):
     assert fcc["structure_id"].nunique() == 2
     # Same composition, different arrangement.
     assert fcc["n_Mo"].nunique() == 1
+
+
+def test_disordered_replicates_share_an_identical_layer_profile(
+    small_surface_ensemble, structures
+):
+    """Regression: replicate 0 and replicate 1 of one (lattice, facet,
+    x_Mo) must place the SAME number of Mo atoms in every crystallographic
+    layer. The replicate axis samples lateral disorder only; changing the
+    vertical composition profile is the separate job of segregation."""
+    root = small_surface_ensemble["root"]
+    disordered = structures[
+        (structures["family"] == "clean_slab")
+        & (structures["subtype"] == "bulk_like")
+        & (structures["lattice_family"].isin(["fcc", "bcc"]))
+    ]
+    checked_a_two_replicate_group = False
+    for _key, group in disordered.groupby(["facet_label", "nominal_parent_x_Mo"]):
+        rows = group.to_dict("records")
+        if len(rows) != 2:
+            continue  # pure composition: only one replicate is generated
+        checked_a_two_replicate_group = True
+        first, second = rows
+
+        # Total composition is identical (both are the same target x_Mo).
+        assert first["total_metal_x_Mo"] == pytest.approx(second["total_metal_x_Mo"])
+        assert first["n_Ni"] == second["n_Ni"]
+        assert first["n_Mo"] == second["n_Mo"]
+
+        # Per-layer Mo-count profile is identical.
+        profile_first = json.loads(first["layer_compositions_json"])
+        profile_second = json.loads(second["layer_compositions_json"])
+        assert profile_first == profile_second, (
+            first["facet_label"],
+            first["nominal_parent_x_Mo"],
+        )
+
+        # Structure IDs differ where substitutional freedom permits: a
+        # two-replicate group only exists for a non-pure composition, and
+        # every such (facet, x_Mo) pair in this ensemble has enough
+        # substitutional freedom for the two replicates to be distinct.
+        assert first["structure_id"] != second["structure_id"]
+
+        # The actual lateral Mo layout differs, not just the ID.
+        atoms_first = _atoms(root, first)
+        atoms_second = _atoms(root, second)
+        mo_first = {
+            i for i, s in enumerate(atoms_first.get_chemical_symbols()) if s == "Mo"
+        }
+        mo_second = {
+            i for i, s in enumerate(atoms_second.get_chemical_symbols()) if s == "Mo"
+        }
+        assert mo_first != mo_second
+
+    assert checked_a_two_replicate_group
+
+
+def test_build_disordered_candidate_shares_profile_across_replicates_directly(
+    small_bulk_ensemble, tmp_path
+):
+    """Same invariant, exercised directly at the unit that had the bug:
+    `build_disordered_candidate()` must derive an identical vertical
+    Mo-per-layer profile for replicate 0 and replicate 1, while still
+    deriving a different lateral layout, using genuinely SHA256-derived
+    seeds (never Python `hash()`)."""
+    config = small_surface_config(tmp_path)
+    surface_config = config.disordered_fcc
+
+    candidate_0 = build_disordered_candidate(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        replicate=0,
+        config=config,
+        bulk_config=small_bulk_ensemble["config"],
+        surface_config=surface_config,
+    )
+    candidate_1 = build_disordered_candidate(
+        lattice="fcc",
+        miller=(1, 1, 1),
+        x_Mo=0.25,
+        replicate=1,
+        config=config,
+        bulk_config=small_bulk_ensemble["config"],
+        surface_config=surface_config,
+    )
+
+    layers = resolve_layers(candidate_0.atoms, config, n_expected=4)
+    profile_0 = [
+        sum(1 for i in layer if candidate_0.atoms.get_chemical_symbols()[i] == "Mo")
+        for layer in layers
+    ]
+    profile_1 = [
+        sum(1 for i in layer if candidate_1.atoms.get_chemical_symbols()[i] == "Mo")
+        for layer in layers
+    ]
+    assert profile_0 == profile_1
+
+    mo_0 = {
+        i for i, s in enumerate(candidate_0.atoms.get_chemical_symbols()) if s == "Mo"
+    }
+    mo_1 = {
+        i for i, s in enumerate(candidate_1.atoms.get_chemical_symbols()) if s == "Mo"
+    }
+    assert mo_0 != mo_1
+    assert candidate_0.seed != candidate_1.seed
+
+
+def test_replicate_0_geometry_is_reproducible_and_replicate_independent(
+    small_bulk_ensemble, tmp_path
+):
+    """The profile seed for replicate 0 must be exactly reproducible, and
+    calling replicate 1 first must not perturb replicate 0's own result
+    (the profile derivation does not depend on call order or on any other
+    replicate having been built)."""
+    config = small_surface_config(tmp_path)
+    surface_config = config.disordered_fcc
+
+    def build(replicate: int):
+        return build_disordered_candidate(
+            lattice="fcc",
+            miller=(1, 1, 1),
+            x_Mo=0.25,
+            replicate=replicate,
+            config=config,
+            bulk_config=small_bulk_ensemble["config"],
+            surface_config=surface_config,
+        )
+
+    replicate_0_first = build(0)
+    _ = build(1)
+    replicate_0_second = build(0)
+
+    assert (
+        replicate_0_first.atoms.get_chemical_symbols()
+        == replicate_0_second.atoms.get_chemical_symbols()
+    )
+    assert replicate_0_first.seed == replicate_0_second.seed
+
+
+def test_substitution_profile_seed_is_sha256_derived_not_python_hash(
+    small_bulk_ensemble, tmp_path
+):
+    """The profile seed must come from `derive_seed` (SHA256-based), which
+    is stable across processes -- unlike Python's salted `hash()`."""
+    from presage.ensemble.composition import derive_seed
+
+    config = small_surface_config(tmp_path)
+    expected_profile_seed = derive_seed(
+        config.project_seed, "disordered", "fcc", "111", 0.25, 0
+    )
+    # Deterministic across repeated calls in this process.
+    assert (
+        derive_seed(config.project_seed, "disordered", "fcc", "111", 0.25, 0)
+        == expected_profile_seed
+    )
+    # And not equal to a naive Python hash() of the same payload, which
+    # would defeat cross-process reproducibility.
+    assert expected_profile_seed != hash(
+        (config.project_seed, "disordered", "fcc", "111", 0.25, 0)
+    )
 
 
 def test_stepped_slab_layers_coalesce_to_the_crystallographic_count(
@@ -420,7 +587,9 @@ def test_segregation_never_touches_the_frozen_bottom_layers(
         bulk_config=small_bulk_ensemble["config"],
     )
     layers = resolve_layers(atoms, config, n_expected=4)
-    substituted = apply_substitution(atoms, x_Mo=0.25, layers=layers, seed=11)
+    substituted = apply_substitution(
+        atoms, x_Mo=0.25, layers=layers, profile_seed=11, layout_seed=11
+    )
     layers = resolve_layers(substituted, config, n_expected=4)
     before = substituted.get_chemical_symbols()
     variant, swaps = apply_segregation(

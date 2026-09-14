@@ -154,7 +154,7 @@ substitution:
   # farthest-point (spacing-aware) rule rather than clustering.
   layer_balance: even
   within_layer_rule: farthest_point
-  replicate_offset_rule: deterministic_lateral_rotation
+  replicate_offset_rule: deterministic_lateral_layout
 
 # --- Surface vacancy defects -----------------------------------------------
 defects:

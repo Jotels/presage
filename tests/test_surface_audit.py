@@ -260,6 +260,101 @@ def test_a_malformed_issue_severity_is_fatal(ensemble_copy):
     assert "malformed_generation_issue_row" in _codes(report)
 
 
+# --- Hardened reaction-pair audit -----------------------------------------
+#
+# These tamper the AUTHORITATIVE PortableStructure JSON directly (never the
+# CSV), the same way test_a_modified_structure_file_is_detected does, so
+# each failure is genuinely derived from the structure files. Leaving the
+# CSV's own hash/n_Ni/n_Mo columns untouched also means these tests fail
+# for exactly the reason under test even though a stale-hash finding from
+# `_audit_structures` may also legitimately appear alongside it.
+
+
+def _paired_rows(root):
+    structures = pd.read_csv(root / "surface_structures.csv")
+    return structures[structures["reaction_pair_id"].notna()]
+
+
+def test_a_reaction_pair_h_o_composition_tamper_is_fatal(ensemble_copy):
+    """H/O composition must be checked directly from the authoritative
+    structure files, not inferred from the n_Ni/n_Mo table columns: this
+    tamper leaves every metal count untouched."""
+    root = ensemble_copy["root"]
+    paired = _paired_rows(root)
+    row = paired[paired["family"] == "adsorbate_state"].iloc[0]
+    target = root / row["structure_json_relative_path"]
+    portable = PortableStructure.model_validate_json(target.read_text())
+    atoms = portable_to_ase(portable)
+    symbols = atoms.get_chemical_symbols()
+
+    light_indices = [i for i, s in enumerate(symbols) if s not in ("Ni", "Mo")]
+    assert light_indices, "expected at least one H/O atom to tamper"
+    index = light_indices[0]
+    symbols[index] = "O" if symbols[index] != "O" else "H"
+    atoms.set_chemical_symbols(symbols)
+    target.write_text(portable_from_ase(atoms).model_dump_json())
+
+    report = _audit(ensemble_copy)
+    assert not report.ok
+    assert "reaction_pair_full_composition_mismatch" in _codes(report)
+    # The table-level metal-only check must NOT be the one catching this --
+    # it legitimately cannot, since n_Ni/n_Mo are unchanged.
+    assert "reaction_pair_composition_mismatch" not in _codes(report)
+
+
+def test_a_reaction_pair_cell_tamper_is_fatal(ensemble_copy):
+    """The two pair members' cells must match to PR2 structure-identity
+    precision; this tamper leaves composition and atom count untouched."""
+    root = ensemble_copy["root"]
+    paired = _paired_rows(root)
+    row = paired.iloc[0]
+    target = root / row["structure_json_relative_path"]
+    portable = PortableStructure.model_validate_json(target.read_text())
+    atoms = portable_to_ase(portable)
+    cell = atoms.get_cell().array.copy()
+    cell[0][0] += 0.05
+    atoms.set_cell(cell, scale_atoms=False)
+    target.write_text(portable_from_ase(atoms).model_dump_json())
+
+    report = _audit(ensemble_copy)
+    assert not report.ok
+    assert "reaction_pair_cell_mismatch" in _codes(report)
+
+
+def test_a_reaction_pair_spectator_water_tamper_is_fatal(ensemble_copy):
+    """A single spectator water atom moving between the initial and final
+    state of a solvated Volmer pair must be caught, even though
+    composition, cell, and atom count are all left untouched -- comparing
+    only `solvent_seed`/`n_water` provenance could never catch this."""
+    root = ensemble_copy["root"]
+    paired = _paired_rows(root)
+    solvated = paired[paired["family"] == "explicit_water_precursor"]
+    if solvated.empty:
+        pytest.skip("this test ensemble has no solvated Volmer pair")
+    row = solvated.iloc[0]
+    target = root / row["structure_json_relative_path"]
+    portable = PortableStructure.model_validate_json(target.read_text())
+    atoms = portable_to_ase(portable)
+    symbols = atoms.get_chemical_symbols()
+    n = len(atoms)
+
+    # A spectator water oxygen: present before the trailing 3-atom reactive
+    # triad, so moving it never changes composition, atom count, or cell.
+    spectator_oxygens = [i for i, s in enumerate(symbols[: n - 3]) if s == "O"]
+    assert spectator_oxygens, "expected at least one spectator water molecule"
+    index = spectator_oxygens[0]
+    positions = atoms.get_positions()
+    positions[index][0] += 0.5
+    atoms.set_positions(positions)
+    target.write_text(portable_from_ase(atoms).model_dump_json())
+
+    report = _audit(ensemble_copy)
+    assert not report.ok
+    assert "reaction_pair_spectator_mismatch" in _codes(report)
+    assert "reaction_pair_full_composition_mismatch" not in _codes(report)
+    assert "reaction_pair_cell_mismatch" not in _codes(report)
+
+
 def test_audit_without_the_bulk_ensemble_warns_rather_than_failing(
     small_surface_ensemble, tmp_path
 ):

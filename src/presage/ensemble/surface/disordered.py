@@ -11,6 +11,13 @@ The substitutional layout is a neutral disordered-surface starting
 hypothesis, not a new SQS optimization: Mo is spread as evenly as integer
 arithmetic permits across the metal layers, and within each layer chosen by
 a deterministic farthest-point rule so Mo is not artificially clustered.
+
+The two `bulk_like` replicates of one (lattice, facet, x_Mo) sample LATERAL
+disorder only: they share an identical per-layer Mo-count profile (derived
+from a replicate-independent seed) and differ only in which specific atoms
+within each layer are chosen Mo (via a replicate-dependent seed). Changing
+the vertical composition profile is the separate job of the segregation
+hypotheses, not of the replicate axis.
 """
 
 from __future__ import annotations
@@ -169,9 +176,29 @@ def apply_substitution(
     *,
     x_Mo: float,
     layers: list[list[int]],
-    seed: int,
+    profile_seed: int,
+    layout_seed: int,
 ) -> Atoms:
-    """Substitute Mo into a pure slab at exactly the target composition."""
+    """Substitute Mo into a pure slab at exactly the target composition.
+
+    `profile_seed` and `layout_seed` are deliberately separate SHA256-derived
+    seeds:
+
+    - `profile_seed` decides only the per-layer Mo COUNT profile (how many
+      Mo atoms sit in each crystallographic layer). This is a property of
+      (lattice, facet, x_Mo) alone and must be IDENTICAL for every replicate
+      of the same composition/facet -- otherwise a "replicate" would
+      silently be a different vertical-composition hypothesis instead of a
+      different lateral layout of the same one. Callers with a replicate
+      axis pass the same `profile_seed` for every replicate (e.g. by
+      pinning replicate to a fixed value when deriving it).
+    - `layout_seed` decides the within-layer (lateral) placement via
+      farthest-point selection, and is expected to vary per replicate so
+      the lateral arrangement actually differs.
+
+    Callers with no replicate axis (e.g. stepped surfaces) may pass the
+    same value for both.
+    """
     out: Atoms = atoms.copy()
     metals = metal_indices(out)
     n_mo = int(round(canonical_x(x_Mo) * len(metals)))
@@ -184,12 +211,11 @@ def apply_substitution(
     for index in metals:
         symbols[index] = "Ni"
 
-    # Layer profile is shared by both replicates; the lateral layout is not.
-    profile_rng = np.random.default_rng(derive_seed(seed, "layer_profile"))
+    profile_rng = np.random.default_rng(derive_seed(profile_seed, "layer_profile"))
     counts = _layer_mo_counts(n_mo, len(layers), profile_rng)
 
     for position, (layer, layer_count) in enumerate(zip(layers, counts, strict=True)):
-        layer_rng = np.random.default_rng(derive_seed(seed, "layer", position))
+        layer_rng = np.random.default_rng(derive_seed(layout_seed, "layer", position))
         for index in _farthest_point_selection(out, layer, layer_count, layer_rng):
             symbols[index] = "Mo"
 
@@ -314,12 +340,24 @@ def build_disordered_candidate(
         )
 
     layers = resolve_layers(atoms, config, n_expected=surface_config.size[2])
+    # The vertical Mo-per-layer profile is a property of (lattice, facet,
+    # x_Mo) alone, so it must NOT depend on `replicate` -- pinning replicate
+    # to 0 here reproduces exactly the seed replicate 0 always used, so
+    # replicate 0's geometry (and every catalytic-core parent, which is
+    # always replicate 0) is unchanged by this. The lateral LAYOUT seed
+    # below still depends on `replicate`, so replicates continue to differ
+    # laterally within an identical layer profile.
+    profile_seed = derive_seed(
+        config.project_seed, "disordered", lattice, facet_label(miller), x, 0
+    )
     seed = derive_seed(
         config.project_seed, "disordered", lattice, facet_label(miller), x, replicate
     )
     if layout_attempt:
         seed = derive_seed(seed, "layout_attempt", layout_attempt)
-    substituted = apply_substitution(atoms, x_Mo=x, layers=layers, seed=seed)
+    substituted = apply_substitution(
+        atoms, x_Mo=x, layers=layers, profile_seed=profile_seed, layout_seed=seed
+    )
     layers = resolve_layers(substituted, config, n_expected=surface_config.size[2])
     finalize_slab(
         substituted,
@@ -416,7 +454,11 @@ def build_stepped_candidate(
     seed = derive_seed(
         config.project_seed, "stepped", facet_label(stepped.facet), x, state
     )
-    substituted = apply_substitution(atoms, x_Mo=x, layers=layers, seed=seed)
+    # Stepped surfaces have no replicate axis, so profile and layout share
+    # one seed exactly as before this fix.
+    substituted = apply_substitution(
+        atoms, x_Mo=x, layers=layers, profile_seed=seed, layout_seed=seed
+    )
     layers = resolve_layers(substituted, config, n_expected=stepped.size[2])
 
     swaps: list[dict[str, Any]] = []

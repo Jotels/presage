@@ -18,7 +18,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+import numpy as np
 import pandas as pd
+from ase import Atoms
 
 from presage.ensemble.surface.config import SurfaceEnsembleConfig
 from presage.ensemble.surface.disordered import resolve_layers
@@ -32,6 +34,7 @@ from presage.ensemble.surface.layers import (
 from presage.ensemble.surface.records import IssueSeverity
 from presage.ensemble.surface.validate import validate_surface_structure
 from presage.ingest.hashing import sha256_file
+from presage.structures.identity import STRUCTURE_ID_PRECISION_A
 from presage.structures.model import (
     PortableStructure,
     portable_from_ase,
@@ -124,7 +127,7 @@ def audit_surface_ensemble(
     report.n_structures_checked = _audit_structures(
         root, structures, sites, config, fail, warn
     )
-    report.n_reaction_pairs = _audit_reaction_pairs(structures, fail)
+    report.n_reaction_pairs = _audit_reaction_pairs(root, structures, fail)
     _audit_bulk_links(root, structures, bulk_root, fail, warn)
     _audit_manifest_counts(manifest, structures, sites, issues, fail)
     return report
@@ -459,8 +462,42 @@ def _audit_structures(
     return checked
 
 
-def _audit_reaction_pairs(structures: pd.DataFrame, fail: Any) -> int:
-    """Initial/final pairs must be strictly comparable within OC25."""
+# The Volmer reactive fragment is always exactly 3 atoms: H2O (O+H+H) on the
+# initial side, or OH*+H* (O+H, then H) on the final side. `attach()` and
+# `assemble_solvated()` always APPEND the reactive placements last -- after
+# the metal slab and, for solvated states, after every spectator water
+# molecule -- and never interspersed. Comparing the leading `n_atoms - 3`
+# atoms of the two authoritative structures is therefore a direct,
+# ordering-based proof that the metal slab (and every spectator water
+# molecule, for solvated pairs) is pixel-for-pixel identical between the
+# initial and final state, not merely that their counts/seeds agree.
+_REACTIVE_ATOM_COUNT = 3
+
+
+def _load_pair_atoms(root: Path, row: dict[str, Any]) -> Atoms:
+    json_path = root / str(row["structure_json_relative_path"])
+    portable = PortableStructure.model_validate_json(json_path.read_text())
+    return portable_to_ase(portable)
+
+
+def _spectator_prefix(atoms: Atoms) -> tuple[list[int], np.ndarray]:
+    """Atomic numbers and positions of every atom BEFORE the trailing
+    reactive triad (see `_REACTIVE_ATOM_COUNT`)."""
+    n = len(atoms)
+    cut = max(0, n - _REACTIVE_ATOM_COUNT)
+    return atoms.get_atomic_numbers()[:cut].tolist(), atoms.get_positions()[:cut]
+
+
+def _audit_reaction_pairs(root: Path, structures: pd.DataFrame, fail: Any) -> int:
+    """Initial/final pairs must be strictly comparable within OC25.
+
+    Table-level checks (same parent, atom count, n_Ni/n_Mo, task, distinct
+    IDs) are necessary but not sufficient: they cannot catch a tampered H/O
+    count, a shifted cell, or a spectator water molecule whose coordinates
+    silently changed between the initial and final state. Every pair is
+    therefore also re-verified from the authoritative on-disk
+    `PortableStructure` JSON of BOTH members.
+    """
     paired = structures[structures["reaction_pair_id"].notna()]
     if paired.empty:
         return 0
@@ -504,6 +541,73 @@ def _audit_reaction_pairs(structures: pd.DataFrame, fail: Any) -> int:
             fail(
                 "reaction_pair_cross_task",
                 f"reaction pair {pair_id} is not entirely on {_EXPECTED_TASK}",
+            )
+
+        # --- Authoritative re-derivation from the structure JSON ---------
+        try:
+            atoms_first = _load_pair_atoms(root, first)
+            atoms_second = _load_pair_atoms(root, second)
+        except Exception as exc:  # noqa: BLE001 - any load failure is an audit error
+            fail(
+                "reaction_pair_structure_unreadable",
+                f"reaction pair {pair_id}: failed to load a member structure: "
+                f"{type(exc).__name__}: {exc}",
+            )
+            continue
+
+        # A. Exact full elemental composition (H, O, Ni, Mo, ...), not just
+        # the n_Ni/n_Mo table columns.
+        numbers_first = sorted(int(z) for z in atoms_first.get_atomic_numbers())
+        numbers_second = sorted(int(z) for z in atoms_second.get_atomic_numbers())
+        if numbers_first != numbers_second:
+            fail(
+                "reaction_pair_full_composition_mismatch",
+                f"reaction pair {pair_id}: authoritative elemental composition "
+                f"differs between members ({numbers_first} vs {numbers_second})",
+            )
+
+        # B. Same cell, to PR2 structure-identity precision.
+        cell_first = atoms_first.get_cell().array
+        cell_second = atoms_second.get_cell().array
+        if not np.allclose(
+            cell_first, cell_second, atol=STRUCTURE_ID_PRECISION_A, rtol=0.0
+        ):
+            fail(
+                "reaction_pair_cell_mismatch",
+                f"reaction pair {pair_id}: authoritative cell differs between "
+                f"members by more than {STRUCTURE_ID_PRECISION_A:g} A",
+            )
+
+        # D. Identical non-reactive/spectator structure: the metal slab
+        # (and, for solvated pairs, every spectator water molecule) must be
+        # pixel-for-pixel identical between initial and final -- see
+        # `_spectator_prefix` for the ordering assumption this relies on.
+        spectator_numbers_first, spectator_positions_first = _spectator_prefix(
+            atoms_first
+        )
+        spectator_numbers_second, spectator_positions_second = _spectator_prefix(
+            atoms_second
+        )
+        if spectator_numbers_first != spectator_numbers_second or (
+            spectator_positions_first.shape != spectator_positions_second.shape
+        ):
+            fail(
+                "reaction_pair_spectator_mismatch",
+                f"reaction pair {pair_id}: non-reactive atoms (metal slab and "
+                "any spectator water) differ in identity/count between members",
+            )
+        elif not np.allclose(
+            spectator_positions_first,
+            spectator_positions_second,
+            atol=STRUCTURE_ID_PRECISION_A,
+            rtol=0.0,
+        ):
+            fail(
+                "reaction_pair_spectator_mismatch",
+                f"reaction pair {pair_id}: a non-reactive atom (metal slab or "
+                "spectator water) moved by more than "
+                f"{STRUCTURE_ID_PRECISION_A:g} A between the initial and final "
+                "state",
             )
     return int(paired["reaction_pair_id"].nunique())
 
