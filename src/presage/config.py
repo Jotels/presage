@@ -22,8 +22,21 @@ class ProjectConfig(BaseModel):
     seed: int
 
 
+class RelaxationConfig(BaseModel):
+    """Default ASE relaxation settings for UMA relax runs."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    optimizer: str
+    fmax_eV_per_A: float
+    max_steps: int
+
+
 class UMAConfig(BaseModel):
-    """Configuration describing a future UMA run. Config only -- no UMA access."""
+    """UMA execution configuration: checkpoint, tasks, device, inference
+    settings, and default relaxation parameters. Loading/validating this
+    config never imports, downloads, authenticates to, or instantiates
+    UMA -- that only happens when `presage.uma.provider` is used."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -31,6 +44,8 @@ class UMAConfig(BaseModel):
     bulk_task: str
     interface_task: str
     device: str
+    inference_settings: str
+    relaxation: RelaxationConfig
 
 
 class DataConfig(BaseModel):

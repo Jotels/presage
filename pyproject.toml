@@ -48,6 +48,7 @@ select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.per-file-ignores]
 "src/presage/cli.py" = ["B008"]
+"src/presage/uma/cli.py" = ["B008"]
 
 [tool.mypy]
 python_version = "3.11"
@@ -60,8 +61,27 @@ module = [
     "pandas.*",
     "pyarrow.*",
     "yaml.*",
+    "fairchem.*",
 ]
 ignore_missing_imports = true
 
+# ASE and fairchem-core ship without type stubs / a py.typed marker. Their
+# public APIs are otherwise straightforward (Atoms, Calculator, optimizers,
+# MLIPPredictUnit); rather than littering call sites across the codebase
+# with per-line `# type: ignore[no-untyped-call]`, the small set of modules
+# that directly call into these libraries is exempted from
+# `disallow_untyped_calls` here. Everything else in `presage` stays strict.
+[[tool.mypy.overrides]]
+module = [
+    "presage.structures.model",
+    "presage.calc.engine",
+    "presage.uma.smoke",
+    "presage.uma.cli",
+]
+disallow_untyped_calls = false
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = [
+    "uma_integration: opt-in test that loads the real gated UMA checkpoint; requires PRESAGE_RUN_UMA_INTEGRATION=1.",
+]
