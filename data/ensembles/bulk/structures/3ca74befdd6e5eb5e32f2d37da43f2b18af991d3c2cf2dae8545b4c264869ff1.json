@@ -1,0 +1,1 @@
+{"schema_version":1,"structure_id":"3ca74befdd6e5eb5e32f2d37da43f2b18af991d3c2cf2dae8545b4c264869ff1","atomic_numbers":[42],"positions_A":[[0.0,0.0,0.0]],"cell_A":[[-1.5735,1.5735,1.5735],[1.5735,-1.5735,1.5735],[1.5735,1.5735,-1.5735]],"pbc":[true,true,true],"constraints":[],"formula":"Mo","n_atoms":1}
