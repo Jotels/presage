@@ -24,6 +24,9 @@ dependencies = [
     "typer>=0.27.2",
 ]
 
+[project.scripts]
+presage = "presage.cli:main"
+
 [build-system]
 requires = ["uv_build>=0.10.10,<0.11.0"]
 build-backend = "uv_build"
@@ -35,3 +38,30 @@ dev = [
     "pytest-cov>=7.1.0",
     "ruff>=0.16.7",
 ]
+
+[tool.ruff]
+line-length = 88
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B"]
+
+[tool.ruff.lint.per-file-ignores]
+"src/presage/cli.py" = ["B008"]
+
+[tool.mypy]
+python_version = "3.11"
+packages = ["presage"]
+strict = true
+warn_unused_ignores = true
+
+[[tool.mypy.overrides]]
+module = [
+    "pandas.*",
+    "pyarrow.*",
+    "yaml.*",
+]
+ignore_missing_imports = true
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

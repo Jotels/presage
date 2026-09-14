@@ -1,0 +1,19 @@
+project:
+  name: presage
+  seed: 42
+
+uma:
+  checkpoint: uma-s-1p2p1
+  bulk_task: omat
+  interface_task: oc25
+  device: cpu
+
+data:
+  legacy_root: catbot_legacy_data
+  processed_dir: data/processed
+
+structures:
+  generators:
+    - sqs
+    - ordered
+    - amorphous
