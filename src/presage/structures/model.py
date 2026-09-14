@@ -32,6 +32,16 @@ class FixAtomsSpec(BaseModel):
     type: Literal["FixAtoms"] = "FixAtoms"
     indices: list[int]
 
+    @model_validator(mode="after")
+    def _check_indices(self) -> FixAtomsSpec:
+        if any(i < 0 for i in self.indices):
+            raise ValueError(f"FixAtoms indices must be non-negative: {self.indices}")
+        if len(set(self.indices)) != len(self.indices):
+            raise ValueError(
+                f"FixAtoms indices must not contain duplicates: {self.indices}"
+            )
+        return self
+
 
 # The only supported constraint type in PR2. Extend deliberately, not
 # implicitly -- an unsupported constraint must fail loudly (see
@@ -71,6 +81,40 @@ class PortableStructure(BaseModel):
             raise ValueError("cell_A must be a 3x3 matrix")
         if len(self.pbc) != 3:
             raise ValueError("pbc must have length 3")
+        for constraint in self.constraints:
+            out_of_range = [i for i in constraint.indices if i >= n]
+            if out_of_range:
+                raise ValueError(
+                    f"FixAtoms indices {out_of_range} are out of range for n_atoms={n}"
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _check_structure_id_consistency(self) -> PortableStructure:
+        """`PortableStructure` is documented as authoritative: deserializing
+        JSON whose fields were tampered with (or corrupted) while leaving
+        the old `structure_id` in place must be rejected, not silently
+        trusted. Recompute the ID from the scientifically relevant fields
+        and require it to match what is stored.
+
+        `portable_from_ase` computes `structure_id` from the exact same
+        fields before constructing this model, so normal creation always
+        validates cleanly here.
+        """
+        recomputed = compute_structure_id(
+            atomic_numbers=self.atomic_numbers,
+            positions_A=self.positions_A,
+            cell_A=self.cell_A,
+            pbc=self.pbc,
+            constraints=[c.model_dump() for c in self.constraints],
+        )
+        if recomputed != self.structure_id:
+            raise ValueError(
+                "structure_id does not match the structure's own fields "
+                f"(stored={self.structure_id!r}, recomputed={recomputed!r}). "
+                "This PortableStructure has been tampered with or "
+                "corrupted."
+            )
         return self
 
 

@@ -156,18 +156,32 @@ and `batch` do not.
     spec.json              # CalculationSpec (authoritative)
     input_structure.json   # PortableStructure, input (authoritative)
     input.extxyz           # convenience/interop only
-    result.json             # CalculationResult (authoritative)
     final_structure.json    # PortableStructure, final (authoritative; if any)
     final.extxyz             # convenience/interop only
     trajectory.extxyz        # relaxations only; convenience/interop only
+    result.json              # CalculationResult (authoritative) -- written LAST
 ```
 
 The `.json` files are the authoritative record; `.extxyz` files are
 human-readable/interoperable convenience artifacts and are never relied on
 as the sole source of truth for reconstruction.
 
+**`result.json` is the completion marker**, written only after every other
+file has been written successfully. A calculation directory that exists
+but has no `result.json` is therefore, by definition, an incomplete/
+partial write (e.g. the process was killed mid-run) and is always safe to
+retry. `presage.calc.io.has_completed_result` is exactly this check.
+
 If `<output_root>/<calculation_id>/result.json` already exists, PRESAGE
 refuses to overwrite it unless `force=True` (CLI: `--force`) is passed.
+When a write does proceed -- because the directory was genuinely
+incomplete, or because the caller explicitly forced a replacement -- any
+pre-existing directory content is removed in full (only that exact
+`<calculation_id>` directory, never a parent) before writing begins, so a
+forced re-run can never leave stale artifacts from a previous run (e.g. a
+prior successful relaxation's `final_structure.json` / `trajectory.extxyz`)
+sitting next to a new, unrelated result.
+
 Failed calculations are written the same way as successful ones (status
 `"failed"`, with `error_type`/`error_message` populated and no fabricated
 scientific outputs) so a single failure never corrupts or blocks unrelated
@@ -175,6 +189,40 @@ calculations.
 
 PRESAGE refuses to write calculation outputs anywhere under a directory
 named `catbot_legacy_data` (`presage.calc.io.assert_safe_output_root`).
+
+### Cross-object integrity
+
+Before executing a calculation, `presage.calc.engine.run_calculation`
+requires `spec.structure_id == portable_from_ase(atoms).structure_id` --
+if a caller passes a `CalculationSpec` built from one structure alongside
+a different `Atoms` object, that is a provenance/programming bug, not a
+scientific failure, and raises `CalculationIntegrityError` immediately
+(before the calculator or optimizer ever runs) rather than producing a
+misleadingly-labeled `status="failed"` result under the wrong
+`calculation_id`.
+
+Before writing anything to disk, `presage.calc.io.write_calculation_outputs`
+similarly requires `spec.structure_id == input_atoms_structure.structure_id
+== outcome.result.input_structure_id`, `spec.calculation_id ==
+outcome.result.calculation_id`, and -- when a final structure exists --
+that its recomputed structure ID matches `outcome.result.final_structure_id`.
+Any mismatch raises `CalculationIntegrityError` and nothing is written.
+
+## Known limitation: sequential execution within a process
+
+The `UMAProvider` predictor/calculator cache (`presage.uma.provider`) is
+built for **sequential** calculations within a single Python process. FAIR
+Chemistry has an outstanding/known concern that sharing one loaded UMA/MoLE
+model across *simultaneous* threads is not safe, because inference can
+mutate model state (e.g. MOLE expert merging). PR2 does not implement any
+parallel/concurrent execution, and future HPC orchestration should **not**
+call the same cached predictor/calculator concurrently from multiple
+Python threads until that is explicitly validated against FAIR's
+guidance. The planned safe production model is **process/GPU-worker
+isolation** -- each worker process owns and sequentially uses its own
+predictor -- not shared in-process multithreading. Implementing that
+worker orchestration (multiprocessing, Slurm, etc.) is out of scope for
+PR2 and left to a later PR.
 
 ## Scope
 

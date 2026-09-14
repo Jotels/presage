@@ -163,3 +163,38 @@ def test_uma_smoke_with_relax_runs_tiny_relaxation(tmp_path, monkeypatch):
     assert result.exit_code == 0, result.stdout
     assert "cell relaxation smoke test" in result.stdout
     assert len(list(output.iterdir())) == 3
+
+
+def test_uma_check_rejects_mps_device(monkeypatch):
+    _patch_provider(monkeypatch)
+    result = runner.invoke(app, ["uma", "check", "--device", "mps"])
+    assert result.exit_code != 0
+    assert "mps" in result.stdout.lower() or "mps" in (result.stderr or "").lower()
+
+
+def test_uma_check_rejects_arbitrary_device(monkeypatch):
+    _patch_provider(monkeypatch)
+    result = runner.invoke(app, ["uma", "check", "--device", "banana"])
+    assert result.exit_code != 0
+
+
+def test_uma_single_point_rejects_invalid_inference_settings(tmp_path, monkeypatch):
+    _patch_provider(monkeypatch)
+    input_file = tmp_path / "cu.extxyz"
+    ase_write(input_file, bulk("Cu", "fcc"))
+
+    result = runner.invoke(
+        app,
+        [
+            "uma",
+            "single-point",
+            str(input_file),
+            "--device",
+            "cpu",
+            "--inference-settings",
+            "not-a-real-setting",
+            "--output",
+            str(tmp_path / "out"),
+        ],
+    )
+    assert result.exit_code != 0

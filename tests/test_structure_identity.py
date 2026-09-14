@@ -115,3 +115,92 @@ def test_recompute_structure_id_matches_original():
     atoms = bulk("Cu", "fcc")
     structure = portable_from_ase(atoms)
     assert recompute_structure_id(structure) == structure.structure_id
+
+
+def test_valid_json_round_trip_validates_cleanly():
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.set_constraint(FixAtoms(indices=[0]))
+    structure = portable_from_ase(atoms)
+
+    from presage.structures.model import PortableStructure
+
+    round_tripped = PortableStructure.model_validate_json(structure.model_dump_json())
+    assert round_tripped.structure_id == structure.structure_id
+
+
+def test_tampered_position_with_stale_structure_id_is_rejected():
+    from pydantic import ValidationError
+
+    from presage.structures.model import PortableStructure
+
+    atoms = bulk("Cu", "fcc")
+    structure = portable_from_ase(atoms)
+    raw = structure.model_dump()
+    raw["positions_A"][0][0] += 1.0  # tamper, leave structure_id stale
+
+    with pytest.raises(ValidationError):
+        PortableStructure.model_validate(raw)
+
+
+def test_tampered_atomic_number_with_stale_structure_id_is_rejected():
+    from pydantic import ValidationError
+
+    from presage.structures.model import PortableStructure
+
+    atoms = bulk("Cu", "fcc")
+    structure = portable_from_ase(atoms)
+    raw = structure.model_dump()
+    raw["atomic_numbers"][0] = 79  # tamper (Cu -> Au), leave structure_id stale
+
+    with pytest.raises(ValidationError):
+        PortableStructure.model_validate(raw)
+
+
+def test_fixatoms_index_out_of_range_is_rejected():
+    from pydantic import ValidationError
+
+    from presage.structures.identity import compute_structure_id
+    from presage.structures.model import FixAtomsSpec, PortableStructure
+
+    atomic_numbers = [29]
+    positions_A = [[0.0, 0.0, 0.0]]
+    cell_A = [[3.6, 0.0, 0.0], [0.0, 3.6, 0.0], [0.0, 0.0, 3.6]]
+    pbc = [True, True, True]
+    constraints = [FixAtomsSpec(indices=[5])]  # only 1 atom (index 0) exists
+    structure_id = compute_structure_id(
+        atomic_numbers=atomic_numbers,
+        positions_A=positions_A,
+        cell_A=cell_A,
+        pbc=pbc,
+        constraints=[c.model_dump() for c in constraints],
+    )
+
+    with pytest.raises(ValidationError):
+        PortableStructure(
+            structure_id=structure_id,
+            atomic_numbers=atomic_numbers,
+            positions_A=positions_A,
+            cell_A=cell_A,
+            pbc=pbc,
+            constraints=constraints,
+            formula="Cu",
+            n_atoms=1,
+        )
+
+
+def test_fixatoms_negative_index_is_rejected():
+    from pydantic import ValidationError
+
+    from presage.structures.model import FixAtomsSpec
+
+    with pytest.raises(ValidationError):
+        FixAtomsSpec(indices=[-1])
+
+
+def test_fixatoms_duplicate_indices_rejected():
+    from pydantic import ValidationError
+
+    from presage.structures.model import FixAtomsSpec
+
+    with pytest.raises(ValidationError):
+        FixAtomsSpec(indices=[0, 0])

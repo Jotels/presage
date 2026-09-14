@@ -21,11 +21,20 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
+from presage.literals import InferenceSettingName, OptimizerName
+
 CALCULATION_SCHEMA_VERSION = 1
 
 CalculationMode = Literal["single_point", "relax_positions", "relax_cell"]
-InferenceSettingName = Literal["default", "batch", "turbo"]
-OptimizerName = Literal["LBFGS", "FIRE"]
+
+# Re-exported for backwards compatibility with existing imports.
+__all__ = [
+    "CALCULATION_SCHEMA_VERSION",
+    "CalculationMode",
+    "CalculationSpec",
+    "InferenceSettingName",
+    "OptimizerName",
+]
 
 _RELAX_MODES = {"relax_positions", "relax_cell"}
 

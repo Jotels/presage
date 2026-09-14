@@ -4,6 +4,12 @@ Real UMA model loading always goes through `presage.uma.provider.get_provider`,
 imported into this module's namespace so tests can monkeypatch
 `presage.uma.cli.get_provider` to inject a fake provider/calculator instead
 of downloading and running the real gated model.
+
+Device and inference-settings strings are validated once, up front, via
+`presage.uma.provider.validate_device_request` / `resolve_inference_settings`
+-- those are pure validation (no network/model access), so every command
+fails cleanly on `--device mps` or `--inference-settings banana` before
+doing anything else.
 """
 
 from __future__ import annotations
@@ -18,11 +24,23 @@ from ase.io import read as ase_read
 
 from presage.calc.engine import ExecutionOutcome, run_calculation
 from presage.calc.io import write_calculation_outputs
-from presage.calc.spec import CalculationMode, CalculationSpec, InferenceSettingName
+from presage.calc.spec import CalculationMode, CalculationSpec
 from presage.config import PresageConfig, load_config
-from presage.errors import CalculationAlreadyExistsError, UnsafeOutputRootError
+from presage.errors import (
+    CalculationAlreadyExistsError,
+    CalculationIntegrityError,
+    DeviceUnavailableError,
+    InvalidDeviceError,
+    InvalidInferenceSettingsError,
+    UnsafeOutputRootError,
+)
+from presage.literals import DeviceRequest, InferenceSettingName, OptimizerName
 from presage.structures.model import portable_from_ase
-from presage.uma.provider import DeviceRequest, get_provider
+from presage.uma.provider import (
+    get_provider,
+    resolve_inference_settings,
+    validate_device_request,
+)
 from presage.uma.smoke import bcc_molybdenum, fcc_nickel, perturbed_fcc_nickel
 
 uma_app = typer.Typer(
@@ -35,6 +53,11 @@ _MODE_MAP: dict[str, CalculationMode] = {
 }
 
 
+def _fail(message: str) -> typer.Exit:
+    typer.echo(message, err=True)
+    return typer.Exit(code=1)
+
+
 def _resolve_settings(
     config: Path | None,
     *,
@@ -42,12 +65,27 @@ def _resolve_settings(
     task: str | None,
     device: str,
     inference_settings: str | None,
-) -> tuple[PresageConfig, str, str, str]:
+) -> tuple[PresageConfig, str, str, DeviceRequest, InferenceSettingName]:
+    """Load config and validate device/inference-settings up front, so
+    every `presage uma ...` command fails cleanly and immediately on an
+    invalid `--device` or `--inference-settings` (e.g. "mps", "banana")
+    rather than surfacing a confusing error deep inside FAIR."""
     cfg = load_config(config)
     resolved_checkpoint = checkpoint or cfg.uma.checkpoint
     resolved_task = task or cfg.uma.bulk_task
-    resolved_inference = inference_settings or cfg.uma.inference_settings
-    return cfg, resolved_checkpoint, resolved_task, resolved_inference
+    resolved_inference_raw = inference_settings or cfg.uma.inference_settings
+    try:
+        validated_device = validate_device_request(device)
+        validated_inference = resolve_inference_settings(resolved_inference_raw)
+    except (InvalidDeviceError, InvalidInferenceSettingsError) as exc:
+        raise _fail(str(exc)) from exc
+    return (
+        cfg,
+        resolved_checkpoint,
+        resolved_task,
+        validated_device,
+        validated_inference,
+    )
 
 
 def _run_and_write(
@@ -60,7 +98,7 @@ def _run_and_write(
     device: DeviceRequest,
     output: Path,
     force: bool,
-    optimizer: str | None = None,
+    optimizer: OptimizerName | None = None,
     fmax_eV_per_A: float | None = None,
     max_steps: int | None = None,
 ) -> tuple[CalculationSpec, ExecutionOutcome, Path]:
@@ -71,13 +109,21 @@ def _run_and_write(
         task_name=task_name,
         calculation_mode=calculation_mode,
         inference_settings=inference_settings,
-        optimizer=optimizer,  # type: ignore[arg-type]
+        optimizer=optimizer,
         fmax_eV_per_A=fmax_eV_per_A,
         max_steps=max_steps,
     )
-    calculator, resolved_device = get_provider(checkpoint).get_calculator(
-        task_name=task_name, device=device, inference_settings=inference_settings
-    )
+    try:
+        calculator, resolved_device = get_provider(checkpoint).get_calculator(
+            task_name=task_name, device=device, inference_settings=inference_settings
+        )
+    except (
+        InvalidDeviceError,
+        InvalidInferenceSettingsError,
+        DeviceUnavailableError,
+    ) as exc:
+        raise _fail(str(exc)) from exc
+
     outcome = run_calculation(
         atoms=atoms,
         spec=spec,
@@ -93,9 +139,12 @@ def _run_and_write(
             outcome=outcome,
             force=force,
         )
-    except (CalculationAlreadyExistsError, UnsafeOutputRootError) as exc:
-        typer.echo(str(exc), err=True)
-        raise typer.Exit(code=1) from exc
+    except (
+        CalculationAlreadyExistsError,
+        UnsafeOutputRootError,
+        CalculationIntegrityError,
+    ) as exc:
+        raise _fail(str(exc)) from exc
     return spec, outcome, out_dir
 
 
@@ -128,28 +177,35 @@ def check(
 ) -> None:
     """Resolve config/device, load the UMA predictor, and build a
     calculator, reporting success and non-secret environment info."""
-    _cfg, resolved_checkpoint, resolved_task, resolved_inference = _resolve_settings(
-        config,
-        checkpoint=checkpoint,
-        task=task,
-        device=device,
-        inference_settings=inference_settings,
+    _cfg, resolved_checkpoint, resolved_task, validated_device, validated_inference = (
+        _resolve_settings(
+            config,
+            checkpoint=checkpoint,
+            task=task,
+            device=device,
+            inference_settings=inference_settings,
+        )
     )
     try:
         _calculator, resolved_device = get_provider(resolved_checkpoint).get_calculator(
             task_name=resolved_task,
-            device=device,  # type: ignore[arg-type]
-            inference_settings=resolved_inference,
+            device=validated_device,
+            inference_settings=validated_inference,
         )
+    except (
+        InvalidDeviceError,
+        InvalidInferenceSettingsError,
+        DeviceUnavailableError,
+    ) as exc:
+        raise _fail(f"UMA check failed: {type(exc).__name__}: {exc}") from exc
     except Exception as exc:  # noqa: BLE001
-        typer.echo(f"UMA check failed: {type(exc).__name__}: {exc}", err=True)
-        raise typer.Exit(code=1) from exc
+        raise _fail(f"UMA check failed: {type(exc).__name__}: {exc}") from exc
 
     typer.echo("UMA check: OK")
     typer.echo(f"checkpoint: {resolved_checkpoint}")
     typer.echo(f"task: {resolved_task}")
-    typer.echo(f"inference_settings: {resolved_inference}")
-    typer.echo(f"requested_device: {device}")
+    typer.echo(f"inference_settings: {validated_inference}")
+    typer.echo(f"requested_device: {validated_device}")
     typer.echo(f"resolved_device: {resolved_device}")
     typer.echo(f"ase_version: {ase.__version__}")
 
@@ -166,12 +222,14 @@ def single_point(
     config: Annotated[Path | None, typer.Option("--config")] = None,
 ) -> None:
     """Run a single-point UMA calculation (energy, forces, stress)."""
-    _cfg, resolved_checkpoint, resolved_task, resolved_inference = _resolve_settings(
-        config,
-        checkpoint=checkpoint,
-        task=task,
-        device=device,
-        inference_settings=inference_settings,
+    _cfg, resolved_checkpoint, resolved_task, validated_device, validated_inference = (
+        _resolve_settings(
+            config,
+            checkpoint=checkpoint,
+            task=task,
+            device=device,
+            inference_settings=inference_settings,
+        )
     )
     atoms = ase_read(input_file)
     assert isinstance(atoms, Atoms)
@@ -180,8 +238,8 @@ def single_point(
         checkpoint=resolved_checkpoint,
         task_name=resolved_task,
         calculation_mode="single_point",
-        inference_settings=resolved_inference,  # type: ignore[arg-type]
-        device=device,  # type: ignore[arg-type]
+        inference_settings=validated_inference,
+        device=validated_device,
         output=output,
         force=force,
     )
@@ -204,17 +262,16 @@ def relax(
 ) -> None:
     """Run a UMA structure relaxation (fixed cell or cell+positions)."""
     if mode not in _MODE_MAP:
-        typer.echo(
-            f"Invalid --mode {mode!r}; expected one of {list(_MODE_MAP)}", err=True
-        )
-        raise typer.Exit(code=1)
+        raise _fail(f"Invalid --mode {mode!r}; expected one of {list(_MODE_MAP)}")
 
-    cfg, resolved_checkpoint, resolved_task, resolved_inference = _resolve_settings(
-        config,
-        checkpoint=checkpoint,
-        task=task,
-        device=device,
-        inference_settings=inference_settings,
+    cfg, resolved_checkpoint, resolved_task, validated_device, validated_inference = (
+        _resolve_settings(
+            config,
+            checkpoint=checkpoint,
+            task=task,
+            device=device,
+            inference_settings=inference_settings,
+        )
     )
     atoms = ase_read(input_file)
     assert isinstance(atoms, Atoms)
@@ -223,8 +280,8 @@ def relax(
         checkpoint=resolved_checkpoint,
         task_name=resolved_task,
         calculation_mode=_MODE_MAP[mode],
-        inference_settings=resolved_inference,  # type: ignore[arg-type]
-        device=device,  # type: ignore[arg-type]
+        inference_settings=validated_inference,
+        device=validated_device,
         output=output,
         force=force,
         optimizer=cfg.uma.relaxation.optimizer,
@@ -249,12 +306,14 @@ def smoke(
     """Deterministic built-in smoke test: OMat single points on tiny fcc Ni
     / bcc Mo cells, optionally plus a tiny (not-necessarily-converged)
     cell relaxation smoke test."""
-    cfg, resolved_checkpoint, resolved_task, resolved_inference = _resolve_settings(
-        config,
-        checkpoint=checkpoint,
-        task=task,
-        device=device,
-        inference_settings=inference_settings,
+    cfg, resolved_checkpoint, resolved_task, validated_device, validated_inference = (
+        _resolve_settings(
+            config,
+            checkpoint=checkpoint,
+            task=task,
+            device=device,
+            inference_settings=inference_settings,
+        )
     )
 
     for name, atoms in [("fcc-Ni", fcc_nickel()), ("bcc-Mo", bcc_molybdenum())]:
@@ -263,8 +322,8 @@ def smoke(
             checkpoint=resolved_checkpoint,
             task_name=resolved_task,
             calculation_mode="single_point",
-            inference_settings=resolved_inference,  # type: ignore[arg-type]
-            device=device,  # type: ignore[arg-type]
+            inference_settings=validated_inference,
+            device=validated_device,
             output=output,
             force=force,
         )
@@ -279,8 +338,8 @@ def smoke(
             checkpoint=resolved_checkpoint,
             task_name=resolved_task,
             calculation_mode="relax_cell",
-            inference_settings=resolved_inference,  # type: ignore[arg-type]
-            device=device,  # type: ignore[arg-type]
+            inference_settings=validated_inference,
+            device=validated_device,
             output=output,
             force=force,
             optimizer=cfg.uma.relaxation.optimizer,

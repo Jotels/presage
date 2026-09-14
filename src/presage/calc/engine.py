@@ -28,6 +28,7 @@ from ase.optimize import FIRE, LBFGS
 
 from presage.calc.result import CalculationResult, CalculationStatus
 from presage.calc.spec import CalculationSpec
+from presage.errors import CalculationIntegrityError
 from presage.structures.model import portable_from_ase
 
 _OPTIMIZER_CLASSES = {"LBFGS": LBFGS, "FIRE": FIRE}
@@ -78,9 +79,28 @@ def run_calculation(
     Never raises for scientific/execution failures: those are captured as
     `status="failed"` results so a single failed calculation cannot corrupt
     unrelated calculations or crash a batch driver.
+
+    DOES raise `CalculationIntegrityError`, before touching the calculator
+    or optimizer at all, if `spec.structure_id` does not match the actual
+    structure ID of `atoms`. That mismatch means the caller is about to
+    execute a calculation under an ID that does not describe the structure
+    actually being run -- a provenance/programming integrity error, not a
+    scientific model failure, so it is never downgraded into a misleading
+    `status="failed"` result under the wrong `calculation_id`.
     """
     started_at = datetime.now(UTC)
     input_structure = portable_from_ase(atoms)
+
+    if input_structure.structure_id != spec.structure_id:
+        raise CalculationIntegrityError(
+            "CalculationSpec.structure_id does not match the actual "
+            "structure being executed: "
+            f"spec.structure_id={spec.structure_id!r} vs. "
+            f"portable_from_ase(atoms).structure_id="
+            f"{input_structure.structure_id!r}. Refusing to run a "
+            "calculation under a calculation_id that does not describe "
+            "the structure actually being calculated."
+        )
 
     calculation_id = spec.calculation_id
     input_structure_id = input_structure.structure_id

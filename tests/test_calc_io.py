@@ -174,3 +174,145 @@ def test_refuses_to_write_under_catbot_legacy_data(tmp_path):
     protected = tmp_path / "catbot_legacy_data" / "uma_output"
     with pytest.raises(UnsafeOutputRootError):
         assert_safe_output_root(protected)
+
+
+def _relax_outcome(atoms, calculator):
+    structure = portable_from_ase(atoms)
+    spec = CalculationSpec(
+        structure_id=structure.structure_id,
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="relax_positions",
+        inference_settings="batch",
+        optimizer="LBFGS",
+        fmax_eV_per_A=1e-3,
+        max_steps=200,
+    )
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=calculator,
+        requested_device="cpu",
+        resolved_device="cpu",
+    )
+    return structure, spec, outcome
+
+
+def test_force_replace_with_failed_outcome_leaves_no_stale_artifacts(tmp_path):
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.rattle(stdev=0.05, seed=9)
+
+    # First: a genuinely successful relaxation with a trajectory/final structure.
+    structure, spec, success_outcome = _relax_outcome(atoms, FakeHarmonicCalculator())
+    assert success_outcome.result.status == "success"
+    out_dir = write_calculation_outputs(
+        output_root=tmp_path,
+        spec=spec,
+        input_atoms_structure=structure,
+        outcome=success_outcome,
+    )
+    assert (out_dir / "final_structure.json").is_file()
+    assert (out_dir / "final.extxyz").is_file()
+    assert (out_dir / "trajectory.extxyz").is_file()
+
+    # Force-replace with a failed outcome for the *same* calculation_id.
+    _structure2, spec2, failed_outcome = _relax_outcome(atoms, FailingCalculator())
+    assert failed_outcome.result.status == "failed"
+    assert spec2.calculation_id == spec.calculation_id
+
+    write_calculation_outputs(
+        output_root=tmp_path,
+        spec=spec2,
+        input_atoms_structure=structure,
+        outcome=failed_outcome,
+        force=True,
+    )
+
+    result = read_result(out_dir)
+    assert result.status == "failed"
+    assert (out_dir / "spec.json").is_file()
+    assert (out_dir / "input_structure.json").is_file()
+    assert not (out_dir / "final_structure.json").exists()
+    assert not (out_dir / "final.extxyz").exists()
+    assert not (out_dir / "trajectory.extxyz").exists()
+
+
+def test_partial_directory_without_result_json_is_safely_retried(tmp_path):
+    atoms = bulk("Cu", "fcc")
+    structure, spec, outcome = _single_point_outcome(atoms)
+    out_dir = tmp_path / spec.calculation_id
+
+    # Simulate a crash mid-write: spec.json exists, result.json does not.
+    out_dir.mkdir(parents=True)
+    (out_dir / "spec.json").write_text(spec.model_dump_json())
+    (out_dir / "stale_partial_marker.txt").write_text("leftover from a crashed run")
+    assert not has_completed_result(out_dir)
+
+    written_dir = write_calculation_outputs(
+        output_root=tmp_path,
+        spec=spec,
+        input_atoms_structure=structure,
+        outcome=outcome,
+    )
+
+    assert written_dir == out_dir
+    assert has_completed_result(out_dir)
+    assert not (out_dir / "stale_partial_marker.txt").exists()
+    result = read_result(out_dir)
+    assert result.status == "success"
+
+
+def test_result_json_is_the_completion_marker(tmp_path):
+    atoms = bulk("Cu", "fcc")
+    structure, spec, outcome = _single_point_outcome(atoms)
+    out_dir = tmp_path / spec.calculation_id
+    out_dir.mkdir(parents=True)
+
+    assert has_completed_result(out_dir) is False
+    (out_dir / "spec.json").write_text(spec.model_dump_json())
+    assert has_completed_result(out_dir) is False
+    (out_dir / "result.json").write_text(outcome.result.model_dump_json())
+    assert has_completed_result(out_dir) is True
+
+
+def test_mismatched_spec_and_input_structure_rejected_before_write(tmp_path):
+    from presage.errors import CalculationIntegrityError
+
+    atoms = bulk("Cu", "fcc")
+    other_atoms = bulk("Ni", "fcc")
+    structure, spec, outcome = _single_point_outcome(atoms)
+    wrong_structure = portable_from_ase(other_atoms)
+
+    with pytest.raises(CalculationIntegrityError):
+        write_calculation_outputs(
+            output_root=tmp_path,
+            spec=spec,
+            input_atoms_structure=wrong_structure,
+            outcome=outcome,
+        )
+    assert not (tmp_path / spec.calculation_id).exists()
+
+
+def test_mismatched_calculation_id_rejected_before_write(tmp_path):
+    from presage.errors import CalculationIntegrityError
+
+    atoms = bulk("Cu", "fcc")
+    structure, spec, outcome = _single_point_outcome(atoms)
+
+    other_spec = CalculationSpec(
+        structure_id=structure.structure_id,
+        checkpoint="a-different-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+    assert other_spec.calculation_id != outcome.result.calculation_id
+
+    with pytest.raises(CalculationIntegrityError):
+        write_calculation_outputs(
+            output_root=tmp_path,
+            spec=other_spec,
+            input_atoms_structure=structure,
+            outcome=outcome,
+        )
+    assert not (tmp_path / other_spec.calculation_id).exists()

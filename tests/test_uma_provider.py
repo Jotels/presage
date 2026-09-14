@@ -154,3 +154,65 @@ def test_hf_token_never_appears_in_written_outputs(tmp_path, monkeypatch):
 
     for path in out_dir.iterdir():
         assert "hf_super_secret_dummy_value_do_not_leak" not in path.read_text()
+
+
+def test_mps_is_rejected_at_runtime():
+    from presage.errors import InvalidDeviceError
+
+    with pytest.raises(InvalidDeviceError):
+        resolve_device("mps")
+
+
+def test_metal_is_rejected_at_runtime():
+    from presage.errors import InvalidDeviceError
+
+    with pytest.raises(InvalidDeviceError):
+        resolve_device("metal")
+
+
+def test_arbitrary_device_string_is_rejected_at_runtime():
+    from presage.errors import InvalidDeviceError
+
+    with pytest.raises(InvalidDeviceError):
+        resolve_device("banana")
+
+
+def test_invalid_inference_settings_rejected_at_runtime():
+    from presage.errors import InvalidInferenceSettingsError
+    from presage.uma.provider import resolve_inference_settings
+
+    with pytest.raises(InvalidInferenceSettingsError):
+        resolve_inference_settings("banana")
+
+
+def test_valid_inference_settings_pass_through():
+    from presage.uma.provider import resolve_inference_settings
+
+    for name in ("default", "batch", "turbo"):
+        assert resolve_inference_settings(name) == name
+
+
+def test_provider_get_calculator_rejects_mps_before_touching_fairchem(monkeypatch):
+    from presage.errors import InvalidDeviceError
+
+    calls: list = []
+    calc_calls: list = []
+    _patch_fairchem(monkeypatch, calls, calc_calls)
+
+    p = UMAProvider("uma-s-1p2p1")
+    with pytest.raises(InvalidDeviceError):
+        p.get_calculator(task_name="omat", device="mps", inference_settings="batch")
+    assert calls == []
+
+
+def test_provider_get_calculator_rejects_invalid_inference_settings(monkeypatch):
+    from presage.errors import InvalidInferenceSettingsError
+
+    calls: list = []
+    calc_calls: list = []
+    _patch_fairchem(monkeypatch, calls, calc_calls)
+
+    p = UMAProvider("uma-s-1p2p1")
+    with pytest.raises(InvalidInferenceSettingsError):
+        p.get_calculator(task_name="omat", device="cpu", inference_settings="banana")
+    assert calls == []

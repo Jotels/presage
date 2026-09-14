@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 
 import numpy as np
+import pytest
 from ase.build import bulk
 from ase.calculators.emt import EMT
 from ase.constraints import FixAtoms
@@ -220,3 +221,51 @@ def test_one_failed_calculation_does_not_affect_a_subsequent_one():
 
     assert failed.result.status == "failed"
     assert ok.result.status == "success"
+
+
+def test_matching_spec_and_atoms_run_successfully():
+    atoms = bulk("Cu", "fcc")
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=FakeHarmonicCalculator(),
+        requested_device="cpu",
+        resolved_device="cpu",
+    )
+    assert outcome.result.status == "success"
+
+
+def test_mismatched_spec_structure_id_is_rejected_before_calculator_runs():
+    from presage.errors import CalculationIntegrityError
+
+    atoms = bulk("Cu", "fcc")
+    other_atoms = bulk("Ni", "fcc")
+    spec = CalculationSpec(
+        structure_id=_structure_id(other_atoms),  # deliberately wrong
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+
+    class _ExplodingCalculator(FakeHarmonicCalculator):
+        def calculate(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            raise AssertionError(
+                "calculator must never be invoked on a structure/spec mismatch"
+            )
+
+    with pytest.raises(CalculationIntegrityError):
+        run_calculation(
+            atoms=atoms,
+            spec=spec,
+            calculator=_ExplodingCalculator(),
+            requested_device="cpu",
+            resolved_device="cpu",
+        )
