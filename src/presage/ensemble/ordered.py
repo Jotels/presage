@@ -20,9 +20,9 @@ recorded in provenance and is a starting-geometry choice only.
 from __future__ import annotations
 
 import json
+from importlib import metadata as importlib_metadata
 from typing import Any
 
-import pymatgen.core
 from pymatgen.analysis.prototypes import AFLOW_PROTOTYPE_LIBRARY
 from pymatgen.core.structure import Structure
 from pymatgen.io.ase import AseAtomsAdaptor
@@ -39,6 +39,18 @@ ORDERED_GENERATOR_NAME = "aflow_prototype"
 ORDERED_GENERATOR_VERSION = "1"
 
 PROTOTYPE_SOURCE = "pymatgen packaged AFLOW Library of Crystallographic Prototypes"
+
+
+def _pymatgen_version_info() -> dict[str, str]:
+    """Both the full `pymatgen` distribution (which packages
+    `AFLOW_PROTOTYPE_LIBRARY`) and the separate `pymatgen-core` distribution
+    (which `pymatgen.core.__version__` actually reports), looked up
+    explicitly via `importlib.metadata` rather than guessed from a single
+    ambiguous `__version__` attribute."""
+    return {
+        "pymatgen_version": importlib_metadata.version("pymatgen"),
+        "pymatgen_core_version": importlib_metadata.version("pymatgen-core"),
+    }
 
 
 def find_prototype_entry(aflow_label: str) -> dict[str, Any] | None:
@@ -70,6 +82,7 @@ def recover_ordered_phase(
 ) -> tuple[GeneratedStructure | None, list[GenerationIssue]]:
     """Recover one ordered anchor, or explain why it could not be recovered."""
     issues: list[GenerationIssue] = []
+    versions = _pymatgen_version_info()
     context: dict[str, Any] = {
         "family": "ordered",
         "subtype": phase.name,
@@ -96,7 +109,7 @@ def recover_ordered_phase(
                             phase.expected_space_group_number
                         ),
                         "prototype_source": PROTOTYPE_SOURCE,
-                        "pymatgen_version": pymatgen.core.__version__,
+                        **versions,
                     },
                     sort_keys=True,
                 ),
@@ -116,9 +129,7 @@ def recover_ordered_phase(
                     f"{phase.name!r} was not found in the packaged pymatgen "
                     "prototype library; no fallback structure was fabricated."
                 ),
-                details_json=json.dumps(
-                    {"pymatgen_version": pymatgen.core.__version__}, sort_keys=True
-                ),
+                details_json=json.dumps(versions, sort_keys=True),
                 **context,
             )
         )
@@ -203,7 +214,7 @@ def recover_ordered_phase(
         "species_substitution": dict(phase.species_map),
         "volume_per_atom_A3_before_rescale": round(volume_per_atom_before, 6),
         "volume_per_atom_A3_after_rescale": round(volume_per_atom_after, 6),
-        "pymatgen_version": pymatgen.core.__version__,
+        **versions,
         "note": phase.note,
     }
 
@@ -229,7 +240,7 @@ def recover_ordered_phase(
             "space_group_number": spg_number,
             "space_group_symbol": spg_symbol,
             "prototype_source": PROTOTYPE_SOURCE,
-            "pymatgen_version": pymatgen.core.__version__,
+            **versions,
             "species_substitution_json": json.dumps(
                 dict(phase.species_map), sort_keys=True
             ),

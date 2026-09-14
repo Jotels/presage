@@ -69,11 +69,19 @@ class AuditReport:
 def audit_bulk_ensemble(root: Path, config: BulkEnsembleConfig) -> AuditReport:
     report = AuditReport()
 
+    def add(
+        code: str,
+        severity: IssueSeverity,
+        message: str,
+        structure_id: str | None = None,
+    ) -> None:
+        report.findings.append(AuditFinding(code, severity, message, structure_id))
+
     def fail(code: str, message: str, structure_id: str | None = None) -> None:
-        report.findings.append(AuditFinding(code, "error", message, structure_id))
+        add(code, "error", message, structure_id)
 
     def warn(code: str, message: str, structure_id: str | None = None) -> None:
-        report.findings.append(AuditFinding(code, "warning", message, structure_id))
+        add(code, "warning", message, structure_id)
 
     for name in _REQUIRED_FILES:
         if not (root / name).is_file():
@@ -100,6 +108,7 @@ def audit_bulk_ensemble(root: Path, config: BulkEnsembleConfig) -> AuditReport:
     hypotheses = pd.read_csv(root / "composition_hypotheses.csv")
     support = pd.read_csv(root / "experiment_composition_support.csv")
     structures = pd.read_csv(root / "structures.csv")
+    issues = pd.read_csv(root / "generation_issues.csv")
 
     _audit_hypotheses(hypotheses, fail)
     report.n_experiments, report.n_links = _audit_support(
@@ -108,7 +117,11 @@ def audit_bulk_ensemble(root: Path, config: BulkEnsembleConfig) -> AuditReport:
     report.n_structures_checked = _audit_structures(
         root, structures, hypotheses, config, fail, warn
     )
-    _audit_manifest_counts(manifest, hypotheses, support, structures, fail)
+    _audit_generation_issues(issues, manifest, add, fail)
+    _audit_manifest_counts(
+        manifest, hypotheses, support, structures, issues, report.n_experiments, fail
+    )
+    _audit_source_provenance(manifest, fail, warn)
     return report
 
 
@@ -352,23 +365,99 @@ def _audit_structures(
     return checked
 
 
+_VALID_ISSUE_SEVERITIES = ("error", "warning", "info")
+_REQUIRED_ISSUE_COLUMNS = ("issue_code", "severity", "message")
+
+
+def _audit_generation_issues(
+    issues: pd.DataFrame, manifest: dict[str, Any], add: Any, fail: Any
+) -> None:
+    """Surface every recorded generation issue as an audit finding, with
+    its recorded severity preserved. A generated ensemble that shipped with
+    a warning must audit as having that warning -- not as clean."""
+    missing_columns = set(_REQUIRED_ISSUE_COLUMNS) - set(issues.columns)
+    if missing_columns:
+        fail(
+            "malformed_generation_issues_table",
+            f"generation_issues.csv is missing required columns: "
+            f"{sorted(missing_columns)}",
+        )
+        return
+
+    for row in issues.to_dict("records"):
+        severity = row.get("severity")
+        issue_code = row.get("issue_code")
+        message = row.get("message")
+        if severity not in _VALID_ISSUE_SEVERITIES:
+            fail(
+                "malformed_generation_issue_row",
+                f"generation_issues.csv row has invalid severity {severity!r} "
+                f"(issue_code={issue_code!r}); expected one of "
+                f"{_VALID_ISSUE_SEVERITIES}",
+            )
+            continue
+        if not isinstance(issue_code, str) or not issue_code:
+            fail(
+                "malformed_generation_issue_row",
+                f"generation_issues.csv row has an empty/missing issue_code: {row}",
+            )
+            continue
+        if not isinstance(message, str) or not message:
+            fail(
+                "malformed_generation_issue_row",
+                f"generation_issues.csv row {issue_code!r} has an empty/missing "
+                "message",
+            )
+            continue
+        structure_id = row.get("structure_id")
+        structure_id = str(structure_id) if isinstance(structure_id, str) else None
+        add(issue_code, severity, message, structure_id)
+
+    actual_n_issues = len(issues)
+    if "n_issues" in manifest and int(manifest["n_issues"]) != actual_n_issues:
+        fail(
+            "manifest_count_mismatch",
+            f"manifest n_issues={manifest['n_issues']} but generation_issues.csv "
+            f"holds {actual_n_issues} rows",
+        )
+
+    if "issue_code" in issues.columns:
+        actual_by_code = dict(sorted(Counter(issues["issue_code"]).items()))
+        declared_by_code = manifest.get("issues_by_code")
+        if declared_by_code is not None and actual_by_code != {
+            str(k): int(v) for k, v in sorted(declared_by_code.items())
+        }:
+            fail(
+                "manifest_issues_by_code_mismatch",
+                f"manifest issues_by_code {declared_by_code} disagrees with "
+                f"{actual_by_code}",
+            )
+
+
 def _audit_manifest_counts(
     manifest: dict[str, Any],
     hypotheses: pd.DataFrame,
     support: pd.DataFrame,
     structures: pd.DataFrame,
+    issues: pd.DataFrame,
+    n_experiments: int,
     fail: Any,
 ) -> None:
+    n_deposit_candidates = int(hypotheses["is_deposit_candidate"].astype(bool).sum())
     expectations = (
+        ("n_experiments", n_experiments),
         ("n_composition_hypotheses", len(hypotheses)),
+        ("n_deposit_candidate_compositions", n_deposit_candidates),
         ("n_experiment_composition_links", len(support)),
         ("n_structures", len(structures)),
+        ("n_issues", len(issues)),
     )
     for key, actual in expectations:
         if key in manifest and int(manifest[key]) != actual:
             fail(
                 "manifest_count_mismatch",
-                f"manifest {key}={manifest[key]} but table holds {actual}",
+                f"manifest {key}={manifest[key]} but independently derived value "
+                f"is {actual}",
             )
     families = Counter(str(f) for f in structures["family"])
     declared = manifest.get("structures_by_family") or {}
@@ -379,4 +468,79 @@ def _audit_manifest_counts(
             "manifest_family_counts_mismatch",
             f"manifest structures_by_family {declared} disagrees with "
             f"{dict(sorted(families.items()))}",
+        )
+
+
+def _resolve_source_path(path_str: str) -> Path:
+    path = Path(path_str)
+    return path if path.is_absolute() else Path.cwd() / path
+
+
+def _check_source_hash(
+    *,
+    label: str,
+    path_str: str | None,
+    expected_sha256: str | None,
+    fail: Any,
+    warn: Any,
+) -> None:
+    """Verify a recorded source file (config or curated experiment table)
+    still hashes to what the manifest recorded at generation time.
+
+    A source path that cannot be resolved (e.g. auditing on a different
+    machine/checkout) is reported as a warning, never treated as a
+    structural failure of the ensemble itself.
+    """
+    if not path_str or not expected_sha256:
+        return
+    resolved = _resolve_source_path(path_str)
+    if not resolved.is_file():
+        warn(
+            "source_file_unavailable_for_hash_check",
+            f"{label} recorded at {path_str!r} could not be found for hash "
+            "verification (expected if auditing on a different machine or "
+            "location); its recorded hash was not verified.",
+        )
+        return
+    actual = sha256_file(resolved)
+    if actual != expected_sha256:
+        fail(
+            "source_file_hash_mismatch",
+            f"{label} at {resolved} has sha256 {actual}, but the manifest "
+            f"recorded {expected_sha256} at generation time -- the source file "
+            "has changed since this ensemble was generated.",
+        )
+
+
+_EXPECTED_EXPERIMENTS_INPUT_COLUMNS = ["presage_experiment_id"]
+
+
+def _audit_source_provenance(manifest: dict[str, Any], fail: Any, warn: Any) -> None:
+    """PR3's anti-leakage contract: verify the recorded config/experiment
+    source files are unchanged, and that only the experiment identifier
+    column was ever read from the curated table."""
+    _check_source_hash(
+        label="config file",
+        path_str=manifest.get("config_path"),
+        expected_sha256=manifest.get("config_sha256"),
+        fail=fail,
+        warn=warn,
+    )
+    _check_source_hash(
+        label="experiments input file",
+        path_str=manifest.get("experiments_input_path"),
+        expected_sha256=manifest.get("experiments_input_sha256"),
+        fail=fail,
+        warn=warn,
+    )
+
+    columns_read = manifest.get("experiments_input_columns_read")
+    if columns_read is not None and columns_read != _EXPECTED_EXPERIMENTS_INPUT_COLUMNS:
+        fail(
+            "unexpected_experiments_input_columns_read",
+            "manifest records experiments_input_columns_read="
+            f"{columns_read!r}, expected exactly "
+            f"{_EXPECTED_EXPERIMENTS_INPUT_COLUMNS!r} -- reading any other "
+            "column from the curated table would risk leaking retrospective "
+            "performance data into the bulk ensemble.",
         )

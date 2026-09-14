@@ -150,6 +150,7 @@ class BulkStructureRecord(BaseModel):
     space_group_symbol: str | None = None
     prototype_source: str | None = None
     pymatgen_version: str | None = None
+    pymatgen_core_version: str | None = None
     species_substitution_json: str | None = None
     prototype_volume_rescaled: bool | None = None
 

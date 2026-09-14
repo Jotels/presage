@@ -140,7 +140,12 @@ keeps that visible downstream.
 
 Seeds are derived deterministically by SHA256 from (project seed,
 "sqs", lattice, composition, replicate) -- never from Python's
-process-randomized `hash()` -- so the ensemble reproduces bit-for-bit.
+process-randomized `hash()`. Combined with the recorded icet/package
+versions in each structure's provenance, this gives expected
+reproducibility under the pinned environment; PRESAGE does not claim
+stronger cross-platform bitwise reproducibility than third-party
+stochastic numerical software (icet's simulated annealing, BLAS/LAPACK,
+etc.) can independently guarantee.
 
 **Quality scalar:** icet exposes the *generated* cluster vector through
 its public API (`ClusterSpace.get_cluster_vector`), which PRESAGE records
@@ -228,10 +233,15 @@ separation, in a cell whose volume is `N * V_atom(x) * 1.08`.
 **These are deliberately not called "amorphous."** No melt has been run,
 and an un-melted randomized packing has no claim to amorphous structure.
 They are randomized, low-overlap **starting configurations** intended for
-a later HPC workflow: optional short pre-relaxation, high-temperature UMA
-molecular dynamics melt, equilibration, controlled quench, and final
-relaxation. **The production MD protocol is frozen before HPC in PR5**;
-PR3 runs no molecular dynamics.
+a later HPC workflow: a **mandatory pre-relaxation / energy minimization
+stage** before the high-temperature UMA molecular dynamics melt (random
+packing alone can leave large residual forces even at a physically
+sensible minimum separation -- this was confirmed by the PR3 local UMA
+smoke test), followed by equilibration, controlled quench, and final
+relaxation. **The production MD protocol -- including the pre-relaxation
+criteria, melt temperature, timesteps, thermostat, and convergence
+thresholds -- is frozen before HPC in PR5**; PR3 runs no molecular
+dynamics or energy minimization of any kind.
 
 ## 5. Geometry initialization heuristic
 

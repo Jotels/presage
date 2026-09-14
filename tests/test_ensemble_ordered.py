@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from importlib import metadata as importlib_metadata
 
 import pytest
 
@@ -12,6 +13,9 @@ from presage.ensemble.ordered import (
 )
 
 from .ensemble_helpers import production_config
+
+_EXPECTED_PYMATGEN_VERSION = importlib_metadata.version("pymatgen")
+_EXPECTED_PYMATGEN_CORE_VERSION = importlib_metadata.version("pymatgen-core")
 
 
 def _phase(config, name):
@@ -45,7 +49,17 @@ def test_ni4mo_is_recovered_with_correct_stoichiometry_and_symmetry():
     assert generated.extra_fields["aflow_label"] == "AB4_tI10_87_a_h"
     assert generated.extra_fields["space_group_number"] == 87
     assert generated.extra_fields["prototype_volume_rescaled"] is False
-    assert generated.extra_fields["pymatgen_version"]
+    assert generated.extra_fields["pymatgen_version"] == _EXPECTED_PYMATGEN_VERSION
+    assert (
+        generated.extra_fields["pymatgen_core_version"]
+        == _EXPECTED_PYMATGEN_CORE_VERSION
+    )
+    assert generated.source_metadata is not None
+    assert generated.source_metadata["pymatgen_version"] == _EXPECTED_PYMATGEN_VERSION
+    assert (
+        generated.source_metadata["pymatgen_core_version"]
+        == _EXPECTED_PYMATGEN_CORE_VERSION
+    )
 
 
 def test_ni3mo_is_recovered_via_documented_species_substitution():
@@ -63,6 +77,11 @@ def test_ni3mo_is_recovered_via_documented_species_substitution():
     substitution = json.loads(generated.extra_fields["species_substitution_json"])
     assert substitution == {"Cu": "Ni", "Ti": "Mo"}
     assert generated.extra_fields["prototype_volume_rescaled"] is True
+    assert generated.extra_fields["pymatgen_version"] == _EXPECTED_PYMATGEN_VERSION
+    assert (
+        generated.extra_fields["pymatgen_core_version"]
+        == _EXPECTED_PYMATGEN_CORE_VERSION
+    )
 
 
 def test_ni3mo_volume_is_rescaled_to_the_interpolated_ni_mo_atomic_volume():
@@ -84,6 +103,10 @@ def test_missing_nimo_delta_creates_an_explicit_issue_and_no_fallback_structure(
     assert issues[0].issue_code == "ordered_phase_prototype_unavailable"
     assert issues[0].severity == "warning"
     assert "invent" in issues[0].message.lower()
+
+    details = json.loads(issues[0].details_json)
+    assert details["pymatgen_version"] == _EXPECTED_PYMATGEN_VERSION
+    assert details["pymatgen_core_version"] == _EXPECTED_PYMATGEN_CORE_VERSION
 
 
 def test_recover_ordered_phases_continues_past_a_missing_phase():

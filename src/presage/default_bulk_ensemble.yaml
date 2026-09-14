@@ -144,9 +144,10 @@ melt_quench_precursor:
   protocol_note: >-
     Randomized, low-overlap starting configurations only. No molecular
     dynamics is run in PR3. These are intended for a later HPC workflow:
-    optional short pre-relaxation, high-temperature melt, equilibration,
-    controlled quench, and final relaxation. The production MD protocol
-    will be frozen before HPC in PR5.
+    mandatory pre-relaxation / energy minimization before high-temperature
+    melt MD, equilibration, controlled quench, and final relaxation. The
+    production MD protocol -- including the pre-relaxation criteria -- will
+    be frozen before HPC in PR5.
 
 sanity:
   # Hard floor: any structure below this is an error, never written.

@@ -122,7 +122,34 @@ def test_manifest_records_provenance_and_no_performance_labels(small_bulk_ensemb
     assert manifest["n_experiments"] == 3
     assert manifest["package_versions"]["icet"]
     assert manifest["package_versions"]["pymatgen"]
+    assert manifest["package_versions"]["pymatgen-core"]
     assert set(manifest["output_sha256"]) >= {"structures.csv", "structures.parquet"}
+
+
+def test_manifest_records_distinct_pymatgen_and_pymatgen_core_versions(
+    small_bulk_ensemble,
+):
+    """pymatgen (which packages AFLOW_PROTOTYPE_LIBRARY) and pymatgen-core
+    (which pymatgen.core.__version__ actually reports) are separate
+    distributions in current pymatgen packaging; recording only one under
+    an ambiguous name is a provenance bug."""
+    from importlib import metadata as importlib_metadata
+
+    manifest = json.loads(manifest_path(small_bulk_ensemble["root"]).read_text())
+    assert manifest["package_versions"]["pymatgen"] == importlib_metadata.version(
+        "pymatgen"
+    )
+    assert manifest["package_versions"]["pymatgen-core"] == importlib_metadata.version(
+        "pymatgen-core"
+    )
+
+
+def test_ordered_structures_record_both_pymatgen_versions(small_bulk_ensemble):
+    structures = pd.read_csv(small_bulk_ensemble["root"] / "structures.csv")
+    ordered = structures[structures["family"] == "ordered"]
+    assert not ordered.empty
+    assert ordered["pymatgen_version"].notna().all()
+    assert ordered["pymatgen_core_version"].notna().all()
 
 
 def test_nimo_missing_prototype_is_reported_as_a_generation_issue(small_bulk_ensemble):

@@ -1,10 +1,12 @@
 """Melt-quench PRECURSOR structures.
 
 These are deterministic, randomized, low-overlap starting configurations
-intended for a LATER HPC workflow: optional short pre-relaxation, a
+intended for a LATER HPC workflow: a mandatory pre-relaxation / energy
+minimization stage (random packing alone leaves large residual forces,
+even at a physically sensible minimum separation), followed by a
 high-temperature UMA molecular-dynamics melt, equilibration, a controlled
-quench, and a final relaxation. The production MD protocol is frozen in a
-later PR (PR5).
+quench, and a final relaxation. The production MD protocol -- including
+the pre-relaxation criteria -- is frozen in a later PR (PR5).
 
 They are deliberately NOT called "amorphous": no melt has been run, so an
 un-melted randomized packing has no claim to amorphous structure. The

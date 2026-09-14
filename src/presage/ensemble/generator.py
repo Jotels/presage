@@ -120,7 +120,15 @@ def _package_versions() -> dict[str, str]:
     from importlib import metadata as importlib_metadata
 
     versions: dict[str, str] = {"python": platform.python_version()}
-    for distribution in ("presage", "ase", "icet", "pymatgen", "numpy", "pandas"):
+    for distribution in (
+        "presage",
+        "ase",
+        "icet",
+        "pymatgen",
+        "pymatgen-core",
+        "numpy",
+        "pandas",
+    ):
         try:
             versions[distribution] = importlib_metadata.version(distribution)
         except importlib_metadata.PackageNotFoundError:  # pragma: no cover

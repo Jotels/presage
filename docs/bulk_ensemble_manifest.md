@@ -2,11 +2,11 @@
 
 Generated from the actual contents of `data/ensembles/bulk` -- do not edit by hand.
 
-- Generated at: 2026-09-14T11:08:35.355426+00:00
+- Generated at: 2026-09-14T12:13:31.375632+00:00
 - Generation schema version: 1
 - Project seed: 42
 - Config: `configs/bulk_ensemble.yaml`
-- Config SHA256: `a21b08d47b3aad88053b77978781041c689026c3a05a980d437aae9c04d7b1b2`
+- Config SHA256: `02a01d2bb79ad236412cdb58af41f87ea8bf405bc5903e5989e74841f2990c73`
 - Input experiments: `data/processed/legacy_experiments.parquet`
 - Input SHA256: `da53590bb1acd29a0db8153aaa0dc6578695b1541a5ed196b66e7f8a284526db`
 - Columns read from the curated experiment table: `['presage_experiment_id']` (no HER performance outcome, and no bath chemistry, is read here)

@@ -36,6 +36,12 @@ def test_production_config_scientific_values():
     assert melt.volume_scale == 1.08
     assert melt.min_distance_A == 2.0
     assert melt.x_Mo == [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40]
+    # The later production MD workflow must include a mandatory
+    # pre-relaxation stage before high-temperature melt MD (confirmed
+    # necessary by the PR3 local UMA smoke test); it must not be described
+    # as merely optional.
+    assert "mandatory pre-relaxation" in melt.protocol_note
+    assert "optional short pre-relaxation" not in melt.protocol_note
 
     distortions = config.distortions
     assert distortions.volume_compressed == 0.94
