@@ -7,6 +7,11 @@ uma:
   bulk_task: omat
   interface_task: oc25
   device: cpu
+  inference_settings: batch
+  relaxation:
+    optimizer: LBFGS
+    fmax_eV_per_A: 0.05
+    max_steps: 200
 
 data:
   legacy_root: catbot_legacy_data

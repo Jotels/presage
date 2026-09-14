@@ -26,6 +26,18 @@ data/raw/*
 data/tmp/
 data/cache/
 
+# UMA local smoke-test output and HF model cache: local-only, never commit
+data/smoke/
+data/uma/
+
+# Secrets
+.env
+.env.*
+*.pem
+*.key
+secrets.yaml
+secrets.yml
+
 # Review artifacts
 REVIEW_SUMMARY.md
 presage-review*.zip

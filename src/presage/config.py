@@ -14,6 +14,8 @@ from typing import Any
 import yaml
 from pydantic import BaseModel, ConfigDict
 
+from presage.literals import DeviceRequest, InferenceSettingName, OptimizerName
+
 
 class ProjectConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
@@ -22,15 +24,43 @@ class ProjectConfig(BaseModel):
     seed: int
 
 
+class RelaxationConfig(BaseModel):
+    """Default ASE relaxation settings for UMA relax runs.
+
+    `optimizer` is validated against `OptimizerName`, the calculation
+    engine's actual set of supported optimizers (`presage.calc.engine`) --
+    not an arbitrary config string -- so an unsupported optimizer is
+    rejected at config-load time.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    optimizer: OptimizerName
+    fmax_eV_per_A: float
+    max_steps: int
+
+
 class UMAConfig(BaseModel):
-    """Configuration describing a future UMA run. Config only -- no UMA access."""
+    """UMA execution configuration: checkpoint, tasks, device, inference
+    settings, and default relaxation parameters. Loading/validating this
+    config never imports, downloads, authenticates to, or instantiates
+    UMA -- that only happens when `presage.uma.provider` is used.
+
+    `device` and `inference_settings` are Literal-typed and therefore
+    rejected at config-load time if invalid (e.g. "mps"). `bulk_task` /
+    `interface_task` remain plain strings deliberately -- UMA task names
+    are extensible and PRESAGE does not want to hardcode an exhaustive
+    enum here that would need updating for every future task.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
     checkpoint: str
     bulk_task: str
     interface_task: str
-    device: str
+    device: DeviceRequest
+    inference_settings: InferenceSettingName
+    relaxation: RelaxationConfig
 
 
 class DataConfig(BaseModel):
