@@ -38,12 +38,12 @@ setup:
 
 # macOS only, and a no-op everywhere else.
 #
-# When uv installs into the virtualenv it writes the .pth files with the
-# macOS UF_HIDDEN file flag set, and CPython's site.addpackage SKIPS hidden
-# .pth files. The result is an editable install that exists on disk but
-# silently does not import: `uv sync` succeeds, then `import presage`
-# raises ModuleNotFoundError. Clearing the flag after a sync costs nothing
-# and keeps `make review` working on a Mac.
+# On affected macOS setups, .pth files created during `uv sync` can carry
+# the UF_HIDDEN file flag, and CPython's site.addpackage SKIPS hidden .pth
+# files. When that happens the result is an editable install that exists
+# on disk but silently does not import: `uv sync` succeeds, then `import
+# presage` raises ModuleNotFoundError. Clearing the flag after a sync costs
+# nothing and keeps `make review` working on an affected Mac.
 unhide-pth:
 	@if [ "`uname -s`" = "Darwin" ] && command -v chflags > /dev/null 2>&1; then \
 		chflags nohidden .venv/lib/python*/site-packages/*.pth 2> /dev/null || true; \

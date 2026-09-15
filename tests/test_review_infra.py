@@ -346,13 +346,68 @@ def test_the_ci_slurm_profile_is_synthetic_temporary_and_complete(tmp_path):
     )
     assert written == destination
     assert destination.is_file()
-    # Never the real local profile, which carries a real account/partition.
-    assert not (REPO_ROOT / "configs" / "slurm.local.yaml").exists()
 
     profile = load_slurm_profile(destination)
     assert profile.missing_required_fields() == []
     assert profile.cluster.partition == "ci"
     assert profile.cluster.account == ""
+
+
+def test_the_ci_slurm_profile_never_reads_or_writes_a_real_local_profile(tmp_path):
+    """`configs/slurm.local.yaml` is intentionally gitignored and is
+    EXPECTED to exist on a correctly configured cluster checkout -- in
+    particular the Remote-SSH/HPC workflow this PR supports. The review
+    workflow must not care whether it exists, and must never read or
+    modify it: only the synthetic, temporary CI profile is ever built.
+
+    Everything here runs against a TEMPORARY, fake "repo" layout rather
+    than the real `configs/` directory, so this test can never touch (or
+    even risk touching) a developer's real local cluster profile.
+    """
+    import shutil
+
+    import yaml
+
+    from presage.campaign.slurm import load_slurm_profile
+
+    fake_repo = tmp_path / "fake_repo"
+    (fake_repo / "configs").mkdir(parents=True)
+    shutil.copy(
+        REPO_ROOT / "configs" / "slurm.example.yaml",
+        fake_repo / "configs" / "slurm.example.yaml",
+    )
+    # A schema-complete "real" local profile -- the example schema with the
+    # required cluster fields filled in, exactly what a configured cluster
+    # checkout actually has.
+    local_payload = yaml.safe_load(
+        (fake_repo / "configs" / "slurm.example.yaml").read_text(encoding="utf-8")
+    )
+    local_payload["profile_name"] = "a-real-cluster-profile"
+    local_payload["cluster"]["partition"] = "a-real-partition"
+    local_payload["cluster"]["account"] = "a-real-account"
+    local_profile = fake_repo / "configs" / "slurm.local.yaml"
+    local_profile.write_text(
+        yaml.safe_dump(local_payload, sort_keys=False), encoding="utf-8"
+    )
+    before_bytes = local_profile.read_bytes()
+    before_mtime = local_profile.stat().st_mtime_ns
+
+    destination = tmp_path / "slurm_ci_profile.yaml"
+    review.slurm_ci_profile(fake_repo / "configs" / "slurm.example.yaml", destination)
+
+    # The synthetic profile is exactly what review actually uses.
+    synthetic = load_slurm_profile(destination)
+    assert synthetic.cluster.partition == "ci"
+    assert synthetic.cluster.account == ""
+
+    # The local profile was never read into the synthetic one, and its
+    # bytes/mtime on disk are byte-for-byte and timestamp-for-timestamp
+    # unchanged: it was neither used nor touched.
+    assert local_profile.read_bytes() == before_bytes
+    assert local_profile.stat().st_mtime_ns == before_mtime
+    local = load_slurm_profile(local_profile)
+    assert local.cluster.partition == "a-real-partition"
+    assert local.cluster.account == "a-real-account"
 
 
 @pytest.mark.skipif(

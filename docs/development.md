@@ -310,12 +310,12 @@ failing with a traceback.
 Remote-SSH, make sure the folder you opened is the remote one.
 
 **`ModuleNotFoundError: No module named 'presage'` on macOS, right after a
-successful `uv sync`** — uv writes the virtualenv's `.pth` files with the
-macOS `UF_HIDDEN` flag set, and CPython's `site` module *skips hidden
-`.pth` files*, so the editable install exists but never gets added to
-`sys.path`. `make setup` clears the flag for you (`make unhide-pth` does it
-on its own); if you ran `uv sync` by hand, run `make setup` instead. The
-whole thing is a no-op on Linux.
+successful `uv sync`** — on affected macOS setups, `.pth` files created
+during `uv sync` can carry the `UF_HIDDEN` flag, and CPython's `site`
+module *skips hidden `.pth` files*, so the editable install exists but
+never gets added to `sys.path`. `make setup` clears the flag for you
+(`make unhide-pth` does it on its own); if you ran `uv sync` by hand, run
+`make setup` instead. The whole thing is a no-op on Linux.
 
 **Review fails on "no tracked files mutated"** — something in the run wrote
 into a tracked file. Inspect `git status` and `git diff`; the review's own
