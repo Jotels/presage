@@ -568,3 +568,25 @@ def test_doctor_runs_end_to_end_on_this_checkout():
     # Whatever this machine looks like, missing Slurm/GPU never fails it.
     slurm = next(c for c in report.checks if c.name.startswith("sbatch"))
     assert slurm.failed is False
+
+
+# --- CI workflow: the .review/ artifact upload ------------------------------
+
+
+def test_the_ci_workflow_uploads_review_as_a_hidden_directory_artifact():
+    """`.review/` is a dotdir, and `actions/upload-artifact@v4` excludes
+    hidden paths unless told otherwise -- without `include-hidden-files:
+    true`, the upload step silently finds nothing to upload even though
+    `make review` always writes its report there. This is a plain text
+    assertion against the committed YAML on purpose: parsing full GitHub
+    Actions semantics is not worth a new dependency for one upload step.
+    """
+    workflow = (REPO_ROOT / ".github" / "workflows" / "review.yml").read_text(
+        encoding="utf-8"
+    )
+    assert "actions/upload-artifact@v4" in workflow
+    upload_step = workflow[workflow.index("actions/upload-artifact@v4") :]
+    # Scope the assertions to THIS step, not any later one in the file.
+    with_block = upload_step[: upload_step.find("\n\n")]
+    assert "path: .review/" in with_block
+    assert "include-hidden-files: true" in with_block

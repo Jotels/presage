@@ -70,5 +70,10 @@ jobs:
         with:
           name: presage-review-${{ github.run_id }}-${{ github.run_attempt }}
           path: .review/
+          # .review/ is a dotdir (intentionally hidden from an ordinary
+          # directory listing), and upload-artifact excludes hidden paths
+          # by default -- without this, nothing is ever uploaded even
+          # though the review always writes its report there.
+          include-hidden-files: true
           if-no-files-found: warn
           retention-days: 14
