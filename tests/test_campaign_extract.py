@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import json
 
+import numpy as np
 import pandas as pd
 import pytest
 from typer.testing import CliRunner
@@ -176,6 +177,79 @@ def test_structural_descriptors_are_compact_and_named(descriptors):
         "oc25_structural_total_metal_x_Mo",
         "oc25_structural_final_max_force_eV_per_A",
     }
+
+
+def test_joint_dry_volmer_pair_members_resolve_their_own_start_structure(
+    executed_campaign,
+):
+    """Each member of a joint materialization is compared against ITS OWN
+    starting geometry, never member [0] of the shared materialization."""
+    from presage.campaign.extract import _Index
+
+    index = _Index(executed_campaign["nodes"], executed_campaign["results_root"])
+    pairs: dict[str, list] = {}
+    for record in index.records.values():
+        if (
+            record.node.node_kind == "interface_relax"
+            and record.node.reaction_pair_id
+            and record.ok
+        ):
+            pairs.setdefault(record.node.reaction_pair_id, []).append(record)
+
+    checked = 0
+    for pair_id, members in pairs.items():
+        if len(members) != 2:
+            continue
+        starts = [index.start_atoms(m) for m in members]
+        assert all(s is not None for s in starts), pair_id
+        # Different roles must resolve DIFFERENT starting geometries -- if
+        # both silently fell back to member [0] they would be identical.
+        assert not np.allclose(starts[0].get_positions(), starts[1].get_positions())
+        checked += 1
+    assert checked
+
+
+def test_a_solvated_triples_members_each_resolve_their_own_start_structure(
+    executed_campaign,
+):
+    """The same guarantee for a joint solvated (clean/initial/final) group,
+    which has THREE members instead of two."""
+    from presage.campaign.extract import _Index
+
+    index = _Index(executed_campaign["nodes"], executed_campaign["results_root"])
+    materializations = [
+        r
+        for r in index.records.values()
+        if r.node.node_kind == "interface_materialize"
+        and r.ok
+        and r.result is not None
+        and len(r.result.produced_structure_ids) > 1
+        and "water" in r.node.hypothesis_key
+    ]
+    assert materializations, "expected a solvated joint materialization"
+
+    checked = 0
+    for materialization in materializations:
+        children = [
+            r
+            for r in index.records.values()
+            if r.node.node_kind == "interface_relax"
+            and materialization.node.node_id in r.node.upstream_node_ids
+            and r.ok
+        ]
+        assert len(children) >= 2
+        starts = [index.start_atoms(child) for child in children]
+        assert all(s is not None for s in starts)
+        signatures = {
+            tuple(np.round(atoms.get_positions(), 6).flatten().tolist())
+            for atoms in starts
+        }
+        assert len(signatures) == len(children), (
+            "distinct solvated pair members must not resolve to the same "
+            "starting structure"
+        )
+        checked += 1
+    assert checked
 
 
 def test_attachment_energies_record_their_added_stoichiometry(descriptors):

@@ -773,9 +773,18 @@ def run_bundle(
     results_root: Annotated[Path, typer.Option("--results-root")] = Path(
         "runtime/production_v1/results"
     ),
-    bulk_root: Annotated[Path, typer.Option("--bulk-root")] = Path(
-        "data/ensembles/bulk"
-    ),
+    bulk_root: Annotated[
+        Path | None,
+        typer.Option(
+            "--bulk-root",
+            help=(
+                "Defaults to the bulk ensemble root recorded in the "
+                "campaign manifest -- the one the plan was actually built "
+                "from. An explicit value is verified against the plan's "
+                "recorded source hashes before execution."
+            ),
+        ),
+    ] = None,
     config: Annotated[Path | None, typer.Option("--config")] = None,
     surface_config: Annotated[Path | None, typer.Option("--surface-config")] = None,
     device: Annotated[str, typer.Option("--device")] = "cuda",
@@ -847,8 +856,24 @@ def run_bundle(
         )
         return
 
-    campaign_config = _config(config)
-    surface = _surface_config(surface_config)
+    # LOAD-BEARING: the runtime worker executes exactly the config the plan
+    # was built from, never merely whatever default exists in this checkout.
+    # This is verified BEFORE any model is loaded.
+    try:
+        resolved_config_path, resolved_surface_config_path, resolved_bulk_root = (
+            store.resolve_runtime_configs(
+                root=root,
+                config_override=config,
+                surface_config_override=surface_config,
+                bulk_root_override=bulk_root,
+            )
+        )
+    except store.RuntimeConfigMismatchError as exc:
+        raise _fail(str(exc)) from exc
+
+    campaign_config = _config(resolved_config_path)
+    surface = _surface_config(resolved_surface_config_path)
+    bulk_root = resolved_bulk_root
     needs_gpu = any(node.is_gpu_workflow for node in bundle_nodes)
 
     stop = StopRequested()
@@ -890,7 +915,7 @@ def run_bundle(
         force=force,
         stop=stop,
         telemetry=telemetry,
-        campaign_manifest_sha256=store.read_manifest(root).get("config_sha256"),
+        campaign_manifest_sha256=store.manifest_sha256(root),
     )
     try:
         summary_payload = execute_bundle(

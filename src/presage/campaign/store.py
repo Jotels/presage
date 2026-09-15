@@ -321,6 +321,144 @@ def read_manifest(root: Path) -> dict[str, Any]:
     return payload
 
 
+def manifest_sha256(root: Path) -> str:
+    """SHA256 of the actual `campaign_manifest.json` bytes -- NOT the config
+    hash it happens to also record. Used purely as telemetry provenance."""
+    return sha256_file(manifest_path(root))
+
+
+class RuntimeConfigMismatchError(RuntimeError):
+    """The runtime worker is about to run different physics than the plan.
+
+    Raised BEFORE any model loading. `run-bundle` treats it as a loud,
+    terminal configuration error -- never a silent fallback to whatever
+    default config happens to exist in the checkout.
+    """
+
+
+def _resolve_recorded_or_override(
+    *,
+    recorded_path: str | None,
+    recorded_sha256: str | None,
+    override: Path | None,
+    label: str,
+) -> Path:
+    """Return the ONE file that is both available and hash-identical to
+    what the plan was built with.
+
+    An explicit override is accepted only if its content matches the
+    recorded hash exactly -- a different path with the same bytes is fine,
+    a different path (or the same path with edited content) is not.
+    """
+    if recorded_sha256 is None:
+        if override is None:
+            raise RuntimeConfigMismatchError(
+                f"the campaign plan recorded no {label}; pass an explicit "
+                "override to execute this plan"
+            )
+        return override
+
+    if override is not None:
+        if not override.is_file():
+            raise RuntimeConfigMismatchError(
+                f"--{label.replace(' ', '-')} does not exist: {override}"
+            )
+        override_hash = sha256_file(override)
+        if override_hash != recorded_sha256:
+            raise RuntimeConfigMismatchError(
+                f"the given {label} ({override}) has sha256={override_hash}, "
+                f"but the plan was built from a {label} with "
+                f"sha256={recorded_sha256}. A workflow node ID was computed "
+                "from the ORIGINAL config's content; executing it under "
+                "different settings would run different physics under the "
+                "same precomputed node ID. Use the exact config the plan "
+                "was built with, or a byte-identical copy of it."
+            )
+        return override
+
+    if not recorded_path:
+        raise RuntimeConfigMismatchError(
+            f"the campaign plan recorded a {label} hash but no path for it; "
+            "pass an explicit override whose content matches "
+            f"sha256={recorded_sha256}"
+        )
+    recorded = Path(recorded_path)
+    if not recorded.is_file():
+        raise RuntimeConfigMismatchError(
+            f"the plan's recorded {label} is not available at {recorded} "
+            "in this checkout (run from the repository root the plan was "
+            f"built from, or pass an explicit override matching "
+            f"sha256={recorded_sha256})"
+        )
+    actual_hash = sha256_file(recorded)
+    if actual_hash != recorded_sha256:
+        raise RuntimeConfigMismatchError(
+            f"{label} at {recorded} has CHANGED since this plan was built "
+            f"(recorded sha256={recorded_sha256}, on-disk sha256={actual_hash}). "
+            "Someone edited scientific settings after the plan was "
+            "generated. Refusing to execute this plan's precomputed "
+            "workflow node IDs under different physics -- regenerate the "
+            "plan from the new config, or restore the original config."
+        )
+    return recorded
+
+
+def resolve_runtime_configs(
+    *,
+    root: Path,
+    config_override: Path | None,
+    surface_config_override: Path | None,
+    bulk_root_override: Path | None,
+) -> tuple[Path, Path, Path]:
+    """Resolve the EXACT config, surface config and bulk ensemble the plan
+    at `root` was built from, verifying every content hash against the
+    manifest before any model is loaded.
+
+    This is the load-bearing guarantee that a worker executes the physics
+    the plan's workflow node IDs were actually computed from -- not merely
+    whichever default config happens to exist in the current checkout. An
+    explicit override is accepted only when it is byte-identical to what
+    the manifest recorded. Raises `RuntimeConfigMismatchError` (never a
+    silent fallback) on any mismatch or missing file.
+    """
+    manifest = read_manifest(root)
+
+    config_path = _resolve_recorded_or_override(
+        recorded_path=manifest.get("config_path"),
+        recorded_sha256=manifest.get("config_sha256"),
+        override=config_override,
+        label="production campaign config",
+    )
+    surface_config_path = _resolve_recorded_or_override(
+        recorded_path=manifest.get("surface_config_path"),
+        recorded_sha256=manifest.get("surface_config_sha256"),
+        override=surface_config_override,
+        label="surface ensemble config",
+    )
+
+    recorded_bulk_root = manifest.get("bulk_ensemble_root")
+    bulk_root = bulk_root_override or (
+        Path(recorded_bulk_root) if recorded_bulk_root else None
+    )
+    if bulk_root is None:
+        raise RuntimeConfigMismatchError(
+            "the campaign plan recorded no bulk_ensemble_root and no "
+            "--bulk-root was given"
+        )
+    recorded_bulk_hashes = manifest.get("bulk_source_sha256") or {}
+    if recorded_bulk_hashes:
+        actual_bulk_hashes = _source_hashes(bulk_root, _BULK_SOURCE_FILES)
+        if actual_bulk_hashes != recorded_bulk_hashes:
+            raise RuntimeConfigMismatchError(
+                f"the bulk ensemble at {bulk_root} does not match the "
+                "plan's recorded source hashes "
+                f"(recorded={recorded_bulk_hashes}, actual={actual_bulk_hashes}). "
+                "Refusing to execute this plan against a different bulk "
+                "ensemble than the one it was built from."
+            )
+    return config_path, surface_config_path, bulk_root
+
+
 def read_nodes(root: Path) -> list[WorkflowNodeSpec]:
     """Reload every node, revalidating each ID against its own content."""
     frame = pd.read_csv(root / NODES_CSV)

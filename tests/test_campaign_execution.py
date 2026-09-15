@@ -19,7 +19,7 @@ from presage.campaign.runner import (
     execute_bundle,
     uma_calculator_pool,
 )
-from presage.campaign.status import read_node_result
+from presage.campaign.status import node_dir, read_node_result
 from presage.cli import app
 
 from .campaign_helpers import fake_pool
@@ -245,6 +245,164 @@ def test_descriptor_nodes_actually_wrote_descriptors(executed_campaign):
     ).is_file()
 
 
+# --- NEB preemption/resume through the REAL runner path -------------------
+
+
+def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
+    """A fresh campaign, executed through every mandatory (non-G) wave.
+
+    Independent of the shared session-scoped `executed_campaign` fixture so
+    a test that deliberately interrupts a node mid-run cannot leave other
+    tests reading a mutated shared campaign.
+    """
+    from presage.campaign import store
+    from presage.campaign.config import load_campaign_config
+    from presage.campaign.slurm import execution_waves
+
+    from .campaign_helpers import plan_from_ensembles, write_execution_campaign_config
+
+    config_path = write_execution_campaign_config(tmp_path)
+    config = load_campaign_config(config_path)
+    plan = plan_from_ensembles(
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        config=config,
+    )
+    plan_root = tmp_path / "campaign"
+    store.write_campaign_plan(
+        root=plan_root,
+        plan=plan,
+        config=config,
+        config_path=config_path,
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        surface_config_path=small_surface_ensemble["config_path"],
+        force=True,
+    )
+    results_root = tmp_path / "results"
+    pool = fake_pool()
+    context = ExecutionContext(
+        results_root=results_root,
+        config=config,
+        surface_config=small_surface_ensemble["config"],
+        bulk_root=small_bulk_ensemble["root"],
+        bundle_id="test-bundle",
+        resource_class="test-class",
+    )
+    nodes = store.read_nodes(plan_root)
+    mandatory = [n for n in nodes if n.stage != "G"]
+    waves = execution_waves(mandatory)
+    grouped: dict[int, list] = {}
+    for node in mandatory:
+        grouped.setdefault(waves[node.node_id], []).append(node)
+    for wave in sorted(grouped):
+        execute_bundle(
+            nodes=grouped[wave], context=context, pool=pool, plan_root=plan_root
+        )
+    return {
+        "plan_root": plan_root,
+        "results_root": results_root,
+        "nodes": nodes,
+        "pool": pool,
+        "context": context,
+    }
+
+
+@pytest.fixture
+def campaign_ready_for_neb(tmp_path, small_bulk_ensemble, small_surface_ensemble):
+    return _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble)
+
+
+def test_a_neb_interruption_through_the_real_runner_checkpoints_without_a_result(
+    campaign_ready_for_neb,
+):
+    """Drives `dispatch_node` -- the REAL runner path -- not `neb.run_neb()`
+    directly, and proves the full worker-level preemption/resume contract."""
+    from presage.campaign import neb as neb_module
+
+    state = campaign_ready_for_neb
+    node = _by_kind(state["nodes"], "neb")[0]
+    context = state["context"]
+
+    # Both endpoint relaxations already succeeded via the mandatory waves.
+    assert read_node_result(state["results_root"], node.node_id) is None
+
+    context.stop.request()
+    try:
+        result = dispatch_node(
+            node=node, context=context, pool=state["pool"], plan_root=state["plan_root"]
+        )
+    finally:
+        pass  # deliberately left requested for the next assertion
+
+    assert result is not None
+    assert result.state == "running"
+    assert result.failure_class == "signal_interrupt"
+
+    checkpoint_dir = node_dir(state["results_root"], node.node_id) / "neb"
+    assert neb_module.read_neb_checkpoint(checkpoint_dir) is not None
+    # No completion marker: a requeued job must resume exactly here.
+    assert read_node_result(state["results_root"], node.node_id) is None
+
+    # The bundle must not start ANOTHER node once the stop flag is set.
+    other = next(
+        n for n in state["nodes"] if n.node_id != node.node_id and n.stage != "G"
+    )
+    summary = execute_bundle(
+        nodes=[node, other],
+        context=context,
+        pool=state["pool"],
+        plan_root=state["plan_root"],
+    )
+    assert summary["stopped_early"] is True
+    assert summary["n_executed"] == 0
+
+    # Resume through the same real path: the checkpoint is picked up, not
+    # discarded, and this time it runs to a genuine completion.
+    context.stop._requested = False
+    resumed = dispatch_node(
+        node=node, context=context, pool=state["pool"], plan_root=state["plan_root"]
+    )
+    assert resumed is not None
+    assert resumed.state in ("success", "not_converged")
+    assert read_node_result(state["results_root"], node.node_id) is not None
+
+
+def test_an_incompatible_neb_checkpoint_is_a_loud_terminal_failure(
+    campaign_ready_for_neb,
+):
+    """A checkpoint that no longer matches the node is never silently
+    reused: it is recorded as a genuine (retryable-by-policy) failure."""
+    from presage.campaign import neb as neb_module
+    from presage.campaign.status import node_dir
+
+    state = campaign_ready_for_neb
+    node = _by_kind(state["nodes"], "neb")[0]
+    context = state["context"]
+
+    context.stop.request()
+    dispatch_node(
+        node=node, context=context, pool=state["pool"], plan_root=state["plan_root"]
+    )
+    context.stop._requested = False
+
+    checkpoint_dir = node_dir(state["results_root"], node.node_id) / "neb"
+    checkpoint = neb_module.read_neb_checkpoint(checkpoint_dir)
+    assert checkpoint is not None
+    corrupted = neb_module.NEBCheckpoint(
+        **{**checkpoint.__dict__, "workflow_id": "not-this-workflow-at-all"}
+    )
+    neb_module.write_neb_checkpoint(checkpoint_dir, corrupted)
+
+    result = dispatch_node(
+        node=node, context=context, pool=state["pool"], plan_root=state["plan_root"]
+    )
+    assert result is not None
+    assert result.state == "failed"
+    assert result.failure_class == "incompatible_checkpoint"
+    assert read_node_result(state["results_root"], node.node_id) is not None
+
+
 # --- Resume / skip semantics ----------------------------------------------
 
 
@@ -276,11 +434,16 @@ def test_force_re_runs_a_completed_node(executed_campaign):
         == "success"
     )
     before = read_node_result(executed_campaign["results_root"], node.node_id)
+    # `executed_campaign` is a session-scoped fixture other tests still read
+    # from: preserve its bundle/resource-class provenance instead of
+    # overwriting this node's result with a differently-provenanced one.
     forced = executed_campaign["context"].__class__(
         results_root=executed_campaign["results_root"],
         config=executed_campaign["context"].config,
         surface_config=executed_campaign["context"].surface_config,
         bulk_root=executed_campaign["context"].bulk_root,
+        bundle_id=executed_campaign["context"].bundle_id,
+        resource_class=executed_campaign["context"].resource_class,
         force=True,
     )
     result = dispatch_node(node=node, context=forced, pool=fake_pool())

@@ -152,6 +152,62 @@ def test_scripts_handle_preemption_and_requeue(rendered):
         assert "WORKER_PID" in text
 
 
+def test_requeue_is_explicit_scontrol_not_merely_sbatch_flag(rendered):
+    """`--requeue` alone does not guarantee a resubmission; the script must
+    explicitly requeue itself once the worker has actually checkpointed."""
+    for script in _scripts(rendered["output"]):
+        text = script.read_text()
+        assert "STOP_REQUESTED=0" in text
+        assert "STOP_REQUESTED=1" in text
+        assert "scontrol requeue" in text
+        # The requeue call is gated on the flag the signal handler sets --
+        # never on the worker's exit code, which an ordinary completed run
+        # can share.
+        assert 'if [ "${STOP_REQUESTED}" -eq 1 ]; then' in text
+        assert "WORKER_EXIT" in text
+        assert 'exit "${WORKER_EXIT}"' in text
+
+
+def test_requeue_disabled_never_calls_scontrol(small_campaign_plan, tmp_path):
+    """`preemption.requeue: false` must not silently claim a resubmission
+    that never happens."""
+    from presage.campaign import store
+
+    base = tmp_path
+    profile = load_slurm_profile(
+        write_slurm_profile(base, preemption={"requeue": False})
+    )
+    nodes = store.read_nodes(small_campaign_plan["root"])
+    output = base / "render"
+    render_campaign(
+        nodes=nodes,
+        profile=profile,
+        campaign_root=small_campaign_plan["root"],
+        output_root=output,
+    )
+    scripts = _scripts(output)
+    assert scripts
+    for script in scripts:
+        text = script.read_text()
+        assert "#SBATCH --requeue" not in text
+        assert "scontrol requeue" not in text
+        assert "will NOT" in text
+        assert "resubmit it yourself" in text
+
+
+def test_requeue_only_fires_for_a_genuine_preemption_signal(rendered):
+    """The exact accidental-requeue-loop bug this guards against: an
+    ordinary completed job must never trigger a requeue."""
+    for script in _scripts(rendered["output"]):
+        text = script.read_text()
+        # scontrol requeue appears exactly inside the STOP_REQUESTED guard,
+        # never unconditionally at top level.
+        stop_index = text.index('if [ "${STOP_REQUESTED}" -eq 1 ]; then')
+        requeue_index = text.index("scontrol requeue")
+        fi_index = text.index("fi", requeue_index)
+        assert stop_index < requeue_index < fi_index
+
+
 def test_scripts_quote_paths(rendered):
     for script in _scripts(rendered["output"]):
         text = script.read_text()

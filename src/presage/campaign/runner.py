@@ -544,7 +544,21 @@ def run_neb_node(
             calculator_factory=calculator_factory,
             directory=directory,
             max_steps_override=max_steps_override,
+            should_stop=context.stop,
         )
+    except neb_module.NEBInterrupted as exc:
+        # Checkpointed and stopped cleanly. No completion marker: a
+        # requeued job resumes exactly here, mirroring MD's contract.
+        result.state = "running"
+        result.failure_class = "signal_interrupt"
+        result.failure_reason = str(exc)
+        result.completed_at = datetime.now(UTC)
+        return result
+    except neb_module.NEBCheckpointError as exc:
+        result.state = "failed"
+        result.failure_class = "incompatible_checkpoint"
+        result.failure_reason = str(exc)
+        return _finish(result, context, node)
     except Exception as exc:  # noqa: BLE001 - execution failures are results
         result.state = "failed"
         result.failure_class = "execution_error"

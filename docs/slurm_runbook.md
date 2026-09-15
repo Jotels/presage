@@ -225,9 +225,24 @@ worker then:
 2. stops cleanly,
 3. leaves **no completion marker**.
 
-Slurm re-runs the script from the top. Campaign resume logic skips
-completed nodes and continues interrupted resumable workflows from their
-checkpoint.
+**`--requeue` alone does not guarantee a resubmission.** It only makes the
+job *eligible* for Slurm to requeue on certain conditions; a worker that
+checkpoints and exits cleanly is not one of Slurm's own automatic triggers.
+So after the worker returns, the script itself -- having recorded that it
+actually received the signal, never merely inferring it from an exit code
+an ordinary completed run could also produce -- explicitly runs
+`scontrol requeue <job_id>[_<array_task_id>]` and only then exits. That
+requeue call is what puts the task back in the queue; nothing here relies
+on Slurm noticing the exit on its own.
+
+Campaign resume logic then skips completed nodes and continues interrupted
+resumable workflows from their checkpoint, whether the requeued task runs
+on the same node or a different one.
+
+With `preemption.requeue: false`, the script does **not** call `scontrol
+requeue`: it checkpoints and exits, prints that no automatic resubmission
+will happen, and expects a human or retry tooling to resubmit the task
+manually. PRESAGE never claims an automatic resume it does not perform.
 
 **Ordinary relaxations restart from the beginning after a preemption.**
 PRESAGE does not claim optimizer step-level resume, because exact ASE

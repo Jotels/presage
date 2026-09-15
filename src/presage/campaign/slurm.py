@@ -19,11 +19,17 @@ genuinely do not exist until upstream relaxations finish, so the stages are
 separate submissions chained with ordinary `afterok` dependencies. The
 chain is printed, never hidden.
 
-Preemption-safe. `--signal=B:USR1@<N>` reaches the batch shell, which
-forwards it to the worker; the worker checkpoints MD/NEB, exits cleanly and
-leaves NO completion marker. With `--requeue`, Slurm restarts the script
-from the top and the campaign resume logic skips completed nodes and
-continues resumable workflows.
+Preemption-safe, with an EXPLICIT requeue. `--signal=B:USR1@<N>` reaches the
+batch shell, which forwards it to the worker; the worker checkpoints
+MD/NEB, exits cleanly and leaves NO completion marker. `--requeue` alone
+only makes a job *eligible* for Slurm to restart -- it does not guarantee a
+worker that exits cleanly gets resubmitted. So the script itself, having
+observed the actual termination signal (never merely a nonzero exit code,
+which an ordinary completed run never produces), calls
+`scontrol requeue <job[_task]>` after the worker has finished checkpointing.
+When `preemption.requeue` is disabled the script does NOT call `scontrol
+requeue`, and says so in its own output: presage never claims an automatic
+resume it does not perform.
 
 PRESAGE NEVER CALLS `sbatch`. Rendering produces scripts and a runbook; a
 human submits.
@@ -99,6 +105,11 @@ class ResourceRequest(BaseModel):
 class PreemptionSection(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
+    # When true, `#SBATCH --requeue` is set AND the script explicitly calls
+    # `scontrol requeue` on itself after the worker checkpoints and exits
+    # for a genuine termination signal. When false, neither happens: the
+    # worker still checkpoints safely, but the script says so and expects a
+    # human (or retry tooling) to resubmit.
     requeue: bool = True
     signal: str = "USR1"
     signal_seconds_before_end: int = Field(ge=0, default=180)
@@ -305,10 +316,14 @@ def render_stage_script(
             "# --- Preemption handling ---",
             "# Slurm sends the signal to THIS shell (the B: prefix); forward it",
             "# to the worker so MD/NEB checkpoint and no completion marker is",
-            "# left behind. Slurm then requeues and the campaign resumes.",
+            "# left behind. STOP_REQUESTED distinguishes a genuine preemption",
+            "# from an ordinary completed run, which never sets it -- so the",
+            "# requeue below can never fire for a job that simply finished.",
             'WORKER_PID=""',
+            "STOP_REQUESTED=0",
             "forward_signal() {",
             '  echo "[presage] received termination signal; forwarding to worker"',
+            "  STOP_REQUESTED=1",
             '  if [[ -n "${WORKER_PID}" ]]; then',
             '    kill -"' + profile.preemption.signal + '" "${WORKER_PID}" || true',
             '    wait "${WORKER_PID}" || true',
@@ -337,10 +352,58 @@ def render_stage_script(
             + (f' \\\n  --telemetry-dir "{telemetry_dir}"' if telemetry_dir else "")
             + " &",
             "WORKER_PID=$!",
+            "# Disable errexit around the wait: we need this script's own exit",
+            "# code, not bash's default fatal reaction to a nonzero one.",
+            "set +e",
             'wait "${WORKER_PID}"',
+            "WORKER_EXIT=$?",
+            "set -e",
+            "",
+            *_requeue_lines(profile),
+            "",
+            'exit "${WORKER_EXIT}"',
         ]
     )
     return "\n".join(body) + "\n"
+
+
+def _requeue_lines(profile: SlurmProfile) -> list[str]:
+    """The explicit, honest requeue policy (see the module docstring).
+
+    Fires ONLY when this script's own signal handler actually ran
+    (STOP_REQUESTED=1) -- never for an ordinary completed job, which is the
+    accidental-requeue-loop this deliberately avoids.
+    """
+    stop_check = 'if [ "${STOP_REQUESTED}" -eq 1 ]; then'
+    if profile.preemption.requeue:
+        return [
+            "# --- Explicit requeue (preemption.requeue: true) ---",
+            stop_check,
+            '  echo "[presage] worker checkpointed and stopped for '
+            'preemption; requeuing this task"',
+            '  if [ -n "${SLURM_ARRAY_TASK_ID:-}" ]; then',
+            '    REQUEUE_TARGET="${SLURM_ARRAY_JOB_ID:-$SLURM_JOB_ID}_'
+            '${SLURM_ARRAY_TASK_ID}"',
+            "  else",
+            '    REQUEUE_TARGET="${SLURM_JOB_ID}"',
+            "  fi",
+            '  if scontrol requeue "${REQUEUE_TARGET}"; then',
+            "    WORKER_EXIT=0",
+            "  else",
+            '    echo "[presage] scontrol requeue failed for '
+            '${REQUEUE_TARGET}; resubmit this task manually" >&2',
+            "  fi",
+            "fi",
+        ]
+    return [
+        "# --- No automatic requeue (preemption.requeue: false) ---",
+        stop_check,
+        '  echo "[presage] worker checkpointed and stopped for '
+        "preemption. This profile has preemption.requeue: false, so "
+        "PRESAGE will NOT resubmit this task -- resubmit it yourself "
+        'when ready."',
+        "fi",
+    ]
 
 
 def execution_waves(nodes: list[WorkflowNodeSpec]) -> dict[str, int]:
@@ -631,6 +694,13 @@ def _mandatory_submission_plan(
         "",
         "PRESAGE does NOT submit anything. Review these scripts, then submit",
         "them yourself, wave by wave.",
+        "",
+        "Slurm must be able to OPEN each job's --output/--error file before",
+        "its script body runs, so the log directory is created here, before",
+        "any `sbatch` call below -- `mkdir -p` inside a script body is too",
+        "late for that script's own log files.",
+        "",
+        f'mkdir -p "{profile.logs.directory}"',
         "",
         "WAVES, NOT STAGES. Jobs are grouped into topological waves derived",
         "from the real workflow DAG. A stage letter is a human label; a wave",

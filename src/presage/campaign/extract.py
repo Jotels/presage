@@ -163,6 +163,49 @@ class _Index:
         self._atoms[node_id] = loaded
         return loaded
 
+    def _structure_labels(self, record: _Record) -> dict[str, str]:
+        if record.result is None or not record.result.diagnostics_json:
+            return {}
+        payload = json.loads(record.result.diagnostics_json)
+        labels = payload.get("structure_labels") or {}
+        return {str(k): str(v) for k, v in labels.items()}
+
+    def start_atoms(self, record: _Record) -> Atoms | None:
+        """The structure `record`'s OWN materialization produced FOR IT.
+
+        A materialization node can produce several labelled members at once
+        (a dry Volmer initial/final pair, a solvated clean/initial/final
+        set): the relaxed child must be compared against its own starting
+        geometry, never against whichever member happens to be listed
+        first. Mirrors `runner.resolve_node_input`'s label-based lookup so
+        the two never disagree about which structure a node consumed.
+        """
+        materialization = self.materialization_of(record)
+        if materialization is None or materialization.result is None:
+            return None
+        result = materialization.result
+        if not result.produced_structure_ids:
+            return None
+        labels = self._structure_labels(materialization)
+        wanted_key = record.node.hypothesis_key.rsplit("/", 1)[0]
+        structure_id: str | None = labels.get(wanted_key)
+        if structure_id is None and len(result.produced_structure_ids) == 1:
+            structure_id = result.produced_structure_ids[0]
+        if structure_id is None:
+            # A multi-member materialization with no label for this child:
+            # never silently guess the first member.
+            return None
+        path = (
+            self.results_root
+            / "nodes"
+            / materialization.node.node_id
+            / "structures"
+            / f"{structure_id}.json"
+        )
+        if not path.is_file():
+            return None
+        return portable_to_ase(PortableStructure.model_validate_json(path.read_text()))
+
     def n_atoms(self, record: _Record) -> int | None:
         atoms = self.atoms(record)
         if atoms is not None:
@@ -971,7 +1014,10 @@ def _emit_structural(
         return
     relaxed = index.atoms(record)
     materialization = index.materialization_of(record)
-    start = index.atoms(materialization) if materialization else None
+    # THIS record's own starting structure, by label -- not member [0] of a
+    # joint materialization (a dry Volmer pair, a solvated clean/init/final
+    # set).
+    start = index.start_atoms(record)
     contract = "oc25_relaxed_structural_descriptors"
 
     if relaxed is not None and start is not None and len(relaxed) == len(start):

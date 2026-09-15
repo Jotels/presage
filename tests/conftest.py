@@ -365,6 +365,7 @@ def small_campaign_plan(small_bulk_ensemble, small_surface_ensemble, tmp_path_fa
         config_path=config_path,
         bulk_root=small_bulk_ensemble["root"],
         surface_root=small_surface_ensemble["root"],
+        surface_config_path=small_surface_ensemble["config_path"],
         force=True,
     )
     return {
@@ -375,6 +376,7 @@ def small_campaign_plan(small_bulk_ensemble, small_surface_ensemble, tmp_path_fa
         "manifest": manifest,
         "bulk_root": small_bulk_ensemble["root"],
         "surface_root": small_surface_ensemble["root"],
+        "surface_config_path": small_surface_ensemble["config_path"],
     }
 
 
@@ -412,6 +414,7 @@ def executed_campaign(small_bulk_ensemble, small_surface_ensemble, tmp_path_fact
         config_path=config_path,
         bulk_root=small_bulk_ensemble["root"],
         surface_root=small_surface_ensemble["root"],
+        surface_config_path=small_surface_ensemble["config_path"],
         force=True,
     )
 
