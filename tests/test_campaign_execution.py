@@ -12,11 +12,13 @@ import sys
 import pytest
 from typer.testing import CliRunner
 
+from presage.calc.engine import run_calculation
 from presage.campaign.runner import (
     CalculatorPool,
     ExecutionContext,
     dispatch_node,
     execute_bundle,
+    resolve_node_input,
     uma_calculator_pool,
 )
 from presage.campaign.status import node_dir, read_node_result
@@ -248,8 +250,8 @@ def test_descriptor_nodes_actually_wrote_descriptors(executed_campaign):
 # --- NEB preemption/resume through the REAL runner path -------------------
 
 
-def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
-    """A fresh campaign, executed through every mandatory (non-G) wave.
+def _fresh_plan(tmp_path, small_bulk_ensemble, small_surface_ensemble):
+    """A freshly written plan + an UN-executed context: nothing has run.
 
     Independent of the shared session-scoped `executed_campaign` fixture so
     a test that deliberately interrupts a node mid-run cannot leave other
@@ -257,7 +259,6 @@ def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
     """
     from presage.campaign import store
     from presage.campaign.config import load_campaign_config
-    from presage.campaign.slurm import execution_waves
 
     from .campaign_helpers import plan_from_ensembles, write_execution_campaign_config
 
@@ -290,15 +291,6 @@ def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
         resource_class="test-class",
     )
     nodes = store.read_nodes(plan_root)
-    mandatory = [n for n in nodes if n.stage != "G"]
-    waves = execution_waves(mandatory)
-    grouped: dict[int, list] = {}
-    for node in mandatory:
-        grouped.setdefault(waves[node.node_id], []).append(node)
-    for wave in sorted(grouped):
-        execute_bundle(
-            nodes=grouped[wave], context=context, pool=pool, plan_root=plan_root
-        )
     return {
         "plan_root": plan_root,
         "results_root": results_root,
@@ -308,9 +300,165 @@ def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
     }
 
 
+def _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
+    """A fresh campaign, executed through every mandatory (non-G) wave."""
+    from presage.campaign.slurm import execution_waves
+
+    state = _fresh_plan(tmp_path, small_bulk_ensemble, small_surface_ensemble)
+    nodes, context, pool, plan_root = (
+        state["nodes"],
+        state["context"],
+        state["pool"],
+        state["plan_root"],
+    )
+    mandatory = [n for n in nodes if n.stage != "G"]
+    waves = execution_waves(mandatory)
+    grouped: dict[int, list] = {}
+    for node in mandatory:
+        grouped.setdefault(waves[node.node_id], []).append(node)
+    for wave in sorted(grouped):
+        execute_bundle(
+            nodes=grouped[wave], context=context, pool=pool, plan_root=plan_root
+        )
+    return state
+
+
 @pytest.fixture
 def campaign_ready_for_neb(tmp_path, small_bulk_ensemble, small_surface_ensemble):
     return _mandatory_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble)
+
+
+@pytest.fixture
+def fresh_campaign(tmp_path, small_bulk_ensemble, small_surface_ensemble):
+    """Nothing executed yet -- exactly what a worker sees for the very
+    first node of a brand-new bundle."""
+    return _fresh_plan(tmp_path, small_bulk_ensemble, small_surface_ensemble)
+
+
+# --- Ordinary calculations (single-point/relaxation) cooperate with stop --
+
+
+def test_an_ordinary_relaxation_interrupted_mid_run_leaves_no_result(fresh_campaign):
+    """The exact walltime blocker this fix closes: an ordinary relaxation
+    now cooperates with `context.stop`, not just MD/NEB."""
+    node = _by_kind(fresh_campaign["nodes"], "bulk_relax")[0]
+    context = fresh_campaign["context"]
+
+    context.stop.request()
+    result = dispatch_node(
+        node=node,
+        context=context,
+        pool=fresh_campaign["pool"],
+        plan_root=fresh_campaign["plan_root"],
+    )
+    assert result is not None
+    assert result.state == "running"
+    assert result.failure_class == "signal_interrupt"
+    assert read_node_result(fresh_campaign["results_root"], node.node_id) is None
+    # No PR2 calculation completion directory was written either.
+    calc_dir = fresh_campaign["results_root"] / "nodes" / node.node_id / "calculation"
+    assert not calc_dir.exists()
+
+    # The bundle must not start ANOTHER node once the stop flag is set.
+    other = next(n for n in fresh_campaign["nodes"] if n.node_id != node.node_id)
+    summary = execute_bundle(
+        nodes=[node, other],
+        context=context,
+        pool=fresh_campaign["pool"],
+        plan_root=fresh_campaign["plan_root"],
+    )
+    assert summary["stopped_early"] is True
+    assert summary["n_executed"] == 0
+
+
+def test_an_interrupted_relaxation_reruns_from_the_original_input(fresh_campaign):
+    node = _by_kind(fresh_campaign["nodes"], "bulk_relax")[0]
+    context = fresh_campaign["context"]
+    original_input_structure_id = node.resolved_structure_id
+    assert original_input_structure_id  # Stage A: known statically
+
+    context.stop.request()
+    interrupted = dispatch_node(
+        node=node,
+        context=context,
+        pool=fresh_campaign["pool"],
+        plan_root=fresh_campaign["plan_root"],
+    )
+    assert interrupted is not None and interrupted.state == "running"
+    assert read_node_result(fresh_campaign["results_root"], node.node_id) is None
+
+    # Resume: same node, same context, stop cleared -- exactly what a
+    # requeued job does.
+    context.stop._requested = False
+    resumed = dispatch_node(
+        node=node,
+        context=context,
+        pool=fresh_campaign["pool"],
+        plan_root=fresh_campaign["plan_root"],
+    )
+    assert resumed is not None
+    assert resumed.state == "success"
+    # It ran against the SAME original input -- not a resumed partial
+    # geometry, because none is ever saved for ordinary calculations.
+    assert resumed.resolved_structure_id == original_input_structure_id
+
+    written = read_node_result(fresh_campaign["results_root"], node.node_id)
+    assert written is not None
+    assert written.state == "success"
+    assert written.resolved_structure_id == original_input_structure_id
+
+
+def test_run_calculation_without_should_stop_is_unaffected(fresh_campaign):
+    """Backward compatibility: the runner always passes `context.stop`, but
+    `run_calculation` itself must behave identically when a caller omits
+    `should_stop` entirely (checked at the engine level too)."""
+    from presage.calc.spec import CalculationSpec
+    from presage.structures.model import portable_from_ase
+
+    from .calc_helpers import FakeHarmonicCalculator
+
+    node = _by_kind(fresh_campaign["nodes"], "bulk_initial_single_point")[0]
+    atoms, _structure_id = resolve_node_input(
+        node=node,
+        results_root=fresh_campaign["results_root"],
+        bulk_root=fresh_campaign["context"].bulk_root,
+    )
+    spec = CalculationSpec(
+        structure_id=portable_from_ase(atoms).structure_id,
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=FakeHarmonicCalculator(),
+        requested_device="cpu",
+        resolved_device="cpu",
+    )
+    assert outcome.result.status == "success"
+
+
+def test_a_single_point_stop_requested_before_execution_leaves_no_result(
+    fresh_campaign,
+):
+    node = _by_kind(fresh_campaign["nodes"], "bulk_initial_single_point")[0]
+    context = fresh_campaign["context"]
+
+    context.stop.request()
+    result = dispatch_node(
+        node=node,
+        context=context,
+        pool=fresh_campaign["pool"],
+        plan_root=fresh_campaign["plan_root"],
+    )
+    assert result is not None
+    assert result.state == "running"
+    assert result.failure_class == "signal_interrupt"
+    assert read_node_result(fresh_campaign["results_root"], node.node_id) is None
+    calc_dir = fresh_campaign["results_root"] / "nodes" / node.node_id / "calculation"
+    assert not calc_dir.exists()
 
 
 def test_a_neb_interruption_through_the_real_runner_checkpoints_without_a_result(

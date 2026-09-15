@@ -8,16 +8,22 @@ never enables turbo/TF32.
 
 RESUME SEMANTICS. A node with a `node_result.json` completion marker is
 skipped unless `force` is set. MD and NEB resume from their own
-checkpoints. Ordinary relaxations restart from the beginning after a
-preemption -- PRESAGE deliberately does NOT claim optimizer step-level
-resume, because implementing exact ASE optimizer state restoration would
-complicate the PR2 contract for little gain. That limitation is documented
-rather than papered over.
+checkpoints. Ordinary single-point/relaxation calculations restart from
+their ORIGINAL INPUT structure -- PRESAGE deliberately does NOT claim
+optimizer step-level resume, because implementing exact ASE optimizer
+state restoration would complicate the PR2 contract for little gain. That
+limitation is documented rather than papered over.
 
 SIGNAL HANDLING. On SIGUSR1 (sent by Slurm shortly before the walltime
 kill, forwarded by the batch script) the worker sets a stop flag. MD and
-NEB checkpoint and exit; the current node is recorded as interrupted with
-NO completion marker, so a requeued job resumes it correctly.
+NEB checkpoint and exit; an ordinary relaxation checks the same flag after
+every optimizer step (a single point checks it before and after its one
+model evaluation) and raises `CalculationInterrupted` instead of running
+to convergence/max_steps -- so a long relaxation near walltime no longer
+blocks the worker from reaching `scontrol requeue` in time. In every case
+the current node is recorded as interrupted with NO completion marker, so
+a requeued job resumes it correctly (from a checkpoint for MD/NEB, from
+the original input for an ordinary calculation).
 
 TELEMETRY is best-effort and non-authoritative: a W&B failure can never
 change a node's state, its retry classification, or any ID.
@@ -39,7 +45,7 @@ from typing import Any
 from ase import Atoms
 from ase.calculators.calculator import Calculator
 
-from presage.calc.engine import run_calculation
+from presage.calc.engine import CalculationInterrupted, run_calculation
 from presage.calc.io import write_calculation_outputs
 from presage.calc.spec import CalculationSpec
 from presage.campaign import md as md_module
@@ -357,13 +363,27 @@ def run_calculation_node(
     result.resolved_structure_id = structure_id
     result.resolved_calculation_id = spec.calculation_id
 
-    outcome = run_calculation(
-        atoms=atoms,
-        spec=spec,
-        calculator=calculator,
-        requested_device=context.requested_device,
-        resolved_device=context.resolved_device,
-    )
+    try:
+        outcome = run_calculation(
+            atoms=atoms,
+            spec=spec,
+            calculator=calculator,
+            requested_device=context.requested_device,
+            resolved_device=context.resolved_device,
+            should_stop=context.stop,
+        )
+    except CalculationInterrupted as exc:
+        # No optimizer state is preserved. No completion marker is written
+        # here either: the next run of this node restarts from the SAME
+        # original input structure, exactly as an ordinary relaxation
+        # between calculations has always restarted after a preemption --
+        # this just makes that restart reachable mid-run too.
+        result.state = "running"
+        result.failure_class = "signal_interrupt"
+        result.failure_reason = str(exc)
+        result.completed_at = datetime.now(UTC)
+        return result
+
     calculation_root = node_dir(context.results_root, node.node_id) / "calculation"
     write_calculation_outputs(
         output_root=calculation_root,

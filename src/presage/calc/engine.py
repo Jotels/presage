@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import platform
 import socket
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from importlib import metadata as importlib_metadata
@@ -32,6 +33,25 @@ from presage.errors import CalculationIntegrityError
 from presage.structures.model import portable_from_ase
 
 _OPTIMIZER_CLASSES = {"LBFGS": LBFGS, "FIRE": FIRE}
+
+
+class CalculationInterrupted(RuntimeError):
+    """A genuine termination signal (Slurm preemption), not a scientific
+    failure -- `run_calculation` re-raises this rather than folding it into
+    a `status="failed"` result.
+
+    NO optimizer state is preserved: PRESAGE does not serialize FIRE/LBFGS
+    internal state or claim step-level resume for ordinary calculations.
+    The caller writes no completion marker, so the next run of this
+    calculation restarts from its ORIGINAL INPUT structure -- the same
+    restart-from-input contract PRESAGE has always documented for ordinary
+    relaxations, now reachable safely mid-run instead of only between
+    calculations.
+    """
+
+
+class _StopOptimization(Exception):
+    """Internal: unwinds the ASE optimizer loop from an observer callback."""
 
 
 @dataclass
@@ -73,6 +93,7 @@ def run_calculation(
     calculator: Calculator,
     requested_device: str,
     resolved_device: str,
+    should_stop: Callable[[], bool] | None = None,
 ) -> ExecutionOutcome:
     """Execute `spec` against `atoms` using `calculator`.
 
@@ -87,6 +108,13 @@ def run_calculation(
     actually being run -- a provenance/programming integrity error, not a
     scientific model failure, so it is never downgraded into a misleading
     `status="failed"` result under the wrong `calculation_id`.
+
+    DOES raise `CalculationInterrupted` when `should_stop` fires: a
+    genuine termination signal, never conflated with a scientific failure,
+    so the caller can leave no completion marker rather than record a
+    misleading `status="failed"`. `should_stop` is optional and defaults
+    to `None`, so every existing caller that omits it is unaffected --
+    identical behavior to before this parameter existed.
     """
     started_at = datetime.now(UTC)
     input_structure = portable_from_ase(atoms)
@@ -125,7 +153,7 @@ def run_calculation(
             )
 
         final_atoms, converged, optimizer_steps, trajectory = _execute(
-            working_atoms, spec
+            working_atoms, spec, should_stop
         )
 
         energy = float(final_atoms.get_potential_energy())
@@ -171,6 +199,11 @@ def run_calculation(
         return ExecutionOutcome(
             result=result, final_atoms=final_atoms, trajectory=trajectory
         )
+    except CalculationInterrupted:
+        # A termination signal, not a scientific failure: never folded into
+        # a status="failed" result, which the generic handler below would
+        # otherwise do.
+        raise
     except Exception as exc:  # noqa: BLE001 - failures are first-class results
         completed_at = datetime.now(UTC)
         result = CalculationResult(
@@ -198,12 +231,26 @@ def run_calculation(
 
 
 def _execute(
-    atoms: Atoms, spec: CalculationSpec
+    atoms: Atoms,
+    spec: CalculationSpec,
+    should_stop: Callable[[], bool] | None = None,
 ) -> tuple[Atoms, bool | None, int | None, list[Atoms] | None]:
     if spec.calculation_mode == "single_point":
+        # A model evaluation already running is never forcibly interrupted
+        # inside CUDA -- check before it starts, and again once it returns.
+        if should_stop is not None and should_stop():
+            raise CalculationInterrupted(
+                "interrupted before the single-point model evaluation "
+                "started; no result was computed"
+            )
         # Trigger calculation so results are cached on `atoms.calc`.
         atoms.get_potential_energy()
         atoms.get_forces()
+        if should_stop is not None and should_stop():
+            raise CalculationInterrupted(
+                "interrupted after the single-point model evaluation "
+                "returned; the result was computed but not recorded"
+            )
         return atoms, None, None, None
 
     assert spec.optimizer is not None
@@ -216,13 +263,30 @@ def _execute(
     )
 
     trajectory: list[Atoms] = [_snapshot(atoms)]
+    interrupted = False
 
-    def _record() -> None:
+    def _observe() -> None:
+        nonlocal interrupted
         trajectory.append(_snapshot(atoms))
+        if should_stop is not None and should_stop():
+            interrupted = True
+            raise _StopOptimization
 
     optimizer = optimizer_cls(target, logfile=None)
-    optimizer.attach(_record, interval=1)
-    converged = bool(optimizer.run(fmax=spec.fmax_eV_per_A, steps=spec.max_steps))
+    optimizer.attach(_observe, interval=1)
+    try:
+        converged = bool(optimizer.run(fmax=spec.fmax_eV_per_A, steps=spec.max_steps))
+    except _StopOptimization:
+        converged = False  # unused: CalculationInterrupted is raised below
+    if interrupted:
+        # NO optimizer state is preserved (see `CalculationInterrupted`):
+        # the next run of this calculation restarts from the ORIGINAL
+        # INPUT structure, not from this partial geometry.
+        raise CalculationInterrupted(
+            f"interrupted after {int(optimizer.nsteps)} optimizer step(s); "
+            "no optimizer state is preserved -- the next run restarts "
+            "from the original input structure"
+        )
     return atoms, converged, int(optimizer.nsteps), trajectory
 
 
