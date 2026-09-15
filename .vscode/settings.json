@@ -1,0 +1,33 @@
+{
+  // Every path here is workspace-relative on purpose. When this folder is
+  // opened on a remote login node through Remote-SSH, these resolve on the
+  // REMOTE filesystem, so nothing depends on any particular machine.
+  "python.defaultInterpreterPath": "${workspaceFolder}/.venv/bin/python",
+
+  // No shell activation. Project commands run through `uv run`, and the
+  // interpreter above is used directly, so a bash or zsh login shell with
+  // no venv activated behaves identically.
+  "python.terminal.activateEnvironment": false,
+
+  "python.testing.pytestEnabled": true,
+  "python.testing.unittestEnabled": false,
+  "python.testing.pytestArgs": ["tests", "-m", "not uma_integration"],
+  "python.testing.cwd": "${workspaceFolder}",
+
+  "[python]": {
+    "editor.defaultFormatter": "charliermarsh.ruff",
+    "editor.formatOnSave": true,
+    "editor.codeActionsOnSave": {
+      "source.organizeImports": "explicit"
+    }
+  },
+
+  "files.exclude": {
+    "**/__pycache__": true,
+    "**/.pytest_cache": true,
+    "**/.mypy_cache": true,
+    "**/.ruff_cache": true
+  },
+  "files.trimTrailingWhitespace": true,
+  "files.insertFinalNewline": true
+}

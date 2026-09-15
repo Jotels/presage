@@ -1,0 +1,30 @@
+{
+  "version": "2.0.0",
+  // Each task runs from the workspace folder with no machine-specific
+  // path, so they execute on the REMOTE host when this folder is opened
+  // through Remote-SSH, and locally otherwise.
+  "tasks": [
+    {
+      "label": "PRESAGE: Setup",
+      "type": "shell",
+      "command": "make setup",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "PRESAGE: Doctor",
+      "type": "shell",
+      "command": "make doctor",
+      "options": { "cwd": "${workspaceFolder}" },
+      "problemMatcher": []
+    },
+    {
+      "label": "PRESAGE: Review",
+      "type": "shell",
+      "command": "make review",
+      "options": { "cwd": "${workspaceFolder}" },
+      "group": { "kind": "test", "isDefault": true },
+      "problemMatcher": []
+    }
+  ]
+}

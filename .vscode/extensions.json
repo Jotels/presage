@@ -1,0 +1,11 @@
+{
+  // Suggestions only -- nothing here is required to work on PRESAGE, and
+  // the whole developer workflow (make setup / doctor / review) is plain
+  // command line. Remote-SSH is documented in docs/development.md rather
+  // than recommended here, because it is installed on the LOCAL machine,
+  // not in a remote workspace.
+  "recommendations": [
+    "ms-python.python",
+    "charliermarsh.ruff"
+  ]
+}
