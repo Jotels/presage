@@ -1,0 +1,74 @@
+# The PRESAGE review workflow.
+#
+# CI runs exactly ONE command -- `make review` -- which is the same command
+# a developer runs locally before asking for review. There is deliberately
+# no second, parallel lint/test recipe here: a divergent CI script is a
+# script that eventually disagrees with the local one.
+#
+# This job never loads UMA, never contacts Hugging Face, never needs a GPU,
+# never touches Slurm, and depends on no repository secret.
+
+name: review
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: review-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  review:
+    name: make review
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    env:
+      # Defensive: even if a fork, a runner image or a future dependency
+      # tries to reach the gated integration, it cannot. The review
+      # orchestrator sets these for its own subprocesses too; setting them
+      # here as well means the whole job is offline by construction.
+      PRESAGE_RUN_UMA_INTEGRATION: "0"
+      HF_HUB_OFFLINE: "1"
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      HF_HUB_DISABLE_IMPLICIT_TOKEN: "1"
+      TRANSFORMERS_OFFLINE: "1"
+      WANDB_MODE: "disabled"
+      WANDB_DISABLED: "true"
+      WANDB_SILENT: "true"
+      TOKENIZERS_PARALLELISM: "false"
+      # Keep torch single-threaded and quiet on a shared 2-core runner.
+      OMP_NUM_THREADS: "2"
+      MKL_NUM_THREADS: "2"
+
+    steps:
+      - name: Check out the repository
+        uses: actions/checkout@v4
+
+      - name: Install uv (with cache)
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+          cache-dependency-glob: uv.lock
+          # The production contract is requires-python >=3.11,<3.12.
+          python-version: "3.11"
+
+      - name: Review
+        run: make review
+
+      # Always uploaded, including on failure: the report explains WHY the
+      # run failed without anyone having to re-read the raw job log.
+      - name: Upload the review report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: presage-review-${{ github.run_id }}-${{ github.run_attempt }}
+          path: .review/
+          if-no-files-found: warn
+          retention-days: 14

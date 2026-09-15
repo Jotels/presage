@@ -60,8 +60,31 @@ audited and rendered, but not submitted.
 Requires Python 3.11 and [uv](https://docs.astral.sh/uv/).
 
 ```bash
-uv sync
+make setup     # uv sync --frozen, straight from the lockfile
+make doctor    # check this checkout and this machine; no UMA/GPU/network
 ```
+
+No virtualenv activation is needed: every project command runs through
+`uv run`.
+
+## Development and review
+
+One command before asking for review, and the same one GitHub Actions runs:
+
+```bash
+make review
+```
+
+It runs lint, formatting, `mypy`, the full test suite (the gated UMA
+integration is excluded), git hygiene, the frozen campaign audit, a
+temporary campaign rebuild compared against the committed plan, compute and
+benchmark planning, and a Slurm render smoke -- then writes
+`.review/review.txt` and `.review/review.json`. It never loads UMA, needs a
+GPU, or calls `sbatch`.
+
+See [`docs/development.md`](docs/development.md) for the full workflow,
+including first-class **VS Code Remote-SSH** development on a cluster login
+node.
 
 ## Commands
 

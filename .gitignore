@@ -51,6 +51,8 @@ configs/slurm.local.yaml
 secrets.yaml
 secrets.yml
 
-# Review artifacts
+# Review artifacts. `make review` writes .review/review.{json,txt} plus
+# per-check logs; it is a report about the checkout, never part of it.
+.review/
 REVIEW_SUMMARY.md
 presage-review*.zip
