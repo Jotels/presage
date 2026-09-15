@@ -26,7 +26,7 @@ falsifiable hypothesis into an unfalsifiable one.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, cast
 
 import numpy as np
 from ase import Atoms
@@ -331,6 +331,31 @@ def materialize_segregation(
     PR4 contract requires.
     """
     state = str(recipe["segregation_state"])
+
+    # Ordered-slab swap variants are a DIFFERENT PR4 operation from the
+    # disordered layer-swap segregation states, and they keep their own
+    # thickness-based fixed-substrate policy. Dispatch to the same function
+    # PR4 uses rather than pushing an ordered state through the disordered
+    # code path.
+    if state.endswith("_surface_enriched_swap"):
+        from presage.ensemble.surface.ordered import apply_ordered_swap
+
+        before = sorted(relaxed_parent.get_chemical_symbols())
+        swapped: Atoms | None
+        swapped, swaps = apply_ordered_swap(relaxed_parent, state=state, config=config)
+        if swapped is None or not swaps:
+            raise MaterializationBlocked(
+                f"ordered swap state {state!r} is not chemically possible on "
+                "the relaxed production termination (no suitable Ni/Mo pair); "
+                "blocking rather than emitting an unchanged structure under a "
+                "segregation label"
+            )
+        if sorted(swapped.get_chemical_symbols()) != before:
+            raise MaterializationBlocked(
+                "an ordered swap changed the total composition; this must never happen"
+            )
+        return cast(Atoms, swapped)
+
     fixed_layer_count = len(
         _layer_membership(relaxed_parent, config, n_layers, fixed_only=True)
     )

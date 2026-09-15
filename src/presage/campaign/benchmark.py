@@ -175,3 +175,145 @@ def is_benchmark_tree(path: Path) -> bool:
         return bool(json.loads(plan.read_text()).get("is_benchmark"))
     except (OSError, json.JSONDecodeError):  # pragma: no cover
         return False
+
+
+# --- Executing the benchmark ----------------------------------------------
+
+
+def _force_evaluations(workflow: str, *, repeats: int, steps: int) -> int:
+    """Force evaluations actually performed by one truncated measurement.
+
+    Derived from the protocol rather than by instrumenting ASE: a single
+    point is one evaluation per repeat, an optimizer step is one, and an MD
+    step is one. Stated here so the estimate's calibration can be argued
+    with rather than trusted.
+    """
+    if workflow == "single_point":
+        return repeats
+    if workflow == "relaxation":
+        # `steps` optimizer steps plus the initial force evaluation.
+        return steps + 1
+    return steps
+
+
+def run_benchmark(
+    *,
+    benchmark_root: Path,
+    output_root: Path,
+    config: ProductionCampaignConfig,
+    pool: Any,
+) -> dict[str, Any]:
+    """Execute the truncated benchmark and write `benchmark_results.json`.
+
+    Uses the same predictor pool as production (one loaded checkpoint,
+    sequential evaluation) but only the truncated protocols, and writes
+    into the benchmark tree only. `pool` is injected so tests can drive
+    this with fake calculators.
+    """
+    import time
+
+    from ase.optimize import FIRE
+
+    from presage.campaign.md import run_melt_quench
+    from presage.campaign.workflows import melt_quench_spec_from_config
+    from presage.structures.model import PortableStructure, portable_to_ase
+
+    plan = read_benchmark_plan(benchmark_root)
+    if plan is None:
+        raise FileNotFoundError(
+            f"no {BENCHMARK_PLAN_FILENAME} under {benchmark_root}; run "
+            "`presage campaign benchmark-build` first"
+        )
+
+    measurements: list[dict[str, Any]] = []
+    for selection in plan["selections"]:
+        path = Path(str(selection["structure_json"]))
+        if not path.is_file():
+            continue
+        atoms = portable_to_ase(PortableStructure.model_validate_json(path.read_text()))
+        task = str(selection["task"])
+        repeats = int(selection["single_point_repeats"])
+        relax_steps = int(selection["relaxation_steps"])
+        md_steps = int(selection["md_steps"])
+
+        def record(
+            workflow: str,
+            seconds: float,
+            evaluations: int,
+            *,
+            label: str = str(selection["label"]),
+            task: str = task,
+            n_atoms: int = len(atoms),
+        ) -> None:
+            measurements.append(
+                {
+                    "label": label,
+                    "task": task,
+                    "workflow": workflow,
+                    "n_atoms": int(n_atoms),
+                    "force_evaluations": evaluations,
+                    "wall_time_s": round(float(seconds), 6),
+                    "is_benchmark": True,
+                }
+            )
+
+        for workflow in selection["workflows"]:
+            probe = atoms.copy()
+            probe.calc = pool.get(task)
+            started = time.perf_counter()
+            if workflow == "single_point":
+                for _ in range(repeats):
+                    probe.get_potential_energy()
+                    probe.get_forces()
+                record(
+                    workflow,
+                    time.perf_counter() - started,
+                    _force_evaluations(workflow, repeats=repeats, steps=0),
+                )
+            elif workflow == "relaxation":
+                optimizer = FIRE(probe, logfile=None)
+                optimizer.run(fmax=1e-9, steps=relax_steps)
+                record(
+                    workflow,
+                    time.perf_counter() - started,
+                    _force_evaluations(
+                        workflow,
+                        repeats=0,
+                        steps=int(optimizer.get_number_of_steps()),
+                    ),
+                )
+            elif workflow == "melt_quench_md":
+                spec = melt_quench_spec_from_config(
+                    config=config.melt_quench,
+                    input_structure_id=str(selection["structure_id"]),
+                    checkpoint=config.uma.checkpoint,
+                    inference_settings=config.uma.inference_settings,
+                    velocity_seed=1,
+                )
+                outcome = run_melt_quench(
+                    atoms=atoms,
+                    spec=spec,
+                    calculator=pool.get(task),
+                    directory=output_root / "md" / str(selection["label"]),
+                    max_steps_this_run=md_steps,
+                )
+                record(
+                    workflow,
+                    time.perf_counter() - started,
+                    _force_evaluations(workflow, repeats=0, steps=outcome.steps_run),
+                )
+
+    output_root.mkdir(parents=True, exist_ok=True)
+    payload: dict[str, Any] = {
+        "benchmark_results_version": 1,
+        "is_benchmark": True,
+        "warning": BENCHMARK_WARNING,
+        "campaign_name": config.campaign_name,
+        "checkpoint": config.uma.checkpoint,
+        "benchmark_root": str(benchmark_root),
+        "protocol": plan["protocol"],
+        "measurements": measurements,
+    }
+    results_path = output_root / BENCHMARK_RESULTS_FILENAME
+    results_path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    return {**payload, "results_path": results_path}

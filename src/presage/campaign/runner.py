@@ -112,6 +112,9 @@ class ExecutionContext:
     results_root: Path
     config: ProductionCampaignConfig
     surface_config: Any = None
+    # Stage-A inputs are PR3 structures that already exist on disk; every
+    # other input is produced by an upstream node.
+    bulk_root: Path | None = None
     bundle_id: str | None = None
     resource_class: str | None = None
     slurm_job_id: str | None = None
@@ -123,6 +126,17 @@ class ExecutionContext:
     telemetry: TelemetryRun | None = None
     campaign_manifest_sha256: str | None = None
     git_commit: str | None = None
+    # Captured ONCE at worker startup (Python patch, torch, CUDA runtime,
+    # CUDA availability, GPU model) and reused for every node, rather than
+    # re-probing the hardware per node. Pure execution provenance: none of
+    # it enters a workflow node ID or a CalculationSpec ID.
+    environment: dict[str, Any] | None = None
+
+    def environment_provenance(self) -> dict[str, Any]:
+        """The worker's captured environment manifest, captured on demand."""
+        if self.environment is None:
+            self.environment = environment_manifest()
+        return self.environment
 
     @classmethod
     def from_environment(
@@ -174,22 +188,35 @@ class UpstreamUnavailable(RuntimeError):
 
 
 def resolve_node_input(
-    *, node: WorkflowNodeSpec, results_root: Path
+    *, node: WorkflowNodeSpec, results_root: Path, bulk_root: Path | None = None
 ) -> tuple[Atoms, str]:
     """Find the production input structure this node must consume.
 
-    Stage-A nodes name a PR3 structure directly. Everything else reads the
-    output of an upstream node, selected by HYPOTHESIS KEY rather than by
-    position, so a joint materialization (a Volmer pair, a solvent packing)
-    hands each downstream relaxation exactly its own member.
+    Stage-A nodes name an existing PR3 structure directly. Everything else
+    reads the output of an upstream node, selected by HYPOTHESIS KEY rather
+    than by position, so a joint materialization (a Volmer pair, a solvent
+    packing) hands each downstream relaxation exactly its own member.
     """
+    if node.input_structure_known_at_plan_time and node.resolved_structure_id:
+        static_id = node.resolved_structure_id
+        if bulk_root is None:
+            raise UpstreamUnavailable(
+                f"{node.hypothesis_key} reads the PR3 structure {static_id}, "
+                "but the worker was given no bulk ensemble root"
+            )
+        path = bulk_root / "structures" / f"{static_id}.json"
+        if not path.is_file():
+            raise UpstreamUnavailable(f"PR3 structure {static_id} not found at {path}")
+        portable = PortableStructure.model_validate_json(path.read_text())
+        return portable_to_ase(portable), static_id
+
     for upstream_id in node.upstream_node_ids:
         upstream = read_node_result(results_root, upstream_id)
         if upstream is None or upstream.state != "success":
             continue
         labels = _structure_labels(upstream)
         wanted_key = node.hypothesis_key.rsplit("/", 1)[0]
-        structure_id = labels.get(wanted_key)
+        structure_id: str | None = labels.get(wanted_key)
         if structure_id is None and len(upstream.produced_structure_ids) == 1:
             structure_id = upstream.produced_structure_ids[0]
         if structure_id is None:
@@ -273,17 +300,19 @@ def _finish(
     result.completed_at = datetime.now(UTC)
     if result.started_at is not None:
         result.wall_time_s = (result.completed_at - result.started_at).total_seconds()
-    result.environment_json = json.dumps(
-        environment_manifest(include_torch=False), sort_keys=True
-    )
+    provenance = context.environment_provenance()
+    result.environment_json = json.dumps(provenance, sort_keys=True)
     if context.telemetry is not None:
         context.telemetry.log(
             node_telemetry_payload(
                 campaign_name=context.config.campaign_name,
                 manifest_sha256=context.campaign_manifest_sha256,
-                git_commit=context.git_commit,
+                git_commit=context.git_commit or provenance.get("git_commit_sha"),
                 node=node,
                 status=result.state,
+                # The node's own `resolved_calculation_id` is null for every
+                # dynamic node; the ACTUAL id is the one this run produced.
+                resolved_calculation_id=result.resolved_calculation_id,
                 execution={
                     "slurm_job_id": result.slurm_job_id,
                     "slurm_array_task_id": result.slurm_array_task_id,
@@ -291,6 +320,11 @@ def _finish(
                     "resource_class": result.resource_class,
                     "hostname": result.hostname,
                     "wall_time_s": result.wall_time_s,
+                    "python_version": provenance.get("python_version"),
+                    "torch_version": provenance.get("torch_version"),
+                    "cuda_available": provenance.get("cuda_available"),
+                    "cuda_runtime_version": provenance.get("cuda_runtime_version"),
+                    "gpu_name": provenance.get("gpu_name"),
                 },
                 metrics={
                     "energy_eV": result.energy_eV,
@@ -573,6 +607,336 @@ def _project_seed(context: ExecutionContext) -> int:
     if surface_config is not None:
         return int(surface_config.project_seed)
     return 42
+
+
+# --- The predictor pool ----------------------------------------------------
+
+
+class CalculatorPool:
+    """ONE loaded UMA predictor, many cheap per-task calculator wrappers.
+
+    Wraps PR2's `presage.uma.provider` -- PRESAGE does not introduce a
+    second checkpoint-loading abstraction. `get()` returns a calculator
+    cached per task for the ordinary sequential path; `new()` returns a
+    FRESH wrapper around the same predictor, which NEB needs because ASE
+    refuses a band whose images share one `Calculator` instance.
+
+    `make` is injected so tests can supply fake calculators without the
+    gated checkpoint, a network, or a GPU.
+    """
+
+    def __init__(
+        self,
+        make: Callable[[str], Calculator],
+        *,
+        resolved_device: str = "cpu",
+        checkpoint: str | None = None,
+    ) -> None:
+        self._make = make
+        self.resolved_device = resolved_device
+        self.checkpoint = checkpoint
+        self._cache: dict[str, Calculator] = {}
+        # Cheap per-task / per-image wrappers created around the ONE loaded
+        # predictor -- not predictor loads, of which there is exactly one
+        # per worker process (see `uma_calculator_pool`).
+        self.calculators_created = 0
+
+    def get(self, task_name: str) -> Calculator:
+        """The calculator for one task, created at most once per worker."""
+        if task_name not in self._cache:
+            self._cache[task_name] = self.new(task_name)
+        return self._cache[task_name]
+
+    def new(self, task_name: str) -> Calculator:
+        """A fresh calculator object around the SAME loaded predictor."""
+        self.calculators_created += 1
+        return self._make(task_name)
+
+    def factory(self, task_name: str) -> Callable[[], Calculator]:
+        return lambda: self.new(task_name)
+
+
+def uma_calculator_pool(
+    *, checkpoint: str, device: str, inference_settings: str
+) -> CalculatorPool:
+    """Load the real UMA predictor ONCE and hand out task calculators.
+
+    Uses PR2's cached `UMAProvider.get_predictor`, so the ~1 GB checkpoint
+    is loaded at most once per process even though each call here builds a
+    new lightweight `FAIRChemCalculator` wrapper. No threads, no second
+    predictor, no turbo.
+    """
+    from fairchem.core import FAIRChemCalculator
+
+    from presage.uma.provider import get_provider
+
+    provider = get_provider(checkpoint)
+    predictor, resolved = provider.get_predictor(
+        device=device, inference_settings=inference_settings
+    )
+
+    def make(task_name: str) -> Calculator:
+        calculator: Calculator = FAIRChemCalculator(predictor, task_name=task_name)
+        return calculator
+
+    return CalculatorPool(make, resolved_device=resolved, checkpoint=checkpoint)
+
+
+# --- Node dispatch ---------------------------------------------------------
+
+
+def run_materialize_node(
+    *, node: WorkflowNodeSpec, context: ExecutionContext
+) -> NodeResult:
+    """Execute one CPU-side production materialization node.
+
+    Actually writes production `PortableStructure`s (or, for a production
+    lattice node, the resolved lattice parameter) so downstream GPU nodes
+    have something real to consume.
+    """
+    from presage.campaign import produce
+    from presage.campaign.materialize import MaterializationBlocked
+
+    result = _base_result(node, context)
+    if context.surface_config is None:
+        result.state = "failed"
+        result.failure_class = "execution_error"
+        result.failure_reason = (
+            "materialization requires the PR4 surface ensemble config; none "
+            "was supplied to the worker"
+        )
+        return _finish(result, context, node)
+
+    try:
+        if node.node_kind == "production_lattice_resolve":
+            lattice = produce.resolve_lattice_node(
+                node=node,
+                results_root=context.results_root,
+                config=context.config,
+                read_structure=read_produced_structure,
+            )
+            result.state = "success"
+            result.diagnostics_json = json.dumps(
+                {
+                    "production_lattice": lattice.as_dict(),
+                    "structure_labels": {},
+                    "warnings": lattice.warnings,
+                },
+                sort_keys=True,
+            )
+            return _finish(result, context, node)
+
+        produced, diagnostics = produce.materialize_node(
+            node=node,
+            results_root=context.results_root,
+            config=context.config,
+            surface_config=context.surface_config,
+            read_structure=read_produced_structure,
+        )
+    except MaterializationBlocked as exc:
+        # Scientifically impossible: blocked, never substituted, never
+        # retried in a loop.
+        result.state = "blocked"
+        result.failure_class = "invalid_materialization"
+        result.failure_reason = str(exc)
+        return _finish(result, context, node)
+    except Exception as exc:  # noqa: BLE001 - execution failures are results
+        result.state = "failed"
+        result.failure_class = "execution_error"
+        result.failure_reason = f"{type(exc).__name__}: {exc}"
+        return _finish(result, context, node)
+
+    labels: dict[str, str] = {}
+    for hypothesis_key, atoms in sorted(produced.items()):
+        portable = write_produced_structure(context.results_root, node.node_id, atoms)
+        labels[hypothesis_key] = portable.structure_id
+    result.produced_structure_ids = sorted(set(labels.values()))
+    result.state = "success"
+    result.diagnostics_json = json.dumps(
+        {"structure_labels": labels, **diagnostics}, sort_keys=True
+    )
+    return _finish(result, context, node)
+
+
+def run_descriptor_node(
+    *, node: WorkflowNodeSpec, context: ExecutionContext, plan_root: Path | None
+) -> NodeResult:
+    """Execute one Stage-F descriptor-extraction node.
+
+    Actually extracts the frozen descriptors this group owns from the
+    completed production results and writes the authoritative descriptor
+    tables.
+    """
+    from presage.campaign.extract import extract_descriptors
+
+    result = _base_result(node, context)
+    if plan_root is None:
+        result.state = "failed"
+        result.failure_class = "execution_error"
+        result.failure_reason = "descriptor extraction needs the campaign plan root"
+        return _finish(result, context, node)
+
+    group = str(node.workflow_params.get("descriptor_group", ""))
+    try:
+        report = extract_descriptors(
+            plan_root=plan_root,
+            results_root=context.results_root,
+            config=context.config,
+            groups=(group,) if group else None,
+        )
+    except Exception as exc:  # noqa: BLE001 - execution failures are results
+        result.state = "failed"
+        result.failure_class = "execution_error"
+        result.failure_reason = f"{type(exc).__name__}: {exc}"
+        return _finish(result, context, node)
+
+    result.state = "success"
+    result.diagnostics_json = json.dumps(
+        {
+            "structure_labels": {},
+            "descriptor_group": group,
+            "n_rows": report["n_rows"],
+            "n_computed": report["n_computed"],
+            "n_unavailable": report["n_unavailable"],
+            "n_refused": report["n_refused"],
+            "output_root": str(report["output_root"]),
+        },
+        sort_keys=True,
+    )
+    return _finish(result, context, node)
+
+
+def dispatch_node(
+    *,
+    node: WorkflowNodeSpec,
+    context: ExecutionContext,
+    pool: CalculatorPool,
+    plan_root: Path | None = None,
+) -> NodeResult | None:
+    """Execute ONE campaign node, whatever kind it is.
+
+    Returns the recorded result, or None when the node was skipped because
+    it had already completed successfully.
+    """
+    if should_skip(node, context):
+        return None
+
+    if node.workflow_kind == "materialize":
+        return run_materialize_node(node=node, context=context)
+    if node.workflow_kind == "descriptor":
+        return run_descriptor_node(node=node, context=context, plan_root=plan_root)
+
+    if node.workflow_kind == "neb":
+        return _dispatch_neb(node=node, context=context, pool=pool)
+
+    # Ordinary single point / relaxation / MD: all need one input structure.
+    try:
+        atoms, structure_id = resolve_node_input(
+            node=node,
+            results_root=context.results_root,
+            bulk_root=context.bulk_root,
+        )
+    except UpstreamUnavailable as exc:
+        return record_missing_upstream(node=node, context=context, reason=str(exc))
+    except FileNotFoundError as exc:  # pragma: no cover - defensive
+        return record_missing_upstream(
+            node=node, context=context, reason=f"upstream structure missing: {exc}"
+        )
+
+    calculator = pool.get(str(node.task_name))
+    if node.workflow_kind == "melt_quench_md":
+        return run_melt_quench_node(
+            node=node,
+            atoms=atoms,
+            structure_id=structure_id,
+            calculator=calculator,
+            context=context,
+        )
+    return run_calculation_node(
+        node=node,
+        atoms=atoms,
+        structure_id=structure_id,
+        calculator=calculator,
+        context=context,
+    )
+
+
+def _dispatch_neb(
+    *, node: WorkflowNodeSpec, context: ExecutionContext, pool: CalculatorPool
+) -> NodeResult:
+    """Resolve both relaxed endpoints, then run the gated band."""
+    endpoints: dict[str, Atoms] = {}
+    for upstream_id in node.upstream_node_ids:
+        upstream = read_node_result(context.results_root, upstream_id)
+        if upstream is None or upstream.state != "success":
+            continue
+        if not upstream.produced_structure_ids:
+            continue
+        # ".../volmer:volmer_initial/relax" -> "volmer_initial": take the
+        # segment after the marker, not the rest of the path.
+        role = upstream.hypothesis_key.rsplit("/volmer:", 1)[-1].split("/", 1)[0]
+        endpoints[role] = read_produced_structure(
+            context.results_root, upstream_id, upstream.produced_structure_ids[0]
+        )
+    if {"volmer_initial", "volmer_final"} - set(endpoints):
+        return record_missing_upstream(
+            node=node,
+            context=context,
+            reason=(
+                "a NEB node requires BOTH endpoint relaxations to have "
+                f"succeeded; available: {sorted(endpoints)}"
+            ),
+        )
+    return run_neb_node(
+        node=node,
+        initial=endpoints["volmer_initial"],
+        final=endpoints["volmer_final"],
+        calculator_factory=pool.factory(str(node.task_name)),
+        context=context,
+    )
+
+
+def execute_bundle(
+    *,
+    nodes: list[WorkflowNodeSpec],
+    context: ExecutionContext,
+    pool: CalculatorPool,
+    plan_root: Path | None = None,
+) -> dict[str, Any]:
+    """Run one bundle's nodes SEQUENTIALLY in this process.
+
+    Sequential is load-bearing: one process owns one predictor and
+    evaluates it one structure at a time. A stop request (Slurm USR1)
+    finishes the current node's checkpointing and then stops cleanly rather
+    than starting another node.
+    """
+    executed: list[str] = []
+    skipped: list[str] = []
+    by_state: dict[str, int] = {}
+    stopped_early = False
+
+    for node in nodes:
+        if context.stop.requested:
+            stopped_early = True
+            break
+        result = dispatch_node(
+            node=node, context=context, pool=pool, plan_root=plan_root
+        )
+        if result is None:
+            skipped.append(node.node_id)
+            continue
+        executed.append(node.node_id)
+        by_state[result.state] = by_state.get(result.state, 0) + 1
+
+    return {
+        "n_nodes": len(nodes),
+        "n_executed": len(executed),
+        "n_skipped": len(skipped),
+        "by_state": dict(sorted(by_state.items())),
+        "stopped_early": stopped_early,
+        "calculators_created": pool.calculators_created,
+        "resolved_device": pool.resolved_device,
+    }
 
 
 def load_bundle(manifest_path: Path, *, task_index: int) -> tuple[str, list[str]]:

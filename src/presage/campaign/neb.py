@@ -20,6 +20,16 @@ experimental activation free energy: no zero-point energy, no entropy, no
 tunnelling and no potential dependence. A failed or non-converged NEB is a
 first-class recorded result, never silently discarded.
 
+RESUME IS GEOMETRY-LEVEL. A checkpoint carries the image geometries, the
+phase (`preclimb` / `climbing`) and the accumulated step counts. On resume
+the band is rebuilt from those geometries and the OPTIMIZER IS RESTARTED
+around them -- PRESAGE does not claim bitwise FIRE/LBFGS internal-state
+restoration, because it does not do it. Restarting a converging band from
+its own last geometries is scientifically honest; pretending to restore
+optimizer momentum would not be. The completion marker is still written
+LAST, so an interrupted band is always distinguishable from a finished one,
+and a checkpoint whose workflow/spec/atoms do not match fails loudly.
+
 Uses ASE's public `ase.mep` API and the standard consolidated FixAtoms
 substrate constraint, which is applied identically to every image.
 """
@@ -44,9 +54,10 @@ from presage.structures.identity import STRUCTURE_ID_PRECISION_A
 from presage.structures.model import portable_from_ase
 
 NEB_RESULT_SCHEMA_VERSION = 1
+NEB_CHECKPOINT_SCHEMA_VERSION = 1
 NEB_IMAGES_FILENAME = "neb_images.extxyz"
 NEB_COMPLETION_FILENAME = "neb_complete.json"
-NEB_CHECKPOINT_FILENAME = "neb_checkpoint.extxyz"
+NEB_CHECKPOINT_FILENAME = "neb_checkpoint.json"
 
 _OPTIMIZERS = {"FIRE": FIRE, "LBFGS": LBFGS}
 
@@ -58,6 +69,52 @@ _NEB_METHOD = "improvedtangent"
 
 class NEBEndpointError(ValueError):
     """Raised when two endpoints are not a legitimate NEB pair."""
+
+
+class NEBCheckpointError(RuntimeError):
+    """Raised when a checkpoint cannot be trusted to continue this band.
+
+    Deliberately loud: silently restarting, or silently continuing with a
+    different band, would corrupt a campaign result.
+    """
+
+
+class NEBInterrupted(RuntimeError):
+    """Raised after a clean checkpoint when a termination signal arrived."""
+
+
+class _StopOptimization(Exception):
+    """Internal: unwinds an ASE optimizer loop from an observer callback."""
+
+
+@dataclass
+class NEBCheckpoint:
+    """Everything needed to continue one band at GEOMETRY level.
+
+    Deliberately does NOT carry FIRE/LBFGS internal state: PRESAGE resumes
+    from checkpointed image geometries and restarts the optimizer, and says
+    so rather than claiming a bitwise optimizer resume it does not do.
+    """
+
+    schema_version: int
+    workflow_id: str
+    initial_structure_id: str
+    final_structure_id: str
+    task_name: str
+    phase: str
+    preclimb_steps: int
+    climbing_steps: int
+    image_positions: list[list[list[float]]]
+    cell: list[list[float]]
+    atomic_numbers: list[int]
+    fixed_indices: list[int]
+
+    def to_json(self) -> str:
+        return json.dumps(self.__dict__, sort_keys=True)
+
+    @classmethod
+    def from_json(cls, payload: str) -> NEBCheckpoint:
+        return cls(**json.loads(payload))
 
 
 def _fixed_indices(atoms: Atoms) -> list[int]:
@@ -165,6 +222,176 @@ def build_band(
     return images
 
 
+def write_neb_checkpoint(directory: Path, checkpoint: NEBCheckpoint) -> Path:
+    """Atomic checkpoint write: temp file, then rename."""
+    directory.mkdir(parents=True, exist_ok=True)
+    final = directory / NEB_CHECKPOINT_FILENAME
+    staging = directory / f".{NEB_CHECKPOINT_FILENAME}.tmp"
+    staging.write_text(checkpoint.to_json())
+    staging.replace(final)
+    return final
+
+
+def read_neb_checkpoint(directory: Path) -> NEBCheckpoint | None:
+    path = directory / NEB_CHECKPOINT_FILENAME
+    if not path.is_file():
+        return None
+    try:
+        return NEBCheckpoint.from_json(path.read_text())
+    except Exception as exc:  # noqa: BLE001 - a corrupt checkpoint is fatal
+        raise NEBCheckpointError(
+            f"NEB checkpoint at {path} is unreadable ({type(exc).__name__}: "
+            f"{exc}). Refusing to guess: delete it to restart this band from "
+            "the beginning, or investigate the interrupted run."
+        ) from exc
+
+
+def validate_neb_checkpoint(
+    checkpoint: NEBCheckpoint, spec: NEBSpec, images: list[Atoms]
+) -> None:
+    """Refuse a checkpoint that does not describe THIS band."""
+    if checkpoint.schema_version != NEB_CHECKPOINT_SCHEMA_VERSION:
+        raise NEBCheckpointError(
+            f"NEB checkpoint schema {checkpoint.schema_version} is not this "
+            f"build's {NEB_CHECKPOINT_SCHEMA_VERSION}; refusing to resume."
+        )
+    if checkpoint.workflow_id != spec.workflow_id:
+        raise NEBCheckpointError(
+            "NEB checkpoint belongs to a different workflow "
+            f"({checkpoint.workflow_id} != {spec.workflow_id}); the protocol or "
+            "the endpoints changed, so this checkpoint cannot be resumed."
+        )
+    if checkpoint.phase not in ("preclimb", "climbing"):
+        raise NEBCheckpointError(
+            f"NEB checkpoint phase {checkpoint.phase!r} is not a known phase."
+        )
+    if len(checkpoint.image_positions) != len(images):
+        raise NEBCheckpointError(
+            f"NEB checkpoint holds {len(checkpoint.image_positions)} images but "
+            f"this band has {len(images)}; refusing to resume."
+        )
+    if checkpoint.atomic_numbers != [int(z) for z in images[0].get_atomic_numbers()]:
+        raise NEBCheckpointError(
+            "NEB checkpoint atom ordering/species do not match this band; "
+            "refusing to resume onto different atoms."
+        )
+    if not np.allclose(
+        np.array(checkpoint.cell, dtype=float),
+        images[0].get_cell().array,
+        atol=STRUCTURE_ID_PRECISION_A,
+        rtol=0.0,
+    ):
+        raise NEBCheckpointError(
+            "NEB checkpoint cell does not match this band; refusing to resume."
+        )
+    if checkpoint.fixed_indices != _fixed_indices(images[0]):
+        raise NEBCheckpointError(
+            "NEB checkpoint fixed-atom set does not match this band; refusing "
+            "to resume with a different frozen substrate."
+        )
+
+
+def _snapshot(
+    *,
+    spec: NEBSpec,
+    images: list[Atoms],
+    phase: str,
+    preclimb_steps: int,
+    climbing_steps: int,
+) -> NEBCheckpoint:
+    return NEBCheckpoint(
+        schema_version=NEB_CHECKPOINT_SCHEMA_VERSION,
+        workflow_id=spec.workflow_id,
+        initial_structure_id=spec.initial_structure_id,
+        final_structure_id=spec.final_structure_id,
+        task_name=spec.task_name,
+        phase=phase,
+        preclimb_steps=preclimb_steps,
+        climbing_steps=climbing_steps,
+        image_positions=[
+            [[float(v) for v in row] for row in image.get_positions()]
+            for image in images
+        ],
+        cell=[[float(v) for v in row] for row in images[0].get_cell()],
+        atomic_numbers=[int(z) for z in images[0].get_atomic_numbers()],
+        fixed_indices=_fixed_indices(images[0]),
+    )
+
+
+def _run_phase(
+    *,
+    images: list[Atoms],
+    spec: NEBSpec,
+    phase: str,
+    fmax: float,
+    remaining_steps: int,
+    steps_already_done: int,
+    directory: Path,
+    checkpoint_interval: int,
+    should_stop: Any,
+    other_phase_steps: int,
+) -> tuple[int, bool]:
+    """Run one NEB phase, checkpointing as it goes.
+
+    Returns (steps done in this phase overall, converged). Raises
+    `NEBInterrupted` -- after writing a checkpoint -- when `should_stop`
+    fires, so a Slurm USR1 leaves a resumable band and NO completion
+    marker.
+    """
+    band = NEB(
+        images,
+        k=spec.spring_constant_eV_per_A2,
+        climb=(phase == "climbing"),
+        method=_NEB_METHOD,
+    )
+    optimizer = _OPTIMIZERS[spec.optimizer](band, logfile=None)
+    done = steps_already_done
+    interrupted = False
+
+    def observe() -> None:
+        nonlocal done, interrupted
+        done = steps_already_done + int(optimizer.get_number_of_steps())
+        if done % max(1, checkpoint_interval) == 0:
+            write_neb_checkpoint(
+                directory,
+                _snapshot(
+                    spec=spec,
+                    images=images,
+                    phase=phase,
+                    preclimb_steps=done if phase == "preclimb" else other_phase_steps,
+                    climbing_steps=done if phase == "climbing" else other_phase_steps,
+                ),
+            )
+        if should_stop is not None and should_stop():
+            interrupted = True
+            raise _StopOptimization
+
+    optimizer.attach(observe, interval=1)
+    converged = False
+    try:
+        converged = bool(optimizer.run(fmax=fmax, steps=max(0, remaining_steps)))
+    except _StopOptimization:
+        pass
+    done = steps_already_done + int(optimizer.get_number_of_steps())
+
+    write_neb_checkpoint(
+        directory,
+        _snapshot(
+            spec=spec,
+            images=images,
+            phase=phase,
+            preclimb_steps=done if phase == "preclimb" else other_phase_steps,
+            climbing_steps=done if phase == "climbing" else other_phase_steps,
+        ),
+    )
+    if interrupted:
+        raise NEBInterrupted(
+            f"NEB interrupted during the {phase} phase at step {done}; "
+            "checkpoint written, no completion marker created"
+        )
+    return done, converged
+
+
 def run_neb(
     *,
     initial: Atoms,
@@ -173,8 +400,18 @@ def run_neb(
     calculator_factory: Callable[[], Calculator],
     directory: Path,
     max_steps_override: int | None = None,
+    should_stop: Any = None,
+    checkpoint_interval_steps: int = 10,
 ) -> NEBOutcome:
-    """Run one two-stage NEB: relax the band, then climb to the saddle."""
+    """Run (or RESUME) one two-stage NEB: relax the band, then climb.
+
+    RESUME IS GEOMETRY-LEVEL. A checkpoint carries the image geometries,
+    the phase, and the accumulated step counts; on resume the band is
+    rebuilt from those geometries and the optimizer is STARTED AFRESH
+    around them. PRESAGE does not claim bitwise FIRE/LBFGS internal-state
+    restoration -- restarting the optimizer from checkpointed geometries is
+    scientifically honest and is what the docs say happens.
+    """
     from ase.io import write as ase_write
 
     directory.mkdir(parents=True, exist_ok=True)
@@ -188,35 +425,64 @@ def run_neb(
         spec=spec,
         calculator_factory=calculator_factory,
     )
-    optimizer_class = _OPTIMIZERS[spec.optimizer]
 
-    preclimb_band = NEB(
-        images, k=spec.spring_constant_eV_per_A2, climb=False, method=_NEB_METHOD
-    )
-    preclimb_steps = (
+    # Resume: replace the freshly interpolated geometries with the
+    # checkpointed ones, and pick up the phase where it stopped. Fresh
+    # calculators are attached around the SAME loaded predictor by
+    # `build_band` above.
+    checkpoint = read_neb_checkpoint(directory)
+    preclimb_done = 0
+    climbing_done = 0
+    start_phase = "preclimb"
+    if checkpoint is not None:
+        validate_neb_checkpoint(checkpoint, spec, images)
+        for image, positions in zip(images, checkpoint.image_positions, strict=True):
+            image.set_positions(np.array(positions, dtype=float))
+        preclimb_done = checkpoint.preclimb_steps
+        climbing_done = checkpoint.climbing_steps
+        start_phase = checkpoint.phase
+
+    preclimb_budget = (
         max_steps_override
         if max_steps_override is not None
         else spec.preclimb_max_steps
     )
-    preclimb = optimizer_class(preclimb_band, logfile=None)
-    preclimb.run(fmax=spec.preclimb_fmax_eV_per_A, steps=preclimb_steps)
-    preclimb_used = int(preclimb.get_number_of_steps())
+    climbing_budget = (
+        max_steps_override
+        if max_steps_override is not None
+        else spec.climbing_max_steps
+    )
 
-    climbing_used = 0
-    converged = bool(preclimb.converged())
+    converged = False
+    if start_phase == "preclimb":
+        preclimb_done, converged = _run_phase(
+            images=images,
+            spec=spec,
+            phase="preclimb",
+            fmax=spec.preclimb_fmax_eV_per_A,
+            remaining_steps=preclimb_budget - preclimb_done,
+            steps_already_done=preclimb_done,
+            directory=directory,
+            checkpoint_interval=checkpoint_interval_steps,
+            should_stop=should_stop,
+            other_phase_steps=climbing_done,
+        )
+
     if spec.climbing_enabled:
-        climbing_band = NEB(
-            images, k=spec.spring_constant_eV_per_A2, climb=True, method=_NEB_METHOD
+        climbing_done, converged = _run_phase(
+            images=images,
+            spec=spec,
+            phase="climbing",
+            fmax=spec.climbing_fmax_eV_per_A,
+            remaining_steps=climbing_budget - climbing_done,
+            steps_already_done=climbing_done,
+            directory=directory,
+            checkpoint_interval=checkpoint_interval_steps,
+            should_stop=should_stop,
+            other_phase_steps=preclimb_done,
         )
-        climbing_steps = (
-            max_steps_override
-            if max_steps_override is not None
-            else spec.climbing_max_steps
-        )
-        climbing = optimizer_class(climbing_band, logfile=None)
-        climbing.run(fmax=spec.climbing_fmax_eV_per_A, steps=climbing_steps)
-        climbing_used = int(climbing.get_number_of_steps())
-        converged = bool(climbing.converged())
+    preclimb_used = preclimb_done
+    climbing_used = climbing_done
 
     energies = [float(image.get_potential_energy()) for image in images]
     peak = max(energies)

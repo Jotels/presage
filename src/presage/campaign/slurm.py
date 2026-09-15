@@ -163,6 +163,7 @@ def _sbatch_lines(
     resource_class: str,
     stage: str,
     n_tasks: int,
+    wave: int = 0,
 ) -> list[str]:
     request = profile.resource_classes.get(resource_class)
     if request is None:
@@ -198,8 +199,15 @@ def _sbatch_lines(
     if request.gpu and cluster.gres:
         # One GPU per array task: one worker process, one predictor.
         lines.append(f"#SBATCH --gres={cluster.gres}")
-    stdout = logs.stdout_pattern.format(stage=stage, resource_class=resource_class)
-    stderr = logs.stderr_pattern.format(stage=stage, resource_class=resource_class)
+    # `wave` is available to the pattern so two waves that share a stage and
+    # a resource class (e.g. two CPU materialization waves in stage D) cannot
+    # overwrite each other's logs.
+    stdout = logs.stdout_pattern.format(
+        stage=stage, resource_class=resource_class, wave=f"{wave:02d}"
+    )
+    stderr = logs.stderr_pattern.format(
+        stage=stage, resource_class=resource_class, wave=f"{wave:02d}"
+    )
     lines.append(f"#SBATCH --output={logs.directory}/{stdout}")
     lines.append(f"#SBATCH --error={logs.directory}/{stderr}")
     if profile.preemption.requeue:
@@ -222,15 +230,28 @@ def render_stage_script(
     resource_class: str,
     bundles: list[ExecutionBundle],
     bundle_manifest_relative: str,
+    wave: int = 0,
+    gates_on_mandatory_wave: int | None = None,
 ) -> str:
-    """Render one array script for one (stage, resource class)."""
-    job_name = f"presage-{stage.lower()}-{resource_class}"
+    """Render one array script for one (wave, stage, resource class).
+
+    `gates_on_mandatory_wave` marks this as an OPTIONAL Stage-G follow-up
+    script: it names the mandatory wave it depends on rather than a wave of
+    its own, and the header comment says so instead of claiming this job is
+    part of the sequential A-F chain.
+    """
+    is_stage_g = gates_on_mandatory_wave is not None
+    if is_stage_g:
+        job_name = f"presage-g-after-w{gates_on_mandatory_wave:02d}-{resource_class}"
+    else:
+        job_name = f"presage-w{wave:02d}-{stage.lower()}-{resource_class}"
     header = _sbatch_lines(
         profile=profile,
         job_name=job_name,
         resource_class=resource_class,
         stage=stage,
         n_tasks=len(bundles),
+        wave=gates_on_mandatory_wave if gates_on_mandatory_wave is not None else wave,
     )
 
     env_exports = [
@@ -252,6 +273,21 @@ def render_stage_script(
         "# re-render after changing the cluster profile. Nothing in this file",
         "# affects scientific identity -- node IDs and calculation IDs are",
         "# unchanged by partition, GPU model, walltime or bundle size.",
+        *(
+            [
+                "# Stage G (OPTIONAL dry-Volmer NEB follow-up): depends only on",
+                f"# mandatory wave {gates_on_mandatory_wave} (the wave that produced",
+                "# both endpoint relaxations). Nothing in the mandatory A-F chain",
+                "# depends on this job -- it may be skipped entirely (see",
+                "# submission_plan.txt).",
+            ]
+            if is_stage_g
+            else [
+                f"# Execution wave {wave}, stage {stage}: submit only with an afterok",
+                "# dependency on EVERY job of the preceding wave (see",
+                "# submission_plan.txt).",
+            ]
+        ),
         "set -euo pipefail",
         "",
         f'mkdir -p "{profile.logs.directory}"',
@@ -296,6 +332,7 @@ def render_stage_script(
             '  --resource-class "${RESOURCE_CLASS}" \\',
             '  --task-index "${TASK_ID}" \\',
             f'  --results-root "{profile.runtime.results_root}" \\',
+            "  --execute \\",
             f'  --telemetry-mode "{telemetry_mode}"'
             + (f' \\\n  --telemetry-dir "{telemetry_dir}"' if telemetry_dir else "")
             + " &",
@@ -306,6 +343,46 @@ def render_stage_script(
     return "\n".join(body) + "\n"
 
 
+def execution_waves(nodes: list[WorkflowNodeSpec]) -> dict[str, int]:
+    """Assign every node its longest-path depth in the DAG.
+
+    THIS IS THE ORDERING THAT MATTERS. Coarse stage letters are a human
+    label, not a dependency: inside Stage B a melt post-relaxation must
+    follow its MD, and inside Stage D a vacancy carved out of a segregation
+    variant must follow THAT variant's relaxation, not merely "stage C".
+    Depth is computed from the real edges, so a node's wave is always
+    strictly greater than every node it depends on, however the stages
+    happen to be labelled.
+
+    Wave N can then depend on wave N-1 as a barrier, and transitivity
+    covers everything earlier. That over-serializes slightly -- a deliberate
+    trade for never launching a job whose input does not exist yet.
+    """
+    by_id = {node.node_id: node for node in nodes}
+    depth: dict[str, int] = {}
+
+    def resolve(node_id: str, seen: frozenset[str]) -> int:
+        if node_id in depth:
+            return depth[node_id]
+        if node_id in seen:  # pragma: no cover - the audit rejects cycles
+            raise ValueError(f"dependency cycle through {node_id}")
+        node = by_id[node_id]
+        upstream = [u for u in node.upstream_node_ids if u in by_id]
+        value = (
+            0
+            if not upstream
+            else 1 + max(resolve(u, seen | {node_id}) for u in upstream)
+        )
+        depth[node_id] = value
+        return value
+
+    # Iterative outer loop with a bounded recursive resolve: the campaign
+    # DAG is ~10 deep, far inside Python's recursion limit.
+    for node_id in by_id:
+        resolve(node_id, frozenset())
+    return depth
+
+
 def render_campaign(
     *,
     nodes: list[WorkflowNodeSpec],
@@ -313,22 +390,38 @@ def render_campaign(
     campaign_root: Path,
     output_root: Path,
 ) -> dict[str, Any]:
-    """Render every stage script, the bundle manifests and the runbook.
+    """Render every wave script, the bundle manifests and the runbook.
 
-    Returns a summary; writes nothing outside `output_root`. Never submits.
+    Jobs are grouped into topological EXECUTION WAVES derived from the real
+    DAG, not from the coarse stage letter. Returns a summary; writes nothing
+    outside `output_root`. Never submits.
+
+    Stage G (the gated dry-Volmer NEB follow-up) is OPTIONAL and TERMINAL. It
+    is excluded from the mandatory-wave computation entirely and rendered
+    separately below, gated only on the mandatory wave that produced its two
+    required endpoint relaxations. This guarantees the required invariant:
+    no non-Stage-G job ever depends, directly or through a shared wave
+    barrier, on a Stage-G job -- the mandatory A-F chain is submit-able and
+    completable without submitting a single Stage-G job.
     """
     output_root.mkdir(parents=True, exist_ok=True)
     one_per_task = frozenset(profile.arrays.one_workflow_per_task)
 
+    mandatory_nodes = [n for n in nodes if n.stage != "G"]
+    stage_g_nodes = [n for n in nodes if n.stage == "G"]
+    depth = execution_waves(mandatory_nodes)
+
     stage_jobs: list[dict[str, Any]] = []
     all_bundles: list[ExecutionBundle] = []
 
-    for stage, _description in STAGE_SEQUENCE:
-        stage_nodes = [node for node in nodes if node.stage == stage]
-        if not stage_nodes:
-            continue
+    grouped: dict[tuple[int, str], list[WorkflowNodeSpec]] = {}
+    for node in mandatory_nodes:
+        grouped.setdefault((depth[node.node_id], node.stage), []).append(node)
+
+    for wave, stage in sorted(grouped):
+        wave_nodes = grouped[(wave, stage)]
         bundles = bundle_nodes(
-            stage_nodes,
+            wave_nodes,
             bundle_sizes=profile.arrays.bundle_size,
             one_workflow_per_task=one_per_task,
         )
@@ -338,17 +431,23 @@ def render_campaign(
             by_class.setdefault(bundle.resource_class, []).append(bundle)
 
         for resource_class, class_bundles in sorted(by_class.items()):
-            manifest_name = f"bundles_stage_{stage.lower()}_{resource_class}.json"
+            slug = f"wave{wave:02d}_{stage.lower()}_{resource_class}"
+            manifest_name = f"bundles_{slug}.json"
+            node_kinds = sorted({n.node_kind for n in wave_nodes})
             (output_root / manifest_name).write_text(
                 json.dumps(
                     {
+                        "wave": wave,
                         "stage": stage,
                         "resource_class": resource_class,
+                        "node_kinds": node_kinds,
                         "n_array_tasks": len(class_bundles),
                         "note": (
                             "Bundling is execution policy only: changing it "
                             "cannot change a workflow node ID or any "
-                            "scientific result."
+                            "scientific result. The WAVE index, by contrast, "
+                            "is derived from the real DAG and determines the "
+                            "Slurm dependency order."
                         ),
                         "bundles": [
                             {
@@ -363,7 +462,7 @@ def render_campaign(
                     sort_keys=True,
                 )
             )
-            script_name = f"stage_{stage.lower()}_{resource_class}.sbatch"
+            script_name = f"{slug}.sbatch"
             script = render_stage_script(
                 profile=profile,
                 campaign_root=campaign_root,
@@ -371,14 +470,17 @@ def render_campaign(
                 resource_class=resource_class,
                 bundles=class_bundles,
                 bundle_manifest_relative=manifest_name,
+                wave=wave,
             )
             script_path = output_root / script_name
             script_path.write_text(script)
             script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
             stage_jobs.append(
                 {
+                    "wave": wave,
                     "stage": stage,
                     "resource_class": resource_class,
+                    "node_kinds": node_kinds,
                     "script": script_name,
                     "bundle_manifest": manifest_name,
                     "n_array_tasks": len(class_bundles),
@@ -386,16 +488,114 @@ def render_campaign(
                 }
             )
 
-    plan_text = _submission_plan(stage_jobs, profile)
+    # --- Stage G: rendered separately, gated on a mandatory wave only ------
+    #
+    # A Stage-G node's upstream is always the two dry-Volmer endpoint
+    # relaxations, which are mandatory (Stage C/D/E) nodes. We gate each
+    # Stage-G job conservatively on the LATEST mandatory wave among its
+    # required upstream, rather than tracking individual node-level Slurm
+    # job IDs across a bundle boundary -- simpler and still safe: it may
+    # wait slightly longer than strictly necessary, never less.
+    stage_g_jobs: list[dict[str, Any]] = []
+    if stage_g_nodes:
+        gate_wave: dict[str, int] = {}
+        for node in stage_g_nodes:
+            upstream_waves = [depth[u] for u in node.upstream_node_ids if u in depth]
+            if not upstream_waves:
+                raise ValueError(
+                    f"Stage G node {node.node_id} has no mandatory upstream to "
+                    "gate on; refusing to render an unconstrained NEB job"
+                )
+            gate_wave[node.node_id] = max(upstream_waves)
+
+        g_grouped: dict[int, list[WorkflowNodeSpec]] = {}
+        for node in stage_g_nodes:
+            g_grouped.setdefault(gate_wave[node.node_id], []).append(node)
+
+        for gate in sorted(g_grouped):
+            gate_nodes = g_grouped[gate]
+            bundles = bundle_nodes(
+                gate_nodes,
+                bundle_sizes=profile.arrays.bundle_size,
+                one_workflow_per_task=one_per_task,
+            )
+            all_bundles.extend(bundles)
+            g_by_class: dict[str, list[ExecutionBundle]] = {}
+            for bundle in bundles:
+                g_by_class.setdefault(bundle.resource_class, []).append(bundle)
+
+            for resource_class, class_bundles in sorted(g_by_class.items()):
+                slug = f"stageg_after_wave{gate:02d}_{resource_class}"
+                manifest_name = f"bundles_{slug}.json"
+                node_kinds = sorted({n.node_kind for n in gate_nodes})
+                (output_root / manifest_name).write_text(
+                    json.dumps(
+                        {
+                            "wave": None,
+                            "stage": "G",
+                            "gates_on_mandatory_wave": gate,
+                            "resource_class": resource_class,
+                            "node_kinds": node_kinds,
+                            "n_array_tasks": len(class_bundles),
+                            "note": (
+                                "Stage G is an OPTIONAL, TERMINAL follow-up. "
+                                "It depends only on the mandatory wave that "
+                                "produced its two endpoint relaxations, and "
+                                "nothing in the mandatory A-F chain ever "
+                                "depends on it."
+                            ),
+                            "bundles": [
+                                {
+                                    "task_index": index,
+                                    "bundle_id": bundle.bundle_id,
+                                    "node_ids": bundle.node_ids,
+                                }
+                                for index, bundle in enumerate(class_bundles)
+                            ],
+                        },
+                        indent=2,
+                        sort_keys=True,
+                    )
+                )
+                script_name = f"{slug}.sbatch"
+                script = render_stage_script(
+                    profile=profile,
+                    campaign_root=campaign_root,
+                    stage="G",
+                    resource_class=resource_class,
+                    bundles=class_bundles,
+                    bundle_manifest_relative=manifest_name,
+                    gates_on_mandatory_wave=gate,
+                )
+                script_path = output_root / script_name
+                script_path.write_text(script)
+                script_path.chmod(script_path.stat().st_mode | stat.S_IXUSR)
+                stage_g_jobs.append(
+                    {
+                        "gates_on_mandatory_wave": gate,
+                        "stage": "G",
+                        "resource_class": resource_class,
+                        "node_kinds": node_kinds,
+                        "script": script_name,
+                        "bundle_manifest": manifest_name,
+                        "n_array_tasks": len(class_bundles),
+                        "n_nodes": sum(b.size for b in class_bundles),
+                    }
+                )
+
+    plan_text, vars_by_wave = _mandatory_submission_plan(stage_jobs, profile)
+    plan_text += _stage_g_submission_plan(stage_g_jobs, vars_by_wave)
     (output_root / "submission_plan.txt").write_text(plan_text)
     summary = {
         "profile_name": profile.profile_name,
         "campaign_root": str(campaign_root),
         "output_root": str(output_root),
-        "n_scripts": len(stage_jobs),
+        "n_scripts": len(stage_jobs) + len(stage_g_jobs),
+        "n_waves": len({job["wave"] for job in stage_jobs}),
         "n_bundles": len(all_bundles),
         "n_nodes_bundled": sum(b.size for b in all_bundles),
         "stage_jobs": stage_jobs,
+        "stage_g_jobs": stage_g_jobs,
         "missing_profile_fields": profile.missing_required_fields(),
         "sbatch_invoked": False,
     }
@@ -405,8 +605,24 @@ def render_campaign(
     return summary
 
 
-def _submission_plan(stage_jobs: list[dict[str, Any]], profile: SlurmProfile) -> str:
-    """A human runbook. PRESAGE never runs these commands itself."""
+def _mandatory_submission_plan(
+    stage_jobs: list[dict[str, Any]], profile: SlurmProfile
+) -> tuple[str, dict[int, list[str]]]:
+    """A human runbook with the REAL dependency waves for the MANDATORY A-F
+    campaign only.
+
+    Each wave depends with `afterok` on EVERY job of the preceding wave --
+    colon-separated, never just the first. Depending on one job of a
+    multi-job barrier is exactly the bug this replaced: it would launch a
+    relaxation whose materialization had not finished.
+
+    Stage G is deliberately absent from `stage_jobs` here (see
+    `render_campaign`): this chain is complete and self-contained through
+    Stage F without it. Returns the runbook text and, per wave, the Slurm
+    job-ID variable names it defined -- so the separate Stage-G section can
+    gate on a specific mandatory wave without being woven into this chain.
+    """
+    stage_descriptions = dict(STAGE_SEQUENCE)
     lines = [
         "PRESAGE production campaign -- submission plan",
         "=============================================",
@@ -414,10 +630,23 @@ def _submission_plan(stage_jobs: list[dict[str, Any]], profile: SlurmProfile) ->
         f"profile: {profile.profile_name}",
         "",
         "PRESAGE does NOT submit anything. Review these scripts, then submit",
-        "them yourself, stage by stage. Later stages genuinely depend on",
-        "earlier RESULTS (a production slab cannot be built before its bulk",
-        "cell has relaxed), so the dependency chain below is real, not",
-        "cosmetic.",
+        "them yourself, wave by wave.",
+        "",
+        "WAVES, NOT STAGES. Jobs are grouped into topological waves derived",
+        "from the real workflow DAG. A stage letter is a human label; a wave",
+        "is a dependency barrier. Wave N is submitted with",
+        "",
+        "    --dependency=afterok:${JOB_A}:${JOB_B}:...",
+        "",
+        "naming EVERY job of wave N-1, so nothing can start before all of its",
+        "inputs actually exist. Melt post-relaxation cannot precede its MD; a",
+        "surface relaxation cannot precede its materialization; a vacancy cut",
+        "from a segregation variant cannot precede that variant's relaxation.",
+        "",
+        "This chain covers Stages A-F ONLY and is COMPLETE and",
+        "SELF-CONTAINED without Stage G: no command below references a",
+        "Stage-G job. Stage G (the optional dry-Volmer NEB follow-up) is",
+        "rendered in its own section further down.",
         "",
     ]
     missing = profile.missing_required_fields()
@@ -428,24 +657,29 @@ def _submission_plan(stage_jobs: list[dict[str, Any]], profile: SlurmProfile) ->
             "",
         ]
 
-    by_stage: dict[str, list[dict[str, Any]]] = {}
+    by_wave: dict[int, list[dict[str, Any]]] = {}
     for job in stage_jobs:
-        by_stage.setdefault(str(job["stage"]), []).append(job)
+        by_wave.setdefault(int(job["wave"]), []).append(job)
 
     previous_vars: list[str] = []
-    for stage, description in STAGE_SEQUENCE:
-        jobs = by_stage.get(stage)
-        if not jobs:
-            continue
-        lines += [f"--- Stage {stage}: {description} ---", ""]
+    vars_by_wave: dict[int, list[str]] = {}
+    for wave in sorted(by_wave):
+        jobs = by_wave[wave]
+        stages = sorted({str(job["stage"]) for job in jobs})
+        kinds = sorted({k for job in jobs for k in job.get("node_kinds", [])})
+        summary = ", ".join(stage_descriptions.get(s, s) for s in stages)
+        lines += [
+            f"--- Wave {wave} (stage {'/'.join(stages)}): {summary} ---",
+            f"#   node kinds: {', '.join(kinds)}",
+            "",
+        ]
+        dependency = ""
+        if previous_vars:
+            joined = ":".join(f"${{{var}}}" for var in previous_vars)
+            dependency = f" --dependency=afterok:{joined}"
         current_vars: list[str] = []
         for index, job in enumerate(jobs):
-            var = f"JOB_{stage}_{index}"
-            dependency = (
-                f" --dependency=afterok:${{{previous_vars[0]}}}"
-                if previous_vars
-                else ""
-            )
+            var = f"W{wave:02d}_{index}"
             lines.append(f"{var}=$(sbatch --parsable{dependency} {job['script']})")
             lines.append(
                 f"#   {job['n_array_tasks']} array task(s), "
@@ -454,19 +688,83 @@ def _submission_plan(stage_jobs: list[dict[str, Any]], profile: SlurmProfile) ->
             )
             current_vars.append(var)
         lines.append("")
+        vars_by_wave[wave] = current_vars
         previous_vars = current_vars
 
     lines += [
         "Notes",
         "-----",
-        "* Stage G (NEB) is a GATED follow-up. The campaign is complete and",
-        "  descriptor extraction is valid without it.",
-        "* Submit a stage only after the previous stage's results have been",
-        "  inspected with `presage campaign status`.",
+        "* This A-F chain is complete on its own: descriptor extraction",
+        "  (Stage F) does not read anything Stage G produces.",
+        "* Inspect a wave's results with `presage campaign status` before",
+        "  relying on the next one; `afterok` already refuses to start a wave",
+        "  whose predecessor failed outright.",
         "* After a preemption, re-submit the same script: completed nodes are",
         "  skipped and interrupted MD/NEB workflows resume from checkpoint.",
         "* `presage campaign retry-manifest` lists exactly which failed nodes",
         "  are eligible for an automatic retry, and which are terminal.",
+        "",
+    ]
+    return "\n".join(lines), vars_by_wave
+
+
+def _stage_g_submission_plan(
+    stage_g_jobs: list[dict[str, Any]], vars_by_wave: dict[int, list[str]]
+) -> str:
+    """The OPTIONAL, TERMINAL Stage-G (dry-Volmer NEB) follow-up section.
+
+    Every Stage-G job depends only on the specific mandatory wave that
+    produced its two required endpoint relaxations -- never on another
+    Stage-G job, and never referenced by anything above. Omitting every
+    command in this section leaves the mandatory A-F chain untouched.
+    """
+    lines = [
+        "",
+        "Stage G -- optional dry-Volmer NEB follow-up",
+        "==============================================",
+        "",
+        "Stage G is a TERMINAL, OPTIONAL follow-up. NOTHING above this",
+        "section depends on it, and no command below references another",
+        "Stage-G job -- only mandatory job variables already defined above.",
+        "You may submit some, all, or none of the jobs below; the mandatory",
+        "campaign and its descriptors are already complete without them.",
+        "",
+    ]
+    if not stage_g_jobs:
+        lines += ["(this campaign has no Stage G / NEB nodes)", ""]
+        return "\n".join(lines)
+
+    by_gate: dict[int, list[dict[str, Any]]] = {}
+    for job in stage_g_jobs:
+        by_gate.setdefault(int(job["gates_on_mandatory_wave"]), []).append(job)
+
+    for gate in sorted(by_gate):
+        jobs = by_gate[gate]
+        deps = vars_by_wave.get(gate, [])
+        dependency = ""
+        if deps:
+            joined = ":".join(f"${{{var}}}" for var in deps)
+            dependency = f" --dependency=afterok:{joined}"
+        kinds = sorted({k for job in jobs for k in job.get("node_kinds", [])})
+        lines += [
+            f"--- Stage G jobs gated on mandatory wave {gate} ---",
+            f"#   node kinds: {', '.join(kinds)}",
+            f"#   requires: both dry-Volmer endpoint relaxations (wave {gate})",
+            "",
+        ]
+        for index, job in enumerate(jobs):
+            var = f"G{gate:02d}_{index}"
+            lines.append(f"{var}=$(sbatch --parsable{dependency} {job['script']})")
+            lines.append(
+                f"#   {job['n_array_tasks']} array task(s), "
+                f"{job['n_nodes']} node(s), resource class "
+                f"{job['resource_class']}"
+            )
+        lines.append("")
+
+    lines += [
+        "Every Stage-G job above may be omitted without editing any other",
+        "command in this file: nothing depends on a Stage-G job variable.",
         "",
     ]
     return "\n".join(lines)

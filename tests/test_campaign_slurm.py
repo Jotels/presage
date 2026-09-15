@@ -172,7 +172,7 @@ def test_submission_plan_exposes_the_dependency_chain(rendered):
     plan = (rendered["output"] / "submission_plan.txt").read_text()
     assert "sbatch --parsable" in plan
     assert "--dependency=afterok:" in plan
-    assert "Stage G (NEB) is a GATED follow-up" in plan
+    assert "Stage G -- optional dry-Volmer NEB follow-up" in plan
 
 
 def test_bundle_manifests_cover_every_node_exactly_once(rendered):

@@ -345,7 +345,12 @@ execution provenance in every result's environment manifest, never
 enforced as a requirement. Install on the cluster with `uv sync --frozen`.
 `requirements-hpc.txt` is **generated** from the lock (`uv export --frozen
 --no-dev --no-emit-project`) for clusters that cannot use uv, and is never
-edited by hand.
+edited by hand. Because that export deliberately excludes PRESAGE itself,
+the pip fallback is two steps -- `pip install --require-hashes -r
+requirements-hpc.txt` for the locked dependencies, then `pip install
+--no-deps -e .` for the `presage` command itself. W&B is a normal locked
+dependency, so the example profile's offline telemetry works in the
+documented environment with no manual extra install.
 
 ## `catbot_legacy_data/` is read-only, local-only, and never committed
 

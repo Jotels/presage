@@ -22,6 +22,11 @@ dependencies = [
     "pyyaml>=6.0.3",
     "scipy>=1.17.1",
     "typer>=0.27.2",
+    # Campaign telemetry. A normal locked dependency, not an optional extra:
+    # the example HPC profile defaults to W&B offline mode, so `uv sync
+    # --frozen` must actually provide it. Telemetry remains non-authoritative
+    # and failure-safe -- see src/presage/campaign/telemetry.py.
+    "wandb>=0.19",
 ]
 
 [project.scripts]
@@ -96,9 +101,12 @@ module = [
     "presage.ensemble.surface.sites",
     "presage.ensemble.surface.validate",
     "presage.ensemble.surface.water",
+    "presage.campaign.benchmark",
+    "presage.campaign.extract",
     "presage.campaign.materialize",
     "presage.campaign.md",
     "presage.campaign.neb",
+    "presage.campaign.produce",
     "presage.campaign.runner",
 ]
 disallow_untyped_calls = false

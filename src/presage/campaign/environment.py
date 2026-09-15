@@ -1,15 +1,23 @@
 """Environment provenance for reproducible HPC execution.
 
-`pyproject.toml` + `uv.lock` are the authoritative dependency definition.
-PRESAGE deliberately does not hand-maintain a second requirements file that
-could drift: `requirements-hpc.txt`, where a cluster cannot use uv
-directly, is GENERATED from the lock with
-
-    uv export --frozen --no-dev --no-emit-project -o requirements-hpc.txt
-
+`pyproject.toml` + `uv.lock` are the authoritative dependency definition,
 and installation on the cluster is
 
     uv sync --frozen
+
+PRESAGE deliberately does not hand-maintain a second requirements file that
+could drift. Where a cluster cannot use uv directly, `requirements-hpc.txt`
+is GENERATED from the lock and installed in two steps:
+
+    uv export --frozen --no-dev --no-emit-project -o requirements-hpc.txt
+    python -m pip install --require-hashes -r requirements-hpc.txt
+    python -m pip install --no-deps -e .
+
+The second pip call is required: `--no-emit-project` excludes PRESAGE
+itself from the export (a project cannot hash-pin itself), so without it
+the dependencies would be installed but the `presage` command would not
+exist. `--no-deps` adds only the package, leaving every pinned dependency
+exactly as installed.
 
 The production campaign requires Python **3.11.x** -- any patch release in
 the 3.11 series, matching `pyproject.toml`'s `requires-python =

@@ -122,9 +122,16 @@ def test_summary_requires_a_built_plan(tmp_path):
 
 
 def test_extract_descriptors_reports_undefined_entries(small_campaign_plan):
+    """`--contract-only` prints the contract; extraction proper needs results."""
     result = runner.invoke(
         app,
-        ["campaign", "extract-descriptors", "--root", str(small_campaign_plan["root"])],
+        [
+            "campaign",
+            "extract-descriptors",
+            "--root",
+            str(small_campaign_plan["root"]),
+            "--contract-only",
+        ],
     )
     assert result.exit_code == 0, result.stdout
     assert "delta_G_H_eV" in result.stdout
@@ -466,3 +473,194 @@ def test_preflight_structure_runs_without_loading_a_model(
 def test_runtime_commands_need_a_built_plan(command, tmp_path):
     result = runner.invoke(app, ["campaign", command, "--root", str(tmp_path)])
     assert result.exit_code != 0
+
+
+# --- The benchmark is executable ------------------------------------------
+
+
+@pytest.fixture
+def benchmark_tree(small_campaign_plan, tmp_path):
+    import pandas as pd
+
+    from presage.campaign.benchmark import build_benchmark_plan, write_benchmark_plan
+
+    bulk = pd.read_csv(small_campaign_plan["bulk_root"] / "structures.csv")
+    surface = pd.read_csv(
+        small_campaign_plan["surface_root"] / "surface_structures.csv"
+    )
+    plan = build_benchmark_plan(
+        config=small_campaign_plan["config"],
+        bulk=bulk,
+        surface=surface,
+        bulk_root=small_campaign_plan["bulk_root"],
+        surface_root=small_campaign_plan["surface_root"],
+    )
+    root = tmp_path / "benchmark"
+    write_benchmark_plan(root, plan)
+    return root
+
+
+def test_benchmark_run_measures_and_writes_results(benchmark_tree, small_campaign_plan):
+    """A fake pool drives the real benchmark path: no model, no network."""
+    from presage.campaign.benchmark import BENCHMARK_RESULTS_FILENAME, run_benchmark
+
+    from .campaign_helpers import fake_pool
+
+    results = run_benchmark(
+        benchmark_root=benchmark_tree,
+        output_root=benchmark_tree,
+        config=small_campaign_plan["config"],
+        pool=fake_pool(),
+    )
+    assert results["measurements"]
+    for measurement in results["measurements"]:
+        assert measurement["wall_time_s"] >= 0.0
+        assert measurement["force_evaluations"] >= 1
+        assert measurement["n_atoms"] > 0
+        assert measurement["task"] in ("omat", "oc25")
+        assert measurement["workflow"] in (
+            "single_point",
+            "relaxation",
+            "melt_quench_md",
+        )
+        assert measurement["is_benchmark"] is True
+    assert (benchmark_tree / BENCHMARK_RESULTS_FILENAME).is_file()
+
+
+def test_benchmark_results_feed_the_estimate_without_manual_editing(
+    benchmark_tree, small_campaign_plan
+):
+    from presage.campaign.benchmark import run_benchmark
+    from presage.campaign.estimate import load_benchmark_results
+
+    from .campaign_helpers import fake_pool
+
+    run_benchmark(
+        benchmark_root=benchmark_tree,
+        output_root=benchmark_tree,
+        config=small_campaign_plan["config"],
+        pool=fake_pool(),
+    )
+    loaded = load_benchmark_results(benchmark_tree)
+    assert loaded is not None
+    report = estimate_campaign(
+        nodes=store.read_nodes(small_campaign_plan["root"]),
+        config=small_campaign_plan["config"],
+        benchmark=loaded,
+    )
+    assert report["gpu_hours_estimate"] is not None
+    assert "NOT exact" in report["gpu_hours_estimate_status"]
+    assert report["calibration"]["n_measurements"] >= 1
+
+
+def test_benchmark_output_cannot_be_mistaken_for_production(
+    benchmark_tree, small_campaign_plan
+):
+    from presage.campaign.benchmark import (
+        BENCHMARK_RESULTS_FILENAME,
+        is_benchmark_tree,
+        run_benchmark,
+    )
+
+    from .campaign_helpers import fake_pool
+
+    run_benchmark(
+        benchmark_root=benchmark_tree,
+        output_root=benchmark_tree,
+        config=small_campaign_plan["config"],
+        pool=fake_pool(),
+    )
+    payload = json.loads((benchmark_tree / BENCHMARK_RESULTS_FILENAME).read_text())
+    assert payload["is_benchmark"] is True
+    assert "BENCHMARK ONLY" in payload["warning"]
+    assert is_benchmark_tree(benchmark_tree)
+    # Nothing was written into a production node results tree.
+    assert not (benchmark_tree / "nodes").exists()
+
+
+def test_benchmark_run_needs_a_plan(tmp_path, small_campaign_plan):
+    from presage.campaign.benchmark import run_benchmark
+
+    from .campaign_helpers import fake_pool
+
+    with pytest.raises(FileNotFoundError):
+        run_benchmark(
+            benchmark_root=tmp_path / "nothing",
+            output_root=tmp_path / "out",
+            config=small_campaign_plan["config"],
+            pool=fake_pool(),
+        )
+
+
+# --- W&B is genuinely available and honestly logged -----------------------
+
+
+def test_wandb_is_a_locked_project_dependency():
+    """The example profile defaults to offline mode, so `uv sync --frozen`
+    must actually provide the SDK."""
+    import tomllib
+
+    pyproject = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text())
+    dependencies = pyproject["project"]["dependencies"]
+    assert any(spec.startswith("wandb") for spec in dependencies), dependencies
+
+
+def test_wandb_is_importable_in_this_environment():
+    import wandb
+
+    assert wandb.__version__
+
+
+def test_requirements_hpc_exports_wandb():
+    """The non-uv fallback must install it too."""
+    text = (REPO_ROOT / "requirements-hpc.txt").read_text()
+    assert "\nwandb==" in text
+    assert "uv export" in text  # still generated, never hand-maintained
+
+
+def test_telemetry_logs_the_actual_resolved_calculation_id():
+    """A dynamic node's own field is null; the RESULT knows the real ID."""
+    from presage.campaign.nodes import build_node
+    from presage.campaign.telemetry import node_telemetry_payload
+
+    node = build_node(
+        hypothesis_key="surface/root/fcc(111)/x0.2000/rep0/bulk_like/relax",
+        stage="C",
+        node_kind="surface_root_relax",
+        workflow_kind="relaxation",
+        workflow_params={"max_steps": 5},
+        checkpoint="uma-s-1p2p1",
+        task_name="oc25",
+    )
+    assert node.resolved_calculation_id is None
+    payload = node_telemetry_payload(
+        campaign_name="production_v1",
+        manifest_sha256=None,
+        git_commit=None,
+        node=node,
+        status="success",
+        resolved_calculation_id="c" * 64,
+    )
+    assert payload["resolved_calculation_id"] == "c" * 64
+
+
+def test_worker_environment_provenance_is_captured_once(executed_campaign):
+    """Hardware is probed once per worker, not once per node."""
+    context = executed_campaign["context"]
+    first = context.environment_provenance()
+    assert first is context.environment_provenance()
+    for key in ("python_version", "torch_version", "packages"):
+        assert key in first
+
+
+def test_node_results_record_execution_provenance(executed_campaign):
+    from presage.campaign.status import read_node_result
+
+    node = executed_campaign["nodes"][0]
+    result = read_node_result(executed_campaign["results_root"], node.node_id)
+    assert result is not None
+    provenance = json.loads(result.environment_json)
+    assert provenance["python_version"].startswith("3.11")
+    assert "torch_version" in provenance
+    assert "cuda_available" in provenance
+    assert result.bundle_id == "test-bundle"

@@ -481,3 +481,215 @@ def test_md_module_never_touches_a_global_rng(tmp_path):
         first.final_atoms.get_positions(), second.final_atoms.get_positions()
     )
     assert md_module.MD_CHECKPOINT_SCHEMA_VERSION == 1
+
+
+# --- NEB checkpoint / resume ----------------------------------------------
+
+
+def test_neb_writes_a_checkpoint_as_it_goes(tmp_path):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    run_neb(
+        initial=initial,
+        final=final,
+        spec=_neb_spec(initial, final),
+        calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+        directory=directory,
+        checkpoint_interval_steps=1,
+    )
+    checkpoint = neb_module.read_neb_checkpoint(directory)
+    assert checkpoint is not None
+    assert checkpoint.phase in ("preclimb", "climbing")
+    assert len(checkpoint.image_positions) == 3
+    assert checkpoint.atomic_numbers
+    assert checkpoint.fixed_indices == [0, 1, 2, 3]
+
+
+def test_an_interrupted_preclimb_checkpoints_and_leaves_no_completion_marker(
+    tmp_path,
+):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    calls = {"n": 0}
+
+    def should_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    with pytest.raises(neb_module.NEBInterrupted) as excinfo:
+        run_neb(
+            initial=initial,
+            final=final,
+            spec=_neb_spec(
+                initial, final, preclimb_fmax_eV_per_A=1e-9, preclimb_max_steps=8
+            ),
+            calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+            directory=directory,
+            should_stop=should_stop,
+            checkpoint_interval_steps=1,
+        )
+    assert "preclimb" in str(excinfo.value)
+    checkpoint = neb_module.read_neb_checkpoint(directory)
+    assert checkpoint is not None
+    assert checkpoint.phase == "preclimb"
+    assert not neb_module.has_completed_neb(directory)
+
+
+def test_an_interrupted_preclimb_resumes_from_its_geometries(tmp_path):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    spec = _neb_spec(
+        initial,
+        final,
+        preclimb_fmax_eV_per_A=1e-9,
+        preclimb_max_steps=6,
+        climbing_fmax_eV_per_A=1e-9,
+        climbing_max_steps=4,
+    )
+    calls = {"n": 0}
+
+    with pytest.raises(neb_module.NEBInterrupted):
+        run_neb(
+            initial=initial,
+            final=final,
+            spec=spec,
+            calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+            directory=directory,
+            should_stop=lambda: (
+                calls.__setitem__("n", calls["n"] + 1) or calls["n"] >= 2
+            ),
+            checkpoint_interval_steps=1,
+        )
+    interrupted = neb_module.read_neb_checkpoint(directory)
+    assert 0 < interrupted.preclimb_steps < spec.preclimb_max_steps
+
+    outcome = run_neb(
+        initial=initial,
+        final=final,
+        spec=spec,
+        calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+        directory=directory,
+        checkpoint_interval_steps=1,
+    )
+    # It continued rather than starting the budget over.
+    assert outcome.preclimb_steps >= interrupted.preclimb_steps
+    assert outcome.preclimb_steps <= spec.preclimb_max_steps
+    assert neb_module.has_completed_neb(directory)
+
+
+def test_an_interrupted_climbing_phase_resumes_in_the_climbing_phase(tmp_path):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    spec = _neb_spec(
+        initial,
+        final,
+        preclimb_fmax_eV_per_A=1e9,  # converges instantly -> straight to climbing
+        preclimb_max_steps=2,
+        climbing_fmax_eV_per_A=1e-9,
+        climbing_max_steps=6,
+    )
+    calls = {"n": 0}
+
+    def should_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2
+
+    with pytest.raises(neb_module.NEBInterrupted) as excinfo:
+        run_neb(
+            initial=initial,
+            final=final,
+            spec=spec,
+            calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+            directory=directory,
+            should_stop=should_stop,
+            checkpoint_interval_steps=1,
+        )
+    assert "climbing" in str(excinfo.value)
+    checkpoint = neb_module.read_neb_checkpoint(directory)
+    assert checkpoint.phase == "climbing"
+    assert not neb_module.has_completed_neb(directory)
+
+    outcome = run_neb(
+        initial=initial,
+        final=final,
+        spec=spec,
+        calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+        directory=directory,
+        checkpoint_interval_steps=1,
+    )
+    assert outcome.climbing_steps >= checkpoint.climbing_steps
+    assert neb_module.has_completed_neb(directory)
+
+
+def test_a_neb_checkpoint_from_another_workflow_fails_loudly(tmp_path):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    run_neb(
+        initial=initial,
+        final=final,
+        spec=_neb_spec(initial, final),
+        calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+        directory=directory,
+        max_steps_override=1,
+    )
+    other = _neb_spec(initial, final, spring_constant_eV_per_A2=0.5)
+    with pytest.raises(neb_module.NEBCheckpointError) as excinfo:
+        run_neb(
+            initial=initial,
+            final=final,
+            spec=other,
+            calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+            directory=directory,
+        )
+    assert "different workflow" in str(excinfo.value)
+
+
+def test_a_corrupt_neb_checkpoint_fails_loudly(tmp_path):
+    directory = tmp_path / "neb"
+    directory.mkdir(parents=True)
+    (directory / neb_module.NEB_CHECKPOINT_FILENAME).write_text("{not json")
+    with pytest.raises(neb_module.NEBCheckpointError) as excinfo:
+        neb_module.read_neb_checkpoint(directory)
+    assert "Refusing to guess" in str(excinfo.value)
+
+
+def test_a_neb_checkpoint_for_different_atoms_is_rejected(tmp_path):
+    initial = _slab()
+    final = _moved(initial, delta=0.5)
+    directory = tmp_path / "neb"
+    spec = _neb_spec(initial, final)
+    run_neb(
+        initial=initial,
+        final=final,
+        spec=spec,
+        calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+        directory=directory,
+        max_steps_override=1,
+    )
+    checkpoint = neb_module.read_neb_checkpoint(directory)
+    checkpoint.atomic_numbers = [42] * len(checkpoint.atomic_numbers)
+    neb_module.write_neb_checkpoint(directory, checkpoint)
+    with pytest.raises(neb_module.NEBCheckpointError) as excinfo:
+        run_neb(
+            initial=initial,
+            final=final,
+            spec=spec,
+            calculator_factory=lambda: FakeHarmonicCalculator(k=0.2),
+            directory=directory,
+        )
+    assert "atom ordering/species" in str(excinfo.value)
+
+
+def test_neb_resume_is_documented_as_geometry_level():
+    """The docstring must not claim a bitwise optimizer resume."""
+    assert "GEOMETRY-LEVEL" in neb_module.__doc__
+    assert "OPTIMIZER IS RESTARTED" in neb_module.__doc__
+    assert "bitwise" in neb_module.__doc__
+    assert "optimizer state" not in str(neb_module.NEBCheckpoint.__doc__).replace(
+        "does NOT carry FIRE/LBFGS internal state", ""
+    )

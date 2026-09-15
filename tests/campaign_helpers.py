@@ -95,3 +95,59 @@ def write_slurm_profile(tmp_path: Path, **overrides: Any) -> Path:
     path = tmp_path / "slurm_test_profile.yaml"
     path.write_text(yaml.safe_dump(slurm_profile_dict(**overrides), sort_keys=False))
     return path
+
+
+def execution_campaign_config_dict(**overrides: Any) -> dict[str, Any]:
+    """Small config tuned so a FAKE calculator actually converges.
+
+    The fake harmonic calculator has real (small) forces, so production
+    fmax values would leave every relaxation `not_converged` and nothing
+    downstream would ever get a successful parent. A loose fmax converges at
+    step 0, which is what these tests need: they exercise the DAG plumbing
+    and the materialization chain, not optimizer quality.
+    """
+    raw = small_campaign_config_dict(**overrides)
+    for protocol in raw["relaxation"].values():
+        protocol["fmax_eV_per_A"] = 1000.0
+        protocol["max_steps"] = 3
+    return raw
+
+
+def write_execution_campaign_config(tmp_path: Path, **overrides: Any) -> Path:
+    path = tmp_path / "production_campaign_execution.yaml"
+    path.write_text(
+        yaml.safe_dump(execution_campaign_config_dict(**overrides), sort_keys=False)
+    )
+    return path
+
+
+def fake_pool(k: float = 0.5) -> Any:
+    """A `CalculatorPool` backed by deterministic fakes. No model, no GPU."""
+    from presage.campaign.runner import CalculatorPool
+
+    from .calc_helpers import FakeHarmonicCalculator
+
+    return CalculatorPool(
+        lambda task_name: FakeHarmonicCalculator(k=k, kv=0.01),
+        resolved_device="cpu",
+        checkpoint="fake-checkpoint",
+    )
+
+
+def run_all_waves(
+    *, nodes: Any, context: Any, pool: Any, plan_root: Path
+) -> list[dict[str, Any]]:
+    """Execute every node in topological wave order, like a real campaign."""
+    from presage.campaign.runner import execute_bundle
+    from presage.campaign.slurm import execution_waves
+
+    waves = execution_waves(nodes)
+    grouped: dict[int, list[Any]] = {}
+    for node in nodes:
+        grouped.setdefault(waves[node.node_id], []).append(node)
+    return [
+        execute_bundle(
+            nodes=grouped[wave], context=context, pool=pool, plan_root=plan_root
+        )
+        for wave in sorted(grouped)
+    ]

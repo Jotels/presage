@@ -45,12 +45,25 @@ If your cluster cannot use uv directly, `requirements-hpc.txt` is
 **generated** from the lock (never hand-edited):
 
 ```bash
+# 1. Regenerate from uv.lock whenever the lock changes (repo side).
 uv export --frozen --no-dev --no-emit-project -o requirements-hpc.txt
+
+# 2. Install the locked DEPENDENCIES, hash-pinned (cluster side).
 python -m pip install --require-hashes -r requirements-hpc.txt
+
+# 3. Install PRESAGE ITSELF without re-resolving anything.
+python -m pip install --no-deps -e .
 ```
 
-Regenerate it whenever `uv.lock` changes. A hand-maintained second
-requirements file would drift; this one cannot.
+**Step 3 is not optional.** `--no-emit-project` deliberately excludes
+PRESAGE from the export (a project cannot hash-pin itself), so step 2 alone
+installs every dependency but leaves you with no `presage` command. The
+`--no-deps` install adds the package and its console script while touching
+nothing that step 2 pinned, so the environment stays exactly as locked.
+
+A hand-maintained second requirements file would drift; this one cannot.
+It includes `wandb`, so the example profile's offline telemetry works in
+the documented environment without any manual extra install.
 
 ---
 

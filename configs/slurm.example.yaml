@@ -141,10 +141,13 @@ preemption:
 # --- Logs -----------------------------------------------------------------
 # %A = array job ID, %a = array task ID. Logs are runtime artifacts and are
 # never source-controlled.
+# `{wave}` is the topological execution wave, `{stage}` the coarse stage
+# letter, `{resource_class}` the resource grouping. Keep `{wave}` in the
+# pattern: two waves can legitimately share a stage and a resource class.
 logs:
   directory: "slurm_logs"
-  stdout_pattern: "{stage}_{resource_class}_%A_%a.out"
-  stderr_pattern: "{stage}_{resource_class}_%A_%a.err"
+  stdout_pattern: "w{wave}_{stage}_{resource_class}_%A_%a.out"
+  stderr_pattern: "w{wave}_{stage}_{resource_class}_%A_%a.err"
 
 # --- Runtime output roots -------------------------------------------------
 # Where production results, checkpoints and telemetry are written on the

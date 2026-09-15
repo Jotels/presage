@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 from collections import Counter
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -37,6 +37,7 @@ from presage.campaign.benchmark import (
 )
 from presage.campaign.config import (
     ProductionCampaignConfig,
+    WandbConfig,
     load_campaign_config,
     resolve_default_campaign_config_path,
 )
@@ -64,6 +65,52 @@ def _fail(message: str) -> typer.Exit:
 
 def _config(path: Path | None) -> ProductionCampaignConfig:
     return load_campaign_config(path or resolve_default_campaign_config_path())
+
+
+def _surface_config(path: Path | None) -> Any:
+    """The PR4 surface config, needed to rematerialize production slabs."""
+    from presage.ensemble.surface.config import (
+        load_surface_ensemble_config,
+        resolve_default_surface_config_path,
+    )
+
+    return load_surface_ensemble_config(path or resolve_default_surface_config_path())
+
+
+def _telemetry_config(
+    config: ProductionCampaignConfig, mode: str, directory: str | None
+) -> WandbConfig:
+    """The campaign's telemetry settings with the profile's overrides.
+
+    Telemetry is never authoritative, so an unrecognised mode degrades to
+    `disabled` rather than failing a production bundle.
+    """
+    payload = config.telemetry.wandb.model_dump()
+    if mode in ("disabled", "offline", "online"):
+        payload["mode"] = mode
+    else:
+        payload["mode"] = "disabled"
+    if directory:
+        payload["directory"] = directory
+    return WandbConfig.model_validate(payload)
+
+
+def _cpu_only_pool() -> Any:
+    """A pool for CPU-only bundles: no model is loaded at all.
+
+    Materialization and descriptor extraction never evaluate a potential,
+    so a materialization array task must not pay for (or require) the
+    checkpoint.
+    """
+    from presage.campaign.runner import CalculatorPool
+
+    def refuse(task_name: str) -> Any:
+        raise RuntimeError(
+            f"a CPU-only bundle asked for a {task_name!r} calculator; this "
+            "array task was classed as materialization/descriptor work"
+        )
+
+    return CalculatorPool(refuse, resolved_device="cpu")
 
 
 @campaign_app.command("build")
@@ -579,33 +626,139 @@ def preflight(
 
 
 @campaign_app.command("extract-descriptors")
-def extract_descriptors(
+def extract_descriptors_command(
     root: Annotated[Path, typer.Option("--root")] = Path(
         "data/campaigns/production_v1"
     ),
-    output: Annotated[Path | None, typer.Option("--output")] = None,
+    results_root: Annotated[Path, typer.Option("--results-root")] = Path(
+        "runtime/production_v1/results"
+    ),
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    bulk_root: Annotated[Path | None, typer.Option("--bulk-root")] = None,
+    group: Annotated[
+        str | None,
+        typer.Option("--group", help="bulk | oc25_reference | surface | neb"),
+    ] = None,
+    contract_only: Annotated[
+        bool,
+        typer.Option("--contract-only", help="Print the contract without extracting."),
+    ] = False,
 ) -> None:
-    """Print the frozen descriptor contract and its safety classes."""
+    """Extract the frozen descriptors from completed production results.
+
+    Reads the plan, every `node_result.json`, the PR2 calculation outputs
+    and the produced structures, and writes the authoritative descriptor
+    tables. Incompatible inputs are REFUSED with a recorded reason; nothing
+    is fabricated.
+    """
+    from presage.campaign.extract import DESCRIPTOR_GROUPS, extract_descriptors
+
     if not store.has_completed_plan(root):
         raise _fail(f"no campaign_manifest.json under {root}")
-    payload = json.loads((root / store.DESCRIPTOR_CONTRACT_JSON).read_text())
 
-    typer.echo("PRESAGE descriptor contract")
-    typer.echo("===========================")
-    typer.echo(f"version: {payload['descriptor_contract_version']}")
-    typer.echo(f"policy:  {payload['policy']}\n")
-    for definition in payload["descriptors"]:
-        typer.echo(f"{definition['name']}")
-        typer.echo(f"  safety class: {definition['safety_class']}")
-        typer.echo(f"  formula:      {definition['formula']}")
-        typer.echo(f"  units:        {definition['units']}")
-        typer.echo(f"  source tasks: {definition['source_tasks']}")
-        if definition.get("unavailable_reason"):
-            typer.echo(f"  UNAVAILABLE:  {definition['unavailable_reason']}")
-        typer.echo("")
-    if output is not None:
-        write_json(output, payload)
-        typer.echo(f"written: {output}")
+    if contract_only:
+        payload = json.loads((root / store.DESCRIPTOR_CONTRACT_JSON).read_text())
+        typer.echo("PRESAGE descriptor contract")
+        typer.echo("===========================")
+        typer.echo(f"version: {payload['descriptor_contract_version']}")
+        typer.echo(f"policy:  {payload['policy']}\n")
+        for definition in payload["descriptors"]:
+            typer.echo(f"{definition['name']}")
+            typer.echo(f"  safety class: {definition['safety_class']}")
+            typer.echo(f"  formula:      {definition['formula']}")
+            typer.echo(f"  units:        {definition['units']}")
+            typer.echo(f"  source tasks: {definition['source_tasks']}")
+            if definition.get("unavailable_reason"):
+                typer.echo(f"  UNAVAILABLE:  {definition['unavailable_reason']}")
+            typer.echo("")
+        return
+
+    if group is not None and group not in DESCRIPTOR_GROUPS:
+        raise _fail(f"unknown descriptor group {group!r}; use {DESCRIPTOR_GROUPS}")
+    if not results_root.is_dir():
+        raise _fail(
+            f"no results tree at {results_root}; run the campaign first "
+            "(descriptors are extracted FROM results, never invented)"
+        )
+
+    report = extract_descriptors(
+        plan_root=root,
+        results_root=results_root,
+        config=_config(config),
+        groups=(group,) if group else None,
+        bulk_root=bulk_root,
+    )
+
+    typer.echo("PRESAGE descriptor extraction")
+    typer.echo("=============================")
+    typer.echo(f"groups:      {report['groups_extracted']}")
+    typer.echo(f"rows:        {report['n_rows']}")
+    typer.echo(f"  computed:    {report['n_computed']}")
+    typer.echo(f"  unavailable: {report['n_unavailable']}")
+    typer.echo(f"  refused:     {report['n_refused']}")
+    typer.echo(f"\noutput: {report['output_root']}")
+    typer.echo(f"\n{report['policy']}")
+
+
+@campaign_app.command("benchmark-run")
+def benchmark_run(
+    plan: Annotated[Path, typer.Option("--plan")] = Path(
+        "data/campaigns/production_v1/benchmark"
+    ),
+    output: Annotated[Path | None, typer.Option("--output")] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    device: Annotated[str, typer.Option("--device")] = "cuda",
+) -> None:
+    """Run the truncated calibration benchmark and write its timings.
+
+    Uses the SAME UMAProvider and task calculators as production, but only
+    the deliberately truncated benchmark protocols. Output stays in the
+    benchmark tree, stamped `is_benchmark`, and is never a production
+    scientific result.
+    """
+    from presage.campaign.benchmark import run_benchmark
+    from presage.campaign.runner import uma_calculator_pool
+
+    benchmark_root = plan if plan.is_dir() else plan.parent
+    campaign_config = _config(config)
+    try:
+        pool = uma_calculator_pool(
+            checkpoint=campaign_config.uma.checkpoint,
+            device=device,
+            inference_settings=campaign_config.uma.inference_settings,
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never a traceback dump
+        raise _fail(
+            f"could not load the UMA predictor ({type(exc).__name__}: {exc}). "
+            "Run `presage campaign preflight --mode gpu` first."
+        ) from exc
+
+    try:
+        results = run_benchmark(
+            benchmark_root=benchmark_root,
+            output_root=output or benchmark_root,
+            config=campaign_config,
+            pool=pool,
+        )
+    except FileNotFoundError as exc:
+        raise _fail(str(exc)) from exc
+
+    typer.echo("PRESAGE benchmark run")
+    typer.echo("=====================")
+    typer.echo(f"measurements: {len(results['measurements'])}")
+    for measurement in results["measurements"]:
+        typer.echo(
+            f"  {measurement['label']:<28} {measurement['workflow']:<16} "
+            f"atoms={measurement['n_atoms']:<5} "
+            f"evals={measurement['force_evaluations']:<5} "
+            f"{measurement['wall_time_s']:.3f} s"
+        )
+    typer.echo(f"\nwritten: {results['results_path']}")
+    typer.echo(f"\n{results['warning']}")
+    typer.echo(
+        "\nCalibrate the estimate with:\n"
+        f"  uv run presage campaign estimate --benchmark-root {benchmark_root}"
+    )
 
 
 @campaign_app.command("run-bundle")
@@ -620,19 +773,40 @@ def run_bundle(
     results_root: Annotated[Path, typer.Option("--results-root")] = Path(
         "runtime/production_v1/results"
     ),
+    bulk_root: Annotated[Path, typer.Option("--bulk-root")] = Path(
+        "data/ensembles/bulk"
+    ),
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    surface_config: Annotated[Path | None, typer.Option("--surface-config")] = None,
+    device: Annotated[str, typer.Option("--device")] = "cuda",
     telemetry_mode: Annotated[str, typer.Option("--telemetry-mode")] = "disabled",
     telemetry_dir: Annotated[str | None, typer.Option("--telemetry-dir")] = None,
-    dry_run: Annotated[
+    execute: Annotated[
         bool,
-        typer.Option("--dry-run", help="List the bundle's nodes without running."),
-    ] = True,
+        typer.Option(
+            "--execute/--dry-run",
+            help="Actually run the bundle (loads the real UMA checkpoint).",
+        ),
+    ] = False,
+    force: Annotated[
+        bool, typer.Option("--force", help="Re-run nodes that already succeeded.")
+    ] = False,
 ) -> None:
     """Execute one array task's bundle of nodes, sequentially, on one GPU.
 
-    Defaults to `--dry-run`: actually executing production nodes requires
-    the real gated checkpoint, so the destructive path is opt-in.
+    The rendered Slurm scripts pass `--execute`. Without it this is an
+    inspection-only listing, which is what you want when checking a plan on
+    a laptop: `--execute` loads the real gated checkpoint.
     """
-    from presage.campaign.runner import load_bundle
+    from presage.campaign.runner import (
+        ExecutionContext,
+        StopRequested,
+        execute_bundle,
+        install_signal_handlers,
+        load_bundle,
+        telemetry_from,
+        uma_calculator_pool,
+    )
 
     if not store.has_completed_plan(root):
         raise _fail(f"no campaign_manifest.json under {root}")
@@ -651,30 +825,90 @@ def run_bundle(
     except KeyError as exc:
         raise _fail(str(exc)) from exc
 
-    nodes = {node.node_id: node for node in store.read_nodes(root)}
-    typer.echo(f"bundle {bundle_id}: {len(node_ids)} node(s)")
+    by_id = {node.node_id: node for node in store.read_nodes(root)}
+    missing = [node_id for node_id in node_ids if node_id not in by_id]
+    if missing:
+        raise _fail(f"bundle names {len(missing)} node(s) absent from the plan")
+    bundle_nodes = [by_id[node_id] for node_id in node_ids]
+
+    typer.echo(f"bundle {bundle_id}: {len(bundle_nodes)} node(s)")
     typer.echo(f"stage={stage} resource_class={resource_class}")
     typer.echo(f"results root: {results_root}")
     typer.echo(f"telemetry: mode={telemetry_mode} dir={telemetry_dir}")
-    for node_id in node_ids:
-        node = nodes.get(node_id)
-        if node is None:
-            typer.echo(f"  MISSING {node_id}")
-            continue
+    for node in bundle_nodes:
         typer.echo(f"  {node.node_kind:<34} {node.hypothesis_key}")
 
-    if dry_run:
+    if not execute:
         typer.echo(
-            "\nDry run: no model loaded, nothing executed. One array task runs "
-            "these nodes SEQUENTIALLY in one process, reusing a single UMA "
-            "predictor; bundling never changes a node ID or a result."
+            "\nDry run: no model loaded, nothing executed. Pass --execute (as "
+            "the rendered Slurm scripts do) to run these nodes SEQUENTIALLY in "
+            "one process, reusing a single UMA predictor; bundling never "
+            "changes a node ID or a result."
         )
         return
-    raise _fail(
-        "Executing production nodes requires the gated UMA checkpoint on a "
-        "prepared cluster. Run `presage campaign preflight --mode gpu` first, "
-        "and invoke this command from the rendered Slurm scripts."
+
+    campaign_config = _config(config)
+    surface = _surface_config(surface_config)
+    needs_gpu = any(node.is_gpu_workflow for node in bundle_nodes)
+
+    stop = StopRequested()
+    install_signal_handlers(stop)
+
+    telemetry = telemetry_from(
+        _telemetry_config(campaign_config, telemetry_mode, telemetry_dir),
+        run_name=f"{campaign_config.campaign_name}-{bundle_id}",
+        tags=[str(stage or ""), str(resource_class or "")],
     )
+    telemetry.start()
+
+    try:
+        pool = (
+            uma_calculator_pool(
+                checkpoint=campaign_config.uma.checkpoint,
+                device=device,
+                inference_settings=campaign_config.uma.inference_settings,
+            )
+            if needs_gpu
+            else _cpu_only_pool()
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never a traceback dump
+        telemetry.finish()
+        raise _fail(
+            f"could not load the UMA predictor ({type(exc).__name__}: {exc}). "
+            "Run `presage campaign preflight --mode gpu` first."
+        ) from exc
+
+    context = ExecutionContext.from_environment(
+        results_root=results_root,
+        config=campaign_config,
+        surface_config=surface,
+        bulk_root=bulk_root,
+        bundle_id=bundle_id,
+        resource_class=resource_class,
+        requested_device=device,
+        resolved_device=pool.resolved_device,
+        force=force,
+        stop=stop,
+        telemetry=telemetry,
+        campaign_manifest_sha256=store.read_manifest(root).get("config_sha256"),
+    )
+    try:
+        summary_payload = execute_bundle(
+            nodes=bundle_nodes, context=context, pool=pool, plan_root=root
+        )
+    finally:
+        telemetry.finish()
+
+    typer.echo("\n--- bundle complete ---")
+    typer.echo(f"executed: {summary_payload['n_executed']}")
+    typer.echo(f"skipped (already successful): {summary_payload['n_skipped']}")
+    typer.echo(f"by state: {summary_payload['by_state']}")
+    typer.echo(f"device:   {summary_payload['resolved_device']}")
+    if summary_payload["stopped_early"]:
+        typer.echo(
+            "stopped early on a termination signal; no false completion marker "
+            "was written and a requeue will resume cleanly"
+        )
 
 
 @campaign_app.command("materialize-stage")

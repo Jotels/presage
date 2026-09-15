@@ -132,6 +132,7 @@ def node_telemetry_payload(
     git_commit: str | None,
     node: Any,
     status: str,
+    resolved_calculation_id: str | None = None,
     execution: dict[str, Any] | None = None,
     metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -157,7 +158,15 @@ def node_telemetry_payload(
         "facet_label": getattr(node, "facet_label", None),
         "nominal_x_Mo": getattr(node, "nominal_x_Mo", None),
         "n_atoms": getattr(node, "estimated_atoms", None),
-        "resolved_calculation_id": getattr(node, "resolved_calculation_id", None),
+        # The ACTUAL calculation ID produced by this run when the caller
+        # knows it. The node's own field is null for every dynamic node, so
+        # falling back to it alone would log nothing useful for most of the
+        # campaign.
+        "resolved_calculation_id": (
+            resolved_calculation_id
+            if resolved_calculation_id is not None
+            else getattr(node, "resolved_calculation_id", None)
+        ),
         "status": status,
     }
     for key, value in (execution or {}).items():
