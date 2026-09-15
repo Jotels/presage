@@ -1,0 +1,90 @@
+{
+  "bulk_config_path": "configs/bulk_ensemble.yaml",
+  "bulk_config_sha256": "02a01d2bb79ad236412cdb58af41f87ea8bf405bc5903e5989e74841f2990c73",
+  "bulk_ensemble_root": "data/ensembles/bulk",
+  "bulk_source_sha256": {
+    "generation_manifest.json": "00ceef421c270cf264598c8a9d6cd0d3616a618a62c68115b6f48b874bd83042",
+    "structures.csv": "e84b73fb85de5b7dd9f1b158e08967638b75799697a94aff0a7fd7f8ceaebeb2"
+  },
+  "bulk_task": "omat",
+  "campaign_name": "production_v1",
+  "campaign_schema_version": 1,
+  "checkpoint": "uma-s-1p2p1",
+  "config_path": "configs/production_campaign.yaml",
+  "config_schema_version": 1,
+  "config_sha256": "1c3b04a7c4be88a1183f5bb0a69bdd98f8d7f1c570be6a1aa8407abe7bac79d0",
+  "cross_task_energy_differences_allowed": false,
+  "descriptor_contract_version": 1,
+  "experiment_table_read": false,
+  "generated_at": "2026-09-14T20:02:06.775794+00:00",
+  "her_performance_labels_used": false,
+  "inference_settings": "batch",
+  "interface_task": "oc25",
+  "issues_by_code": {},
+  "issues_by_severity": {},
+  "n_dependencies": 1401,
+  "n_dynamic_nodes": 754,
+  "n_issues": 0,
+  "n_nodes": 996,
+  "n_static_resolved_nodes": 242,
+  "nodes_by_kind": {
+    "bulk_initial_single_point": 114,
+    "bulk_relax": 114,
+    "descriptor_extract": 3,
+    "interface_materialize": 122,
+    "interface_relax": 148,
+    "melt_post_relax": 14,
+    "melt_pre_relax": 14,
+    "melt_quench_md": 14,
+    "neb": 14,
+    "oc25_bulk_reference_single_point": 38,
+    "production_lattice_resolve": 19,
+    "surface_derived_materialize": 72,
+    "surface_derived_relax": 72,
+    "surface_root_materialize": 119,
+    "surface_root_relax": 119
+  },
+  "nodes_by_stage": {
+    "A": 242,
+    "B": 85,
+    "C": 238,
+    "D": 144,
+    "E": 270,
+    "F": 3,
+    "G": 14
+  },
+  "nodes_by_task": {
+    "oc25": 391,
+    "omat": 270
+  },
+  "output_sha256": {
+    "dependencies.csv": "ed8fb318e6c585a11d2d4882403ffa140967f7bdc2074b2c48a3d6a45519900e",
+    "descriptor_contract.json": "090ef688f88961f0a1b8ac5f8db508568d14d92b1ebb524800f3e3796b14baea",
+    "generation_issues.csv": "138cca116d1269e81fd27cef3838a7fe95aa8f3ce1ab89877d9f0b94c7708959",
+    "resource_summary.json": "8b9cfbbc403553841751cf0440da2ccae3e4b1d4d9ae652287f07e5325671d2f",
+    "workflow_nodes.csv": "ce1784a24a1e7af0120e7c31fb6990ff52e797d1da6837beabb67e6360339fb7",
+    "workflow_nodes.parquet": "9977ec95d5dcd1eacc5728d6f252df2b3c0c49994610a0c174c2958915e919f1"
+  },
+  "package_versions": {
+    "ase": "3.29.0",
+    "fairchem-core": "2.22.0",
+    "icet": "4.0",
+    "numpy": "2.4.6",
+    "pandas": "3.0.5",
+    "presage": "0.1.0",
+    "pymatgen": "2026.5.4",
+    "pymatgen-core": "2026.8.30",
+    "python": "3.11.15",
+    "torch": "2.13.0"
+  },
+  "production_device": "cuda",
+  "surface_config_path": "configs/surface_ensemble.yaml",
+  "surface_config_sha256": "41ecc46c7dde267897e750446a391f34c827a221d010fdcc50a217d295543e68",
+  "surface_ensemble_root": "data/ensembles/surface",
+  "surface_source_sha256": {
+    "adsorption_sites.csv": "c1653c0c702819b25feb39f54cca9dfcf9ae493bd926ee0eba2ed86babd6394a",
+    "generation_manifest.json": "d4d7b94ef300c62e15d4d434ecf82e9fcb9bf7e63869ec9667d1b9a55e72266a",
+    "surface_structures.csv": "8ceda83baf4b8d21b94d93fa3e8c24ba2f68de5caa02b1f7d762c5c13cad3f84"
+  },
+  "uma_calculations_performed": false
+}

@@ -336,3 +336,111 @@ def small_surface_ensemble(small_bulk_ensemble, tmp_path_factory):
         "bulk_root": small_bulk_ensemble["root"],
         "result": result,
     }
+
+
+@pytest.fixture(scope="session")
+def small_campaign_plan(small_bulk_ensemble, small_surface_ensemble, tmp_path_factory):
+    """A complete campaign plan over the small PR3/PR4 test ensembles.
+
+    Never loads a model, never touches a GPU, and never opens the curated
+    experiment table.
+    """
+    from presage.campaign import store
+    from presage.campaign.config import load_campaign_config
+    from tests.campaign_helpers import plan_from_ensembles, write_small_campaign_config
+
+    base = tmp_path_factory.mktemp("campaign_plan")
+    config_path = write_small_campaign_config(base)
+    config = load_campaign_config(config_path)
+    plan = plan_from_ensembles(
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        config=config,
+    )
+    root = base / "campaign"
+    manifest = store.write_campaign_plan(
+        root=root,
+        plan=plan,
+        config=config,
+        config_path=config_path,
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        surface_config_path=small_surface_ensemble["config_path"],
+        force=True,
+    )
+    return {
+        "root": root,
+        "plan": plan,
+        "config": config,
+        "config_path": config_path,
+        "manifest": manifest,
+        "bulk_root": small_bulk_ensemble["root"],
+        "surface_root": small_surface_ensemble["root"],
+        "surface_config_path": small_surface_ensemble["config_path"],
+    }
+
+
+@pytest.fixture(scope="session")
+def executed_campaign(small_bulk_ensemble, small_surface_ensemble, tmp_path_factory):
+    """A small campaign actually EXECUTED end to end with fake calculators.
+
+    No network, no Hugging Face, no real UMA, no GPU, no Slurm: one
+    `CalculatorPool` backed by a deterministic fake is reused across every
+    wave, exactly as one array task reuses one predictor.
+    """
+    from presage.campaign import store
+    from presage.campaign.config import load_campaign_config
+    from presage.campaign.runner import ExecutionContext
+    from tests.campaign_helpers import (
+        fake_pool,
+        plan_from_ensembles,
+        run_all_waves,
+        write_execution_campaign_config,
+    )
+
+    base = tmp_path_factory.mktemp("executed_campaign")
+    config_path = write_execution_campaign_config(base)
+    config = load_campaign_config(config_path)
+    plan = plan_from_ensembles(
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        config=config,
+    )
+    plan_root = base / "campaign"
+    store.write_campaign_plan(
+        root=plan_root,
+        plan=plan,
+        config=config,
+        config_path=config_path,
+        bulk_root=small_bulk_ensemble["root"],
+        surface_root=small_surface_ensemble["root"],
+        surface_config_path=small_surface_ensemble["config_path"],
+        force=True,
+    )
+
+    results_root = base / "results"
+    pool = fake_pool()
+    context = ExecutionContext(
+        results_root=results_root,
+        config=config,
+        surface_config=small_surface_ensemble["config"],
+        bulk_root=small_bulk_ensemble["root"],
+        bundle_id="test-bundle",
+        resource_class="test-class",
+    )
+    nodes = store.read_nodes(plan_root)
+    summaries = run_all_waves(
+        nodes=nodes, context=context, pool=pool, plan_root=plan_root
+    )
+    return {
+        "plan_root": plan_root,
+        "results_root": results_root,
+        "config": config,
+        "config_path": config_path,
+        "nodes": nodes,
+        "pool": pool,
+        "context": context,
+        "summaries": summaries,
+        "bulk_root": small_bulk_ensemble["root"],
+        "surface_root": small_surface_ensemble["root"],
+    }

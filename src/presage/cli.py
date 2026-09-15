@@ -7,6 +7,7 @@ from pathlib import Path
 import typer
 import yaml
 
+from presage.campaign.cli import campaign_app
 from presage.config import PresageConfig, load_config
 from presage.ensemble.cli import ensemble_app
 from presage.ingest.pipeline import run_legacy_ingest, write_manifest, write_outputs
@@ -22,6 +23,7 @@ app = typer.Typer(
 )
 app.add_typer(uma_app, name="uma")
 app.add_typer(ensemble_app, name="ensemble")
+app.add_typer(campaign_app, name="campaign")
 
 
 @app.command("config-show")

@@ -227,28 +227,28 @@ def build_ordered_candidate(
     )
 
 
-def build_ordered_swap_candidate(
-    *,
-    parent: SurfaceCandidate,
-    state: str,
-    config: SurfaceEnsembleConfig,
-) -> tuple[SurfaceCandidate | None, list[dict[str, Any]]]:
-    """A deterministic top-vs-interior Ni/Mo swap variant of an ordered slab.
+def apply_ordered_swap(
+    atoms: Any, *, state: str, config: SurfaceEnsembleConfig
+) -> tuple[Any | None, list[dict[str, Any]]]:
+    """A deterministic top-vs-interior Ni/Mo swap on an ordered slab.
 
-    Global stoichiometry is preserved exactly and the bottom fixed layers
-    are never altered. Returns (None, []) when the swap is not chemically
-    possible (e.g. no Mo available to promote).
+    Split out from `build_ordered_swap_candidate` so the PR5 production
+    campaign can reapply exactly this operation to a RELAXED production
+    parent. Global stoichiometry is preserved exactly and the bottom fixed
+    layers are never altered. Returns (None, []) when the swap is not
+    chemically possible (e.g. no Mo available to promote), which callers
+    record rather than force.
     """
-    atoms = parent.atoms.copy()
-    layers = detect_metal_layers(atoms, config.constraints.layer_tolerance_A)
+    out = atoms.copy()
+    layers = detect_metal_layers(out, config.constraints.layer_tolerance_A)
     fixed_count = bottom_layers_within_thickness(
-        atoms, layers, config.constraints.ordered_fixed_thickness_A
+        out, layers, config.constraints.ordered_fixed_thickness_A
     )
     mobile = layers[fixed_count:]
     if len(mobile) < 2:
         return None, []
 
-    symbols = list(atoms.get_chemical_symbols())
+    symbols = list(out.get_chemical_symbols())
     top = mobile[-1]
     interior = [i for layer in mobile[:-1] for i in layer]
     swaps: list[dict[str, Any]] = []
@@ -275,7 +275,26 @@ def build_ordered_swap_candidate(
             }
         )
 
-    atoms.set_chemical_symbols(symbols)
+    out.set_chemical_symbols(symbols)
+    finalize_ordered_slab(out, config)
+    return out, swaps
+
+
+def build_ordered_swap_candidate(
+    *,
+    parent: SurfaceCandidate,
+    state: str,
+    config: SurfaceEnsembleConfig,
+) -> tuple[SurfaceCandidate | None, list[dict[str, Any]]]:
+    """A deterministic top-vs-interior Ni/Mo swap variant of an ordered slab.
+
+    Global stoichiometry is preserved exactly and the bottom fixed layers
+    are never altered. Returns (None, []) when the swap is not chemically
+    possible (e.g. no Mo available to promote).
+    """
+    atoms, swaps = apply_ordered_swap(parent.atoms, state=state, config=config)
+    if atoms is None:
+        return None, []
     _layers, fixed_count = finalize_ordered_slab(atoms, config)
 
     extra = dict(parent.extra_fields)

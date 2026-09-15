@@ -1,0 +1,470 @@
+{
+  "cross_task_energy_differences_allowed": false,
+  "descriptor_contract_version": 1,
+  "descriptors": [
+    {
+      "availability": "computed",
+      "formula": "E_relaxed / N",
+      "name": "omat_relaxed_energy_eV_per_atom",
+      "notes": "Absolute UMA/OMat total energy per atom. Meaningful only as an internally consistent model energy; not a formation energy and not comparable to any other level of theory.",
+      "reference_class": "absolute_omat_model_energy",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "task_consistent_proxy",
+      "source_node_kinds": [
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "(E_initial_single_point - E_relaxed) / N",
+      "name": "omat_relaxation_release_eV_per_atom",
+      "notes": "Energy released relaxing one hypothesis from its generated geometry. Same structure, same composition, same task, so no reference enters at all.",
+      "reference_class": "same_structure_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "bulk_initial_single_point",
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_alloy/N - (1 - x_Mo) * e_Ni_fcc_omat - x_Mo * e_Mo_bcc_omat",
+      "name": "omat_elemental_mixing_energy_eV_per_atom",
+      "notes": "Mixing/formation PROXY against the relaxed OMat elemental endpoints. This is NOT a Materials Project hull energy and NOT an energy above hull: no MP energy mixing, no MP corrections, and no competing-phase hull construction is involved.",
+      "reference_class": "omat_elemental_endpoints",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "task_consistent_proxy",
+      "source_node_kinds": [
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "mean(E_fcc_sqs/N) - mean(E_bcc_sqs/N)",
+      "name": "omat_fcc_vs_bcc_preference_eV_per_atom",
+      "notes": "Lattice preference at one exact x_Mo, from relaxed SQS replicates. Both replicates are aggregated transparently: mean and spread are recorded, never a silently picked winner. Reported only where both lattice families exist.",
+      "reference_class": "same_composition_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_ordered/N - mean(E_disordered_sqs/N)",
+      "name": "omat_ordered_vs_disordered_preference_eV_per_atom",
+      "notes": "Ni4Mo at x_Mo=0.20 and Ni3Mo at x_Mo=0.25 against the relaxed disordered crystalline reference at the SAME exact composition and the same task.",
+      "reference_class": "same_composition_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "(E_distorted_relaxed - E_reference_relaxed) / N",
+      "name": "omat_distortion_relaxation_penalty_eV_per_atom",
+      "notes": "How far a relaxed nonequilibrium hypothesis sits above the relaxed crystalline reference at the same exact composition. Distorted hypotheses that relax back into a similar minimum are a legitimate result and are never deduplicated away; a duplicate final structure ID is recorded as a diagnostic.",
+      "reference_class": "same_composition_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "(E_distorted_initial_single_point - E_distorted_relaxed) / N",
+      "name": "omat_distortion_recoverability_eV_per_atom",
+      "notes": "How much of the imposed distortion the relaxation recovers.",
+      "reference_class": "same_structure_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "bulk_initial_single_point",
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_melt_quenched_final/N - E_best_crystalline_reference/N",
+      "name": "omat_melt_quench_excess_energy_eV_per_atom",
+      "notes": "Excess energy of a COMPLETED melt-quenched candidate over the lowest-energy successfully relaxed crystalline OMat hypothesis at the same exact x_Mo. The identity of the chosen crystalline reference is recorded alongside the value. Only defined once pre-relax, melt, quench, hold and post-relax have all succeeded.",
+      "reference_class": "same_composition_same_task",
+      "requires_same_cell": false,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "melt_post_relax",
+        "bulk_relax"
+      ],
+      "source_tasks": [
+        "omat"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_oc25_single_point(OMat-relaxed geometry) / N",
+      "name": "oc25_bulk_reference_proxy_eV_per_atom",
+      "notes": "OC25 single points evaluated on the exact OMat-relaxed crystalline geometries. These give OC25-consistent reference energies for surface proxies. They are NOT OMat bulk thermodynamics, they never overwrite the primary OMat bulk descriptors, and the geometry they are evaluated on was optimized under a different task (geometry transfers between tasks; total energies do not).",
+      "reference_class": "oc25_bulk_reference_proxy",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "task_consistent_proxy",
+      "source_node_kinds": [
+        "oc25_bulk_reference_single_point"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/atom"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_relaxed_segregated - E_relaxed_bulk_like_parent",
+      "name": "oc25_segregation_energy_eV",
+      "notes": "PR4 segregation variants are internal species swaps, so the elemental composition and cell are identical to the bulk_like parent by construction. Computed only when that is verified on the production structures.",
+      "reference_class": "same_composition_same_cell_same_task",
+      "requires_same_cell": true,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "surface_derived_relax",
+        "surface_root_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_relaxed_dry_final - E_relaxed_dry_initial",
+      "name": "oc25_dry_volmer_reaction_energy_eV",
+      "notes": "H2O* -> H* + OH* on one surface. Both members share one parent, one cell and an identical elemental composition, so the difference is a genuine reaction energy at this level of theory (electronic energy, no zero-point or entropy term).",
+      "reference_class": "same_composition_same_cell_same_task",
+      "requires_same_cell": true,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "interface_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_relaxed_solvated_final - E_relaxed_solvated_initial",
+      "name": "oc25_solvated_volmer_reaction_energy_eV",
+      "notes": "Same as the dry pair, in an explicit-water PRECURSOR environment. The spectator water identities and coordinates are identical between the two members before relaxation, which the permanent reaction-pair audit verifies. Not a solvation free energy: the solvent is unequilibrated.",
+      "reference_class": "same_composition_same_cell_same_task",
+      "requires_same_cell": true,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "interface_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_relaxed_adsorbate_state - E_relaxed_dry_parent",
+      "name": "oc25_raw_attachment_delta_E_eV",
+      "notes": "RAW parent-relative attachment energy for H / O / OH. It contains an unknown species-dependent reference offset and is therefore comparable ACROSS SURFACES only between states with the SAME added stoichiometry. It is deliberately NOT named adsorption energy, delta_G_H, or a CHE quantity, because it is none of those.",
+      "reference_class": "parent_relative_unknown_species_offset",
+      "requires_same_cell": true,
+      "requires_same_composition": false,
+      "safety_class": "relative_only",
+      "source_node_kinds": [
+        "interface_relax",
+        "surface_root_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_relaxed_oxygen_covered - E_relaxed_dry_parent  (with delta_N_O)",
+      "name": "oc25_oxygen_coverage_attachment_proxy_eV",
+      "notes": "Parent-relative energy recorded together with delta_N_O. Only like oxygen stoichiometries may be compared directly; any per-oxygen normalization still carries the unknown O reference offset, which is retained explicitly rather than absorbed.",
+      "reference_class": "parent_relative_unknown_species_offset",
+      "requires_same_cell": true,
+      "requires_same_composition": false,
+      "safety_class": "relative_only",
+      "source_node_kinds": [
+        "interface_relax",
+        "surface_root_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "E_vacancy - E_parent + mu_species_oc25_reference_proxy",
+      "name": "oc25_vacancy_formation_proxy_eV",
+      "notes": "A PROXY. The removed-species chemical potential comes entirely from the OC25 bulk-reference track (never from OMat), so the whole expression is task-consistent -- but an elemental reference is not the true chemical potential of that species in an alloy, so this is not a rigorous formation energy.",
+      "reference_class": "oc25_bulk_reference_proxy",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "task_consistent_proxy",
+      "source_node_kinds": [
+        "surface_derived_relax",
+        "surface_root_relax",
+        "oc25_bulk_reference_single_point"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "(E_slab - n_Ni * e_Ni_oc25_ref - n_Mo * e_Mo_oc25_ref) / (2 * A)",
+      "name": "oc25_elemental_reference_excess_eV_per_A2",
+      "notes": "Deliberately NOT called a surface energy. Alloy chemical potentials are not uniquely determined by elemental references, so this is an elemental-reference EXCESS per unit area, useful for ranking within this campaign only. Every term is OC25.",
+      "reference_class": "oc25_bulk_reference_proxy",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "task_consistent_proxy",
+      "source_node_kinds": [
+        "surface_root_relax",
+        "oc25_bulk_reference_single_point"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "eV/A^2"
+    },
+    {
+      "availability": "computed",
+      "formula": "geometry of the relaxed production structure",
+      "name": "oc25_relaxed_structural_descriptors",
+      "notes": "A deliberately compact set: RMS displacement from the materialized starting geometry, surface rumpling, top-layer composition, nearest adsorbate-metal distance, Volmer O-H and H-surface distances, realized water density, final maximum force and convergence metadata. No energies, so no reference question arises.",
+      "reference_class": "geometry_only",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "surface_root_relax",
+        "surface_derived_relax",
+        "interface_relax"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": null,
+      "units": "mixed (A, dimensionless, g/cm^3, eV/A)"
+    },
+    {
+      "availability": "computed",
+      "formula": "max(E_path) - E_initial",
+      "name": "oc25_dry_volmer_forward_barrier_eV",
+      "notes": "An OC25 ELECTRONIC-ENERGY barrier proxy along a converged NEB path. Not an experimental activation free energy: no zero-point energy, no entropy, no tunnelling, no potential dependence. A non-converged NEB is recorded as a first-class result, never silently dropped.",
+      "reference_class": "same_composition_same_cell_same_task",
+      "requires_same_cell": true,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "neb"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "G",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "computed",
+      "formula": "max(E_path) - E_final",
+      "name": "oc25_dry_volmer_reverse_barrier_eV",
+      "notes": "Reverse-direction counterpart of the forward barrier proxy.",
+      "reference_class": "same_composition_same_cell_same_task",
+      "requires_same_cell": true,
+      "requires_same_composition": true,
+      "safety_class": "reference_safe",
+      "source_node_kinds": [
+        "neb"
+      ],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "G",
+      "unavailable_reason": null,
+      "units": "eV"
+    },
+    {
+      "availability": "undefined_without_reference",
+      "formula": "not computed in this campaign",
+      "name": "delta_E_H_adsorption_eV",
+      "notes": "Absolute hydrogen adsorption energy against a gas-phase H2 reference. Use oc25_raw_attachment_delta_E_eV instead, and only between states with the same added stoichiometry.",
+      "reference_class": "requires_reviewed_oc25_atomic_reference_convention",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "undefined_without_reference",
+      "source_node_kinds": [],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": "An absolute adsorption / computational-hydrogen-electrode quantity requires a task-consistent atomic-reference convention for OC25 that has not been independently validated and frozen in this repository. PRESAGE will not patch the gap with OMOL molecular energies, with OC20 atomic-reference constants, or with an experimental water formation energy. Until such a convention is separately reviewed and added, this descriptor stays undefined rather than becoming false precision.",
+      "units": "eV"
+    },
+    {
+      "availability": "undefined_without_reference",
+      "formula": "not computed in this campaign",
+      "name": "delta_G_H_eV",
+      "notes": "CHE hydrogen adsorption free energy. Use oc25_raw_attachment_delta_E_eV instead, and only between states with the same added stoichiometry.",
+      "reference_class": "requires_reviewed_oc25_atomic_reference_convention",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "undefined_without_reference",
+      "source_node_kinds": [],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": "An absolute adsorption / computational-hydrogen-electrode quantity requires a task-consistent atomic-reference convention for OC25 that has not been independently validated and frozen in this repository. PRESAGE will not patch the gap with OMOL molecular energies, with OC20 atomic-reference constants, or with an experimental water formation energy. Until such a convention is separately reviewed and added, this descriptor stays undefined rather than becoming false precision.",
+      "units": "eV"
+    },
+    {
+      "availability": "undefined_without_reference",
+      "formula": "not computed in this campaign",
+      "name": "delta_G_OH_eV",
+      "notes": "CHE hydroxyl adsorption free energy. Use oc25_raw_attachment_delta_E_eV instead, and only between states with the same added stoichiometry.",
+      "reference_class": "requires_reviewed_oc25_atomic_reference_convention",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "undefined_without_reference",
+      "source_node_kinds": [],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": "An absolute adsorption / computational-hydrogen-electrode quantity requires a task-consistent atomic-reference convention for OC25 that has not been independently validated and frozen in this repository. PRESAGE will not patch the gap with OMOL molecular energies, with OC20 atomic-reference constants, or with an experimental water formation energy. Until such a convention is separately reviewed and added, this descriptor stays undefined rather than becoming false precision.",
+      "units": "eV"
+    },
+    {
+      "availability": "undefined_without_reference",
+      "formula": "not computed in this campaign",
+      "name": "delta_G_O_eV",
+      "notes": "CHE oxygen adsorption free energy. Use oc25_raw_attachment_delta_E_eV instead, and only between states with the same added stoichiometry.",
+      "reference_class": "requires_reviewed_oc25_atomic_reference_convention",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "undefined_without_reference",
+      "source_node_kinds": [],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": "An absolute adsorption / computational-hydrogen-electrode quantity requires a task-consistent atomic-reference convention for OC25 that has not been independently validated and frozen in this repository. PRESAGE will not patch the gap with OMOL molecular energies, with OC20 atomic-reference constants, or with an experimental water formation energy. Until such a convention is separately reviewed and added, this descriptor stays undefined rather than becoming false precision.",
+      "units": "eV"
+    },
+    {
+      "availability": "undefined_without_reference",
+      "formula": "not computed in this campaign",
+      "name": "che_limiting_potential_V",
+      "notes": "Computational-hydrogen-electrode limiting potential. Use oc25_raw_attachment_delta_E_eV instead, and only between states with the same added stoichiometry.",
+      "reference_class": "requires_reviewed_oc25_atomic_reference_convention",
+      "requires_same_cell": false,
+      "requires_same_composition": false,
+      "safety_class": "undefined_without_reference",
+      "source_node_kinds": [],
+      "source_tasks": [
+        "oc25"
+      ],
+      "stage": "F",
+      "unavailable_reason": "An absolute adsorption / computational-hydrogen-electrode quantity requires a task-consistent atomic-reference convention for OC25 that has not been independently validated and frozen in this repository. PRESAGE will not patch the gap with OMOL molecular energies, with OC20 atomic-reference constants, or with an experimental water formation energy. Until such a convention is separately reviewed and added, this descriptor stays undefined rather than becoming false precision.",
+      "units": "eV"
+    }
+  ],
+  "policy": "An OC25 energy is never subtracted from an OMat energy. Absolute adsorption / CHE free energies are deliberately undefined until a separately reviewed OC25 atomic-reference convention exists.",
+  "safety_classes": {
+    "reference_safe": "same-task, same-composition, same-cell difference; no external reference enters",
+    "relative_only": "carries an unknown species-dependent reference offset; comparable only between equal added stoichiometries",
+    "task_consistent_proxy": "reference derived entirely within one task, but a model proxy rather than a rigorous thermodynamic potential",
+    "undefined_without_reference": "deliberately not computed; the reason is recorded"
+  }
+}

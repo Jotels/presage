@@ -30,6 +30,19 @@ data/cache/
 data/smoke/
 data/uma/
 
+# PR5 production campaign: the static PLAN under data/campaigns/<name>/ is
+# source-controlled, but everything runtime is not. Rendered Slurm scripts
+# embed a local cluster profile, benchmark output is calibration-only, and
+# GPU results/logs/telemetry are large and machine-specific.
+data/campaigns/*/slurm/
+data/campaigns/*/benchmark/
+runtime/
+slurm_logs/
+wandb/
+
+# Local cluster profile: contains a real account/partition. Never commit.
+configs/slurm.local.yaml
+
 # Secrets
 .env
 .env.*

@@ -269,3 +269,145 @@ def test_mismatched_spec_structure_id_is_rejected_before_calculator_runs():
             requested_device="cpu",
             resolved_device="cpu",
         )
+
+
+# --- Cooperative interruption (`should_stop`) ------------------------------
+
+
+def test_calling_without_should_stop_is_unaffected():
+    """Every existing caller omits `should_stop`; behavior must be
+    byte-for-byte identical to before the parameter existed."""
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.rattle(stdev=0.05, seed=7)
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="relax_positions",
+        inference_settings="batch",
+        optimizer="LBFGS",
+        fmax_eV_per_A=1e-3,
+        max_steps=200,
+    )
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=FakeHarmonicCalculator(),
+        requested_device="cpu",
+        resolved_device="cpu",
+    )
+    assert outcome.result.status == "success"
+    assert outcome.result.converged is True
+
+
+def test_should_stop_returning_false_never_interrupts():
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.rattle(stdev=0.05, seed=7)
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="relax_positions",
+        inference_settings="batch",
+        optimizer="LBFGS",
+        fmax_eV_per_A=1e-3,
+        max_steps=200,
+    )
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=FakeHarmonicCalculator(),
+        requested_device="cpu",
+        resolved_device="cpu",
+        should_stop=lambda: False,
+    )
+    assert outcome.result.status == "success"
+
+
+def test_a_relaxation_stopped_mid_run_raises_calculation_interrupted():
+    from presage.calc.engine import CalculationInterrupted
+
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.rattle(stdev=0.05, seed=7)
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="relax_positions",
+        inference_settings="batch",
+        optimizer="LBFGS",
+        fmax_eV_per_A=1e-9,  # never converges in a handful of steps
+        max_steps=200,
+    )
+    calls = {"n": 0}
+
+    def should_stop() -> bool:
+        calls["n"] += 1
+        return calls["n"] >= 2  # let at least one optimizer step complete
+
+    with pytest.raises(CalculationInterrupted):
+        run_calculation(
+            atoms=atoms,
+            spec=spec,
+            calculator=FakeHarmonicCalculator(),
+            requested_device="cpu",
+            resolved_device="cpu",
+            should_stop=should_stop,
+        )
+
+
+def test_a_single_point_stopped_before_it_starts_raises_calculation_interrupted():
+    from presage.calc.engine import CalculationInterrupted
+
+    atoms = bulk("Cu", "fcc")
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+
+    class _ExplodingCalculator(FakeHarmonicCalculator):
+        def calculate(self, *args, **kwargs):  # noqa: ANN002, ANN003
+            raise AssertionError(
+                "a stop requested before evaluation must prevent it entirely"
+            )
+
+    with pytest.raises(CalculationInterrupted):
+        run_calculation(
+            atoms=atoms,
+            spec=spec,
+            calculator=_ExplodingCalculator(),
+            requested_device="cpu",
+            resolved_device="cpu",
+            should_stop=lambda: True,
+        )
+
+
+def test_calculation_interrupted_is_never_folded_into_a_failed_result():
+    """The generic exception handler must not swallow an interruption into
+    a misleading status="failed" result."""
+    from presage.calc.engine import CalculationInterrupted
+
+    atoms = bulk("Cu", "fcc")
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="single_point",
+        inference_settings="batch",
+    )
+    try:
+        run_calculation(
+            atoms=atoms,
+            spec=spec,
+            calculator=FakeHarmonicCalculator(),
+            requested_device="cpu",
+            resolved_device="cpu",
+            should_stop=lambda: True,
+        )
+    except CalculationInterrupted:
+        pass
+    else:
+        pytest.fail("expected CalculationInterrupted, got a normal return")

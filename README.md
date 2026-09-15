@@ -31,6 +31,11 @@ This repository currently implements:
   water-dissociation pairs, oxygen coverages, explicit-water interface
   precursors, and a matching `presage ensemble ...-surface` CLI with its
   own independent audit.
+- A frozen production calculation campaign: a deterministic workflow DAG
+  over the bulk and surface hypotheses, a melt/quench MD workflow, a
+  descriptor contract with explicit safety classes, a gated NEB follow-up,
+  and a configurable Slurm renderer, behind a `presage campaign ...` CLI
+  with its own independent audit.
 
 **UMA model access requires gated Hugging Face authentication**, done by
 the user, separately from PRESAGE:
@@ -42,14 +47,13 @@ uv run hf auth login
 PRESAGE never reads, stores, or prints your Hugging Face token; it never
 appears in any file this project writes.
 
-Descriptors, adsorption and formation energies, energy above hull,
-reaction barriers, and the physics-informed PRESAGE score itself are
-future work, built on top of the execution contract in
-`docs/uma_execution_contract.md`, the bulk hypotheses in
-`docs/bulk_ensemble_contract.md`, and the surface/interface hypotheses in
-`docs/surface_interface_contract.md`. **No UMA production calculation has
-been run over either ensemble yet** -- PR3 and PR4 generate structures
-only.
+The physics-informed PRESAGE score itself is future work, built on top of
+the execution contract in `docs/uma_execution_contract.md`, the bulk
+hypotheses in `docs/bulk_ensemble_contract.md`, the surface/interface
+hypotheses in `docs/surface_interface_contract.md`, and the production
+campaign frozen in `docs/production_campaign_contract.md`. **No UMA
+production calculation has been run yet** -- the campaign is planned,
+audited and rendered, but not submitted.
 
 ## Setup
 
@@ -265,6 +269,89 @@ calculation. The PR3 bulk cells are unrelaxed, so these slabs are
 explicitly marked `preview_geometry`; production geometry is
 rematerialized from relaxed bulk cells later.
 
+## Production calculation campaign
+
+The campaign layer turns the bulk and surface hypotheses into a frozen,
+auditable production DAG and the Slurm machinery to run it on a GPU
+cluster. See `docs/production_campaign_contract.md` for the scientific
+contract, `docs/descriptor_contract.md` for what may be derived from the
+results, and `docs/slurm_runbook.md` for the cluster workflow.
+
+```bash
+uv run presage campaign build \
+    --config configs/production_campaign.yaml \
+    --bulk-root data/ensembles/bulk \
+    --surface-root data/ensembles/surface \
+    --output data/campaigns/production_v1
+
+uv run presage campaign audit    --root data/campaigns/production_v1
+uv run presage campaign summary  --root data/campaigns/production_v1
+uv run presage campaign estimate --root data/campaigns/production_v1
+```
+
+Planning loads no model and touches no GPU. The static plan under
+`data/campaigns/production_v1/` -- workflow nodes, dependencies, the
+descriptor contract, the resource summary and the manifest -- **is intended
+to be source controlled**. Rendered Slurm scripts, benchmark output, GPU
+results, logs and telemetry are runtime artifacts and are gitignored.
+
+To render (but never submit) the staged job-array scripts:
+
+```bash
+cp configs/slurm.example.yaml configs/slurm.local.yaml   # then fill it in
+uv run presage campaign slurm-render \
+    --root data/campaigns/production_v1 \
+    --profile configs/slurm.local.yaml \
+    --output data/campaigns/production_v1/slurm
+```
+
+`presage campaign` also provides `benchmark-build`, `status`,
+`retry-manifest`, `extract-descriptors`, `materialize-stage`,
+`build-neb-stage`, `run-bundle` and `preflight`.
+
+### Workflow node ID is not calculation ID
+
+A PR2 `CalculationSpec.calculation_id` hashes its input `structure_id`, so
+it cannot exist before that structure does -- and most production
+structures do not exist until the upstream GPU work has run. The campaign
+therefore identifies scientific INTENT with a separate SHA256
+`WorkflowNodeSpec.node_id`, computed from the hypothesis key, stage, node
+kind, upstream node IDs, workflow parameters, checkpoint and task. Cluster
+scheduling (partition, account, GPU model, walltime, bundle size,
+telemetry) is execution provenance and **never** enters a node ID; the
+audit proves this by perturbation. In the shipped plan 242 of 996 nodes
+resolve to a real `CalculationSpec` at plan time and 754 stay dynamic until
+materialization.
+
+### OMat and OC25 are never mixed
+
+Bulk hypotheses run on OMat; every surface and interface structure runs on
+OC25. **An OC25 energy is never subtracted from an OMat energy** -- they
+are different levels of theory. Where a surface proxy needs a bulk
+reference, it uses a task-consistent OC25 single point evaluated on the
+OMat-relaxed geometry. Absolute adsorption and CHE free energies
+(`delta_G_H`, `delta_G_OH`, `delta_G_O`, limiting potential) are
+deliberately declared `undefined_without_reference`: PRESAGE has no
+independently reviewed OC25 atomic-reference convention, and will not patch
+the gap with OMOL energies or OC20 constants.
+
+### HPC environment
+
+`pyproject.toml` + `uv.lock` are authoritative; the required Python series
+is **3.11.x** (`requires-python = ">=3.11,<3.12"`) -- any 3.11 patch
+release is acceptable, since a Slurm cluster cannot be assumed to expose an
+exact patch version. The actual interpreter patch in use is recorded as
+execution provenance in every result's environment manifest, never
+enforced as a requirement. Install on the cluster with `uv sync --frozen`.
+`requirements-hpc.txt` is **generated** from the lock (`uv export --frozen
+--no-dev --no-emit-project`) for clusters that cannot use uv, and is never
+edited by hand. Because that export deliberately excludes PRESAGE itself,
+the pip fallback is two steps -- `pip install --require-hashes -r
+requirements-hpc.txt` for the locked dependencies, then `pip install
+--no-deps -e .` for the `presage` command itself. W&B is a normal locked
+dependency, so the example profile's offline telemetry works in the
+documented environment with no manual extra install.
+
 ## `catbot_legacy_data/` is read-only, local-only, and never committed
 
 `catbot_legacy_data/` contains irreplaceable legacy CatBot experiment
@@ -284,6 +371,11 @@ ECSA-derived performance, BO objective, or any other HER performance
 target -- even though the raw testing CSV containing that information is
 inventoried for provenance. See docs/catbot_legacy_semantics.md for the
 rationale.
+
+The production campaign layer likewise never opens the curated experiment
+table: its only inputs are the two generated ensembles and its config, and
+its manifest records `experiment_table_read: false` and
+`her_performance_labels_used: false`, both enforced by the audit.
 
 The surface/interface layer goes further: it does not open the curated
 experiment table at all. Its only inputs are the generated bulk ensemble

@@ -67,6 +67,36 @@ def facet_label(miller: tuple[int, int, int]) -> str:
     return "".join(str(i) for i in miller)
 
 
+def build_pure_slab_at_lattice_constant(
+    *,
+    lattice: str,
+    miller: tuple[int, int, int],
+    x_Mo: float,
+    size: tuple[int, int, int],
+    vacuum_A: float,
+    lattice_constant_A: float,
+) -> Atoms:
+    """A pure-element slab at an EXPLICIT cubic lattice constant.
+
+    Split out so the PR5 production campaign can rebuild exactly this
+    geometry from a RELAXED bulk lattice parameter instead of PR4's
+    interpolated preview constant. The template species is irrelevant;
+    substitution sets the real chemistry afterwards.
+    """
+    template = "Mo" if canonical_x(x_Mo) == 1.0 else "Ni"
+    builders = _FCC_BUILDERS if lattice == "fcc" else _BCC_BUILDERS
+    if miller not in builders:
+        raise SlabBuildError(f"no ASE builder configured for {lattice}{miller}")
+    atoms: Atoms = builders[miller](
+        template, size=size, a=lattice_constant_A, vacuum=vacuum_A, periodic=False
+    )
+    atoms.set_pbc([True, True, False])
+    # ASE attaches an unhashable `adsorbate_info` dict that EXTXYZ cannot
+    # serialize; PRESAGE derives its own site catalog, so drop it.
+    atoms.info = {}
+    return atoms
+
+
 def build_pure_slab(
     *,
     lattice: str,
@@ -82,15 +112,14 @@ def build_pure_slab(
     irrelevant; substitution sets the real chemistry afterwards.
     """
     a0 = starting_lattice_constant_A(x_Mo, lattice, bulk_config.elemental)  # type: ignore[arg-type]
-    template = "Mo" if canonical_x(x_Mo) == 1.0 else "Ni"
-    builders = _FCC_BUILDERS if lattice == "fcc" else _BCC_BUILDERS
-    if miller not in builders:
-        raise SlabBuildError(f"no ASE builder configured for {lattice}{miller}")
-    atoms = builders[miller](template, size=size, a=a0, vacuum=vacuum_A, periodic=False)
-    atoms.set_pbc([True, True, False])
-    # ASE attaches an unhashable `adsorbate_info` dict that EXTXYZ cannot
-    # serialize; PRESAGE derives its own site catalog, so drop it.
-    atoms.info = {}
+    atoms = build_pure_slab_at_lattice_constant(
+        lattice=lattice,
+        miller=miller,
+        x_Mo=x_Mo,
+        size=size,
+        vacuum_A=vacuum_A,
+        lattice_constant_A=a0,
+    )
     return atoms, a0
 
 

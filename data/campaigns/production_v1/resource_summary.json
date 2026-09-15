@@ -1,0 +1,126 @@
+{
+  "atom_count_bins": {
+    "0-40": 266,
+    "129-192": 30,
+    "193+": 6,
+    "41-64": 51,
+    "65-96": 298,
+    "97-128": 10
+  },
+  "cpu_node_count": 335,
+  "gpu_hours_estimate": null,
+  "gpu_hours_estimate_status": "unavailable_without_benchmark_calibration: work units are a deterministic force-evaluation upper bound, not wall time. Run `presage campaign benchmark-build`, execute the benchmark on the target cluster, then re-run `presage campaign estimate --benchmark-root ...`.",
+  "gpu_node_count": 661,
+  "nodes_by_kind": {
+    "bulk_initial_single_point": 114,
+    "bulk_relax": 114,
+    "descriptor_extract": 3,
+    "interface_materialize": 122,
+    "interface_relax": 148,
+    "melt_post_relax": 14,
+    "melt_pre_relax": 14,
+    "melt_quench_md": 14,
+    "neb": 14,
+    "oc25_bulk_reference_single_point": 38,
+    "production_lattice_resolve": 19,
+    "surface_derived_materialize": 72,
+    "surface_derived_relax": 72,
+    "surface_root_materialize": 119,
+    "surface_root_relax": 119
+  },
+  "nodes_by_stage": {
+    "A": 242,
+    "B": 85,
+    "C": 238,
+    "D": 144,
+    "E": 270,
+    "F": 3,
+    "G": 14
+  },
+  "nodes_by_task": {
+    "oc25": 391,
+    "omat": 270
+  },
+  "nodes_by_workflow_kind": {
+    "descriptor": 3,
+    "materialize": 332,
+    "melt_quench_md": 14,
+    "neb": 14,
+    "relaxation": 481,
+    "single_point": 152
+  },
+  "resource_classes": {
+    "cpu_materialize": {
+      "gpu": false,
+      "max_atoms": null,
+      "node_count": 335,
+      "task": null,
+      "upper_bound_force_evaluations": 0,
+      "workflow_kinds": [
+        "materialize",
+        "descriptor"
+      ]
+    },
+    "oc25_interface_large": {
+      "gpu": true,
+      "max_atoms": 100000,
+      "node_count": 6,
+      "task": "oc25",
+      "upper_bound_force_evaluations": 3000,
+      "workflow_kinds": null
+    },
+    "oc25_interface_medium": {
+      "gpu": true,
+      "max_atoms": 160,
+      "node_count": 38,
+      "task": "oc25",
+      "upper_bound_force_evaluations": 19000,
+      "workflow_kinds": null
+    },
+    "oc25_neb": {
+      "gpu": true,
+      "max_atoms": null,
+      "node_count": 14,
+      "task": "oc25",
+      "upper_bound_force_evaluations": 49000,
+      "workflow_kinds": [
+        "neb"
+      ]
+    },
+    "oc25_surface_small": {
+      "gpu": true,
+      "max_atoms": 96,
+      "node_count": 333,
+      "task": "oc25",
+      "upper_bound_force_evaluations": 147538,
+      "workflow_kinds": null
+    },
+    "omat_bulk_large": {
+      "gpu": true,
+      "max_atoms": 100000,
+      "node_count": 0,
+      "task": "omat",
+      "upper_bound_force_evaluations": 0,
+      "workflow_kinds": null
+    },
+    "omat_md": {
+      "gpu": true,
+      "max_atoms": null,
+      "node_count": 14,
+      "task": "omat",
+      "upper_bound_force_evaluations": 224000,
+      "workflow_kinds": [
+        "melt_quench_md"
+      ]
+    },
+    "omat_small_relax": {
+      "gpu": true,
+      "max_atoms": 64,
+      "node_count": 256,
+      "task": "omat",
+      "upper_bound_force_evaluations": 71114,
+      "workflow_kinds": null
+    }
+  },
+  "upper_bound_force_evaluations_total": 513652
+}
