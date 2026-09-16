@@ -246,6 +246,22 @@ def _sbatch_lines(
     return lines
 
 
+def _shell_quote(value: str) -> str:
+    """Quote `value` as a double-quoted shell string literal.
+
+    Paths reach the generated scripts from a cluster profile and from
+    `output_root`, so they may legitimately contain spaces. Double quotes
+    already handle those; the escapes below additionally neutralise the
+    four characters bash still expands inside double quotes, so a manifest
+    path can never turn into a command substitution or a variable
+    expansion. Execution-only: quoting cannot reach a node ID.
+    """
+    escaped = value
+    for char in ("\\", '"', "$", "`"):
+        escaped = escaped.replace(char, "\\" + char)
+    return f'"{escaped}"'
+
+
 def render_stage_script(
     *,
     profile: SlurmProfile,
@@ -253,11 +269,19 @@ def render_stage_script(
     stage: str,
     resource_class: str,
     bundles: list[ExecutionBundle],
-    bundle_manifest_relative: str,
+    bundle_manifest_path: str,
     wave: int = 0,
     gates_on_mandatory_wave: int | None = None,
 ) -> str:
     """Render one array script for one (wave, stage, resource class).
+
+    `bundle_manifest_path` is written into the script verbatim and must NOT
+    depend on the job's current working directory. `render_campaign` passes
+    an absolute path derived from `output_root`, so the Slurm output
+    directory can live outside the repository while
+    `environment.working_directory` points at the repository root -- which
+    is what the frozen manifest's repo-relative config and ensemble paths
+    are resolved against at runtime.
 
     `gates_on_mandatory_wave` marks this as an OPTIONAL Stage-G follow-up
     script: it names the mandatory wave it depends on rather than a wave of
@@ -345,7 +369,12 @@ def render_stage_script(
             f"trap forward_signal {profile.preemption.signal}",
             "",
             "# --- Bundle selection ---",
-            f'BUNDLE_MANIFEST="{bundle_manifest_relative}"',
+            "# Absolute, so this never depends on the directory the job",
+            "# happens to start in: the working directory above is the",
+            "# REPOSITORY ROOT (repo-relative frozen config / ensemble paths",
+            "# must resolve there), while the manifest lives beside the",
+            "# rendered scripts, which may be out of tree.",
+            "BUNDLE_MANIFEST=" + _shell_quote(bundle_manifest_path),
             'TASK_ID="${SLURM_ARRAY_TASK_ID:-0}"',
             f'STAGE="{stage}"',
             f'RESOURCE_CLASS="{resource_class}"',
@@ -481,6 +510,15 @@ def render_campaign(
     completable without submitting a single Stage-G job.
     """
     output_root.mkdir(parents=True, exist_ok=True)
+    # The generated scripts name their bundle manifest by ABSOLUTE path.
+    # `environment.working_directory` is expected to be the REPOSITORY ROOT
+    # (the frozen manifest records scientific inputs by repo-relative path,
+    # and `resolve_runtime_configs` refuses to execute if they are not there),
+    # while `output_root` may be an out-of-tree scratch directory. A manifest
+    # named only by its basename would therefore be looked for in the wrong
+    # place -- so it is anchored here, to output_root, and never to whatever
+    # directory the job happens to run in.
+    manifest_root = output_root.resolve()
     one_per_task = frozenset(profile.arrays.one_workflow_per_task)
 
     mandatory_nodes = [n for n in nodes if n.stage != "G"]
@@ -510,7 +548,8 @@ def render_campaign(
             slug = f"wave{wave:02d}_{stage.lower()}_{resource_class}"
             manifest_name = f"bundles_{slug}.json"
             node_kinds = sorted({n.node_kind for n in wave_nodes})
-            (output_root / manifest_name).write_text(
+            manifest_path = manifest_root / manifest_name
+            manifest_path.write_text(
                 json.dumps(
                     {
                         "wave": wave,
@@ -545,7 +584,7 @@ def render_campaign(
                 stage=stage,
                 resource_class=resource_class,
                 bundles=class_bundles,
-                bundle_manifest_relative=manifest_name,
+                bundle_manifest_path=str(manifest_path),
                 wave=wave,
             )
             script_path = output_root / script_name
@@ -559,6 +598,7 @@ def render_campaign(
                     "node_kinds": node_kinds,
                     "script": script_name,
                     "bundle_manifest": manifest_name,
+                    "bundle_manifest_path": str(manifest_path),
                     "n_array_tasks": len(class_bundles),
                     "n_nodes": sum(b.size for b in class_bundles),
                 }
@@ -604,7 +644,8 @@ def render_campaign(
                 slug = f"stageg_after_wave{gate:02d}_{resource_class}"
                 manifest_name = f"bundles_{slug}.json"
                 node_kinds = sorted({n.node_kind for n in gate_nodes})
-                (output_root / manifest_name).write_text(
+                manifest_path = manifest_root / manifest_name
+                manifest_path.write_text(
                     json.dumps(
                         {
                             "wave": None,
@@ -640,7 +681,7 @@ def render_campaign(
                     stage="G",
                     resource_class=resource_class,
                     bundles=class_bundles,
-                    bundle_manifest_relative=manifest_name,
+                    bundle_manifest_path=str(manifest_path),
                     gates_on_mandatory_wave=gate,
                 )
                 script_path = output_root / script_name
@@ -654,6 +695,7 @@ def render_campaign(
                         "node_kinds": node_kinds,
                         "script": script_name,
                         "bundle_manifest": manifest_name,
+                        "bundle_manifest_path": str(manifest_path),
                         "n_array_tasks": len(class_bundles),
                         "n_nodes": sum(b.size for b in class_bundles),
                     }

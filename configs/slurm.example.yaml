@@ -54,6 +54,14 @@ environment:
     TOKENIZERS_PARALLELISM: "false"
   # Working directory for the rendered scripts; null means "wherever
   # sbatch was invoked from".
+  #
+  # Set this to the REPOSITORY ROOT (e.g. "/home/you/presage"). The frozen
+  # campaign_manifest.json records its scientific inputs by repo-relative
+  # path (configs/production_campaign.yaml, data/ensembles/bulk, ...) and
+  # the worker verifies them there before loading any model, so a job that
+  # starts anywhere else is refused before it computes anything. The Slurm
+  # output directory may still live out of tree (scratch): each rendered
+  # script names its bundle manifest by absolute path.
   working_directory: null
   # The uv/python entrypoint used inside the batch script.
   presage_command: "uv run presage"
