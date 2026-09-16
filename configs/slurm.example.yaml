@@ -82,12 +82,22 @@ arrays:
 # --- Per-resource-class requests -----------------------------------------
 # `walltime` is HH:MM:SS. These are requests only; they never enter node
 # identity. Tune freely after the first benchmark.
+#
+# `partition` is an OPTIONAL per-class override of cluster.partition above.
+# Leave it null (or omit it) to inherit the cluster-wide partition -- that
+# is the default and what every class below does. Set it only on clusters
+# that separate CPU-only nodes from GPU nodes, where a GPU partition would
+# reject (or waste) a CPU-only job such as cpu_materialize. PRESAGE ships
+# no partition names of its own; put yours in configs/slurm.local.yaml.
 resource_classes:
   cpu_materialize:
     gpu: false
     cpus_per_task: 4
     memory: "16G"
     walltime: "02:00:00"
+    # OPTIONAL: e.g. your site's CPU-only partition, since this class
+    # requests no GPU. null => inherit cluster.partition.
+    partition: null
   omat_small_relax:
     gpu: true
     cpus_per_task: 8

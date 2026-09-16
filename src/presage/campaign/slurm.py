@@ -100,6 +100,13 @@ class ResourceRequest(BaseModel):
     cpus_per_task: int = Field(ge=1)
     memory: str
     walltime: str
+    # OPTIONAL per-resource-class partition override. Some clusters keep
+    # CPU-only and GPU nodes in separate partitions, so a single global
+    # `cluster.partition` cannot serve both the CPU materialization /
+    # descriptor classes and the GPU UMA classes. `None` means "inherit
+    # cluster.partition", which is what every existing profile does.
+    # Scheduling only: it never reaches a node ID or a calculation ID.
+    partition: str | None = None
 
 
 class PreemptionSection(BaseModel):
@@ -197,8 +204,14 @@ def _sbatch_lines(
         f"#SBATCH --mem={request.memory}",
         f"#SBATCH --time={request.walltime}",
     ]
-    if cluster.partition:
-        lines.append(f"#SBATCH --partition={cluster.partition}")
+    # A resource class may override the cluster-wide partition (CPU-only
+    # classes on a CPU partition, GPU classes on a GPU partition). Unset
+    # means inherit, so profiles without overrides render exactly as before.
+    partition = (
+        request.partition if request.partition is not None else cluster.partition
+    )
+    if partition:
+        lines.append(f"#SBATCH --partition={partition}")
     if cluster.account:
         lines.append(f"#SBATCH --account={cluster.account}")
     if cluster.qos:
