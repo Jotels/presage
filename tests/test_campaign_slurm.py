@@ -6,6 +6,7 @@ server is ever contacted.
 
 from __future__ import annotations
 
+import copy
 import json
 import re
 
@@ -20,7 +21,11 @@ from presage.campaign.slurm import (
 )
 from presage.campaign.telemetry import TelemetryRun, node_telemetry_payload
 
-from .campaign_helpers import SLURM_EXAMPLE_PATH, write_slurm_profile
+from .campaign_helpers import (
+    SLURM_EXAMPLE_PATH,
+    slurm_profile_dict,
+    write_slurm_profile,
+)
 
 
 @pytest.fixture(scope="module")
@@ -295,6 +300,130 @@ def test_md_and_neb_resource_classes_get_one_workflow_per_task(rendered):
         one_workflow_per_task=frozenset({"omat_md"}),
     )
     assert all(bundle.size == 1 for bundle in bundles)
+
+
+# --- Per-resource-class partition override --------------------------------
+#
+# Some clusters keep CPU-only nodes and GPU nodes in separate partitions, so
+# one global cluster.partition cannot serve both cpu_materialize and the GPU
+# UMA classes. The override is SCHEDULING ONLY -- the node-identity
+# invariants asserted elsewhere in this file are unaffected by it.
+
+
+def _partition_values(script) -> list[str]:
+    return [
+        line.split("=", 1)[1]
+        for line in script.read_text().splitlines()
+        if line.startswith("#SBATCH --partition=")
+    ]
+
+
+def _resource_class_of(script, profile) -> str:
+    """The resource class a rendered script belongs to, from its slug."""
+    matches = [name for name in profile.resource_classes if script.stem.endswith(name)]
+    assert matches, script.name
+    return max(matches, key=len)
+
+
+def _render_split_partitions(
+    small_campaign_plan, base, *, cluster_partition="gpuqueue", cpu_partition="cpuqueue"
+):
+    """Render with cpu_materialize redirected to a CPU-only partition."""
+    from presage.campaign import store
+
+    resource_classes = copy.deepcopy(slurm_profile_dict()["resource_classes"])
+    resource_classes["cpu_materialize"]["partition"] = cpu_partition
+    profile = load_slurm_profile(
+        write_slurm_profile(
+            base,
+            cluster={"partition": cluster_partition},
+            resource_classes=resource_classes,
+        )
+    )
+    output = base / "render"
+    render_campaign(
+        nodes=store.read_nodes(small_campaign_plan["root"]),
+        profile=profile,
+        campaign_root=small_campaign_plan["root"],
+        output_root=output,
+    )
+    return profile, output
+
+
+def test_example_profile_declares_no_partition_override():
+    """The shipped template stays cluster-agnostic: every class inherits."""
+    profile = load_slurm_profile(SLURM_EXAMPLE_PATH)
+    assert profile.resource_classes
+    for name, request in profile.resource_classes.items():
+        assert request.partition is None, name
+    text = SLURM_EXAMPLE_PATH.read_text().lower()
+    for site in ("dtu", "niflheim", "h200el9", "sm3090"):
+        assert site not in text
+
+
+def test_profile_without_overrides_inherits_the_cluster_partition(rendered):
+    """Existing behaviour, unchanged: one partition line, from cluster."""
+    scripts = _scripts(rendered["output"])
+    assert scripts
+    for script in scripts:
+        assert _partition_values(script) == ["testgpu"], script.name
+
+
+def test_gpu_class_without_an_override_inherits_the_cluster_partition(
+    small_campaign_plan, tmp_path
+):
+    profile, output = _render_split_partitions(small_campaign_plan, tmp_path)
+    gpu_scripts = [
+        s
+        for s in _scripts(output)
+        if profile.resource_classes[_resource_class_of(s, profile)].gpu
+    ]
+    assert gpu_scripts
+    for script in gpu_scripts:
+        assert _partition_values(script) == ["gpuqueue"], script.name
+
+
+def test_cpu_class_with_an_override_uses_the_override_partition(
+    small_campaign_plan, tmp_path
+):
+    profile, output = _render_split_partitions(small_campaign_plan, tmp_path)
+    cpu_scripts = [
+        s
+        for s in _scripts(output)
+        if _resource_class_of(s, profile) == "cpu_materialize"
+    ]
+    assert cpu_scripts
+    for script in cpu_scripts:
+        assert _partition_values(script) == ["cpuqueue"], script.name
+
+
+def test_partition_override_does_not_change_the_gres_split(
+    small_campaign_plan, tmp_path
+):
+    """A CPU partition must not acquire a --gres, and a GPU class must not
+    lose one just because another class was redirected."""
+    profile, output = _render_split_partitions(small_campaign_plan, tmp_path)
+    seen_gpu = False
+    for script in _scripts(output):
+        text = script.read_text()
+        if profile.resource_classes[_resource_class_of(script, profile)].gpu:
+            assert "#SBATCH --gres=gpu:1" in text, script.name
+            seen_gpu = True
+        else:
+            assert "--gres=" not in text, script.name
+    assert seen_gpu
+
+
+def test_partition_override_changes_no_node_id(small_campaign_plan, tmp_path):
+    """The override is execution policy: node identity cannot notice it."""
+    from presage.campaign import store
+
+    nodes = store.read_nodes(small_campaign_plan["root"])
+    before = [node.node_id for node in nodes]
+    _render_split_partitions(small_campaign_plan, tmp_path)
+    assert [node.node_id for node in store.read_nodes(small_campaign_plan["root"])] == (
+        before
+    )
 
 
 def test_profile_fields_are_reported_when_incomplete(small_campaign_plan, tmp_path):
