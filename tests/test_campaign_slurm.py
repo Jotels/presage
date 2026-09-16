@@ -9,6 +9,9 @@ from __future__ import annotations
 import copy
 import json
 import re
+import shlex
+import shutil
+from pathlib import Path
 
 import pytest
 
@@ -300,6 +303,308 @@ def test_md_and_neb_resource_classes_get_one_workflow_per_task(rendered):
         one_workflow_per_task=frozenset({"omat_md"}),
     )
     assert all(bundle.size == 1 for bundle in bundles)
+
+
+# --- Out-of-tree Slurm output directories ---------------------------------
+#
+# The first real Niflheim canary pointed `environment.working_directory` at
+# the scratch Slurm output directory, because the rendered scripts named
+# their bundle manifest by BARE FILENAME and could only find it there. The
+# frozen campaign_manifest.json, however, records its scientific inputs by
+# REPO-RELATIVE path (configs/production_campaign.yaml, data/ensembles/bulk,
+# ...), so `resolve_runtime_configs` refused to execute: the job started in
+# scratch, where those paths do not exist, and the campaign stayed at 996
+# planned nodes with nothing computed.
+#
+# The fix is execution-only: a script's BUNDLE_MANIFEST is an absolute path
+# derived from `output_root`, which frees `working_directory` to be the
+# repository root. Nothing here touches node construction, workflow IDs,
+# CalculationSpec IDs, the DAG, or resource-class assignment.
+
+
+def _bundle_manifest_of(script) -> Path:
+    """The path a rendered script would actually pass to `run-bundle`.
+
+    Parsed the way bash would, so a path with a space in it fails here if
+    the renderer emitted it unquoted.
+    """
+    lines = [
+        line
+        for line in script.read_text().splitlines()
+        if line.startswith("BUNDLE_MANIFEST=")
+    ]
+    assert len(lines) == 1, script.name
+    (word,) = shlex.split(lines[0])
+    return Path(word.split("=", 1)[1])
+
+
+def _cd_target_of(script) -> str | None:
+    lines = [line for line in script.read_text().splitlines() if line.startswith("cd ")]
+    if not lines:
+        return None
+    assert len(lines) == 1, script.name
+    (word,) = shlex.split(lines[0])[1:]
+    return word
+
+
+def test_every_script_names_its_bundle_manifest_by_absolute_path(rendered):
+    """Mandatory A-F and optional Stage-G scripts alike."""
+    scripts = _scripts(rendered["output"])
+    assert scripts
+    for script in scripts:
+        manifest = _bundle_manifest_of(script)
+        assert manifest.is_absolute(), script.name
+        assert manifest.parent == rendered["output"].resolve(), script.name
+        assert manifest.is_file(), script.name
+
+
+def test_stage_g_scripts_get_a_valid_bundle_manifest_path(rendered):
+    """Stage G is rendered by a separate code path; it gets the same rule."""
+    stage_g = [s for s in _scripts(rendered["output"]) if s.name.startswith("stageg_")]
+    if not stage_g:
+        pytest.skip("this small plan has no Stage-G nodes")
+    for script in stage_g:
+        manifest = _bundle_manifest_of(script)
+        assert manifest.is_absolute(), script.name
+        assert manifest.is_file(), script.name
+        assert json.loads(manifest.read_text())["stage"] == "G"
+
+
+def test_bundle_manifest_resolves_from_an_unrelated_working_directory(
+    small_campaign_plan, tmp_path
+):
+    """output_root outside the working directory, which is the real case:
+    scripts in scratch, job running from the repository root."""
+    from presage.campaign import store
+
+    workdir = tmp_path / "repo"
+    workdir.mkdir()
+    output = tmp_path / "scratch" / "runtime" / "production_v1" / "slurm"
+    profile = load_slurm_profile(
+        write_slurm_profile(tmp_path, environment={"working_directory": str(workdir)})
+    )
+    render_campaign(
+        nodes=store.read_nodes(small_campaign_plan["root"]),
+        profile=profile,
+        campaign_root=small_campaign_plan["root"],
+        output_root=output,
+    )
+    scripts = _scripts(output)
+    assert scripts
+    for script in scripts:
+        assert _cd_target_of(script) == str(workdir), script.name
+        manifest = _bundle_manifest_of(script)
+        # The load-bearing assertion: resolving the recorded path from the
+        # directory the job actually starts in still finds the manifest.
+        assert (workdir / manifest).resolve() == manifest
+        assert manifest.is_file(), script.name
+        assert workdir not in manifest.parents
+
+
+def test_working_directory_and_output_root_are_independent(
+    small_campaign_plan, tmp_path
+):
+    """Same render, two different working directories: only the `cd` moves.
+
+    The manifest path is a property of output_root alone, so the profile's
+    working_directory can be set to the repository root without breaking
+    bundle lookup -- and changing it cannot move the manifest.
+    """
+    from presage.campaign import store
+
+    nodes = store.read_nodes(small_campaign_plan["root"])
+    manifests: list[list[Path]] = []
+    for index, workdir in enumerate((tmp_path / "repo_a", tmp_path / "repo_b")):
+        workdir.mkdir()
+        base = tmp_path / f"profile{index}"
+        base.mkdir()
+        output = tmp_path / "out"
+        profile = load_slurm_profile(
+            write_slurm_profile(base, environment={"working_directory": str(workdir)})
+        )
+        render_campaign(
+            nodes=nodes,
+            profile=profile,
+            campaign_root=small_campaign_plan["root"],
+            output_root=output,
+        )
+        scripts = _scripts(output)
+        assert scripts
+        assert {_cd_target_of(s) for s in scripts} == {str(workdir)}
+        manifests.append([_bundle_manifest_of(s) for s in scripts])
+    assert manifests[0] == manifests[1]
+
+
+def test_bundle_manifest_path_containing_spaces_is_safely_quoted(
+    small_campaign_plan, tmp_path
+):
+    from presage.campaign import store
+
+    output = tmp_path / "scratch dir" / "production v1" / "slurm"
+    profile = load_slurm_profile(write_slurm_profile(tmp_path))
+    render_campaign(
+        nodes=store.read_nodes(small_campaign_plan["root"])[:5],
+        profile=profile,
+        campaign_root=small_campaign_plan["root"],
+        output_root=output,
+    )
+    scripts = _scripts(output)
+    assert scripts
+    for script in scripts:
+        line = next(
+            line
+            for line in script.read_text().splitlines()
+            if line.startswith("BUNDLE_MANIFEST=")
+        )
+        assert line.startswith('BUNDLE_MANIFEST="'), line
+        # One shell word after expansion, not three.
+        assert len(shlex.split(line)) == 1, line
+        assert _bundle_manifest_of(script).is_file(), script.name
+
+
+def test_absolute_bundle_manifests_change_no_node_id(small_campaign_plan, tmp_path):
+    """Execution-only, proved the same way the rest of this file proves it."""
+    from presage.campaign import store
+
+    nodes = store.read_nodes(small_campaign_plan["root"])
+    before = [node.node_id for node in nodes]
+    before_specs = [node.resolved_calculation_id for node in nodes]
+    profile = load_slurm_profile(
+        write_slurm_profile(
+            tmp_path, environment={"working_directory": str(tmp_path / "elsewhere")}
+        )
+    )
+    render_campaign(
+        nodes=nodes,
+        profile=profile,
+        campaign_root=small_campaign_plan["root"],
+        output_root=tmp_path / "far" / "away" / "slurm",
+    )
+    after = store.read_nodes(small_campaign_plan["root"])
+    assert [node.node_id for node in after] == before
+    assert [node.resolved_calculation_id for node in after] == before_specs
+
+
+def _repo_like_checkout(small_campaign_plan, base, monkeypatch):
+    """A checkout whose frozen manifest records REPO-RELATIVE inputs.
+
+    `store._portable` records paths relative to the process CWD, which is
+    how the production manifest came to hold `configs/production_campaign.
+    yaml` and `data/ensembles/bulk`. Reproducing that here is the whole
+    point: those strings are only resolvable from the repository root.
+    """
+    from presage.campaign import store
+
+    repo = base / "checkout"
+    (repo / "configs").mkdir(parents=True)
+    (repo / "data" / "ensembles").mkdir(parents=True)
+    config_path = repo / "configs" / "production_campaign.yaml"
+    shutil.copy(small_campaign_plan["config_path"], config_path)
+    surface_config_path = repo / "configs" / "surface_ensemble.yaml"
+    shutil.copy(small_campaign_plan["surface_config_path"], surface_config_path)
+    bulk_root = repo / "data" / "ensembles" / "bulk"
+    shutil.copytree(small_campaign_plan["bulk_root"], bulk_root)
+    surface_root = repo / "data" / "ensembles" / "surface"
+    shutil.copytree(small_campaign_plan["surface_root"], surface_root)
+
+    monkeypatch.chdir(repo)
+    manifest = store.write_campaign_plan(
+        root=repo / "data" / "campaigns" / "production_v1",
+        plan=small_campaign_plan["plan"],
+        config=small_campaign_plan["config"],
+        config_path=config_path,
+        bulk_root=bulk_root,
+        surface_root=surface_root,
+        surface_config_path=surface_config_path,
+        force=True,
+    )
+    assert manifest["config_path"] == "configs/production_campaign.yaml"
+    assert manifest["surface_config_path"] == "configs/surface_ensemble.yaml"
+    assert manifest["bulk_ensemble_root"] == "data/ensembles/bulk"
+    return repo
+
+
+def test_out_of_tree_render_still_resolves_its_bundle_manifest_and_configs(
+    small_campaign_plan, tmp_path, monkeypatch
+):
+    """The original canary, reproduced end to end without loading UMA.
+
+    Scientific inputs are repo-relative, the Slurm output lives on scratch,
+    and `working_directory` is the repository root. Both halves must hold at
+    once: the frozen configs resolve from the working directory AND the
+    bundle manifest, which is not under it, still resolves.
+    """
+    from presage.campaign import store
+
+    repo = _repo_like_checkout(small_campaign_plan, tmp_path, monkeypatch)
+    campaign_root = Path("data/campaigns/production_v1")
+    scratch = tmp_path / "scratch12" / "runtime" / "production_v1" / "slurm"
+
+    profile = load_slurm_profile(
+        write_slurm_profile(tmp_path, environment={"working_directory": str(repo)})
+    )
+    render_campaign(
+        nodes=store.read_nodes(campaign_root),
+        profile=profile,
+        campaign_root=campaign_root,
+        output_root=scratch,
+    )
+    scripts = _scripts(scratch)
+    assert scripts
+
+    # The original failure, still reproducible: from the Slurm output
+    # directory the frozen repo-relative inputs are simply not there.
+    monkeypatch.chdir(scratch)
+    with pytest.raises(store.RuntimeConfigMismatchError) as excinfo:
+        store.resolve_runtime_configs(
+            root=repo / "data" / "campaigns" / "production_v1",
+            config_override=None,
+            surface_config_override=None,
+            bulk_root_override=None,
+        )
+    assert "configs/production_campaign.yaml" in str(excinfo.value)
+
+    # From the working directory the scripts actually `cd` into, both the
+    # frozen inputs and the out-of-tree bundle manifest resolve.
+    monkeypatch.chdir(repo)
+    config_path, surface_config_path, bulk_root = store.resolve_runtime_configs(
+        root=campaign_root,
+        config_override=None,
+        surface_config_override=None,
+        bulk_root_override=None,
+    )
+    assert config_path == Path("configs/production_campaign.yaml")
+    assert surface_config_path == Path("configs/surface_ensemble.yaml")
+    assert bulk_root == Path("data/ensembles/bulk")
+
+    for script in scripts:
+        assert _cd_target_of(script) == str(repo), script.name
+        manifest = _bundle_manifest_of(script)
+        assert manifest.is_file(), script.name
+        assert json.loads(manifest.read_text())["bundles"]
+
+    # And the worker CLI, dry-run so no model is ever loaded, accepts the
+    # script's own arguments verbatim from that working directory.
+    from typer.testing import CliRunner
+
+    from presage.cli import app
+
+    script = scripts[0]
+    result = CliRunner().invoke(
+        app,
+        [
+            "campaign",
+            "run-bundle",
+            "--root",
+            str(campaign_root),
+            "--bundle-manifest",
+            str(_bundle_manifest_of(script)),
+            "--task-index",
+            "0",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "Dry run" in result.stdout
 
 
 # --- Per-resource-class partition override --------------------------------
