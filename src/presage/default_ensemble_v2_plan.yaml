@@ -1,0 +1,205 @@
+# PRESAGE ensemble v2 expansion policy.
+#
+# This file holds the SCIENTIFIC TARGET COUNTS for a second-generation
+# Ni-Mo hypothesis ensemble, so they are reviewable as data rather than
+# buried in Python. `presage ensemble plan-v2` compares these targets
+# against what production_v1 actually computed and reports the gap.
+#
+# THIS IS A STRUCTURAL COVERAGE POLICY, NOT A FITTED MODEL. Every number
+# below is a statement about how many independent structural realizations
+# a stratum deserves for the ensemble to be balanced. Nothing here is
+# informed by, derived from, or optimized against any HER performance
+# outcome, eta_100, activity ranking, or any other experimental target
+# variable -- the planner never opens the curated experiment table, and
+# never loads an outcome column from anything it does open.
+#
+# production_v1 is FROZEN. Nothing in this policy modifies it.
+#
+# See docs/ensemble_v2_plan_contract.md.
+
+schema_version: 1
+policy_name: ensemble_coverage_v2
+policy_version: 1
+
+# --- Composition support ---------------------------------------------------
+composition:
+  # Unchanged deposited-film support. PRESAGE still has no measured
+  # deposited solid composition for any CatBot experiment, so v2 keeps the
+  # same deliberately broad, unweighted support rather than narrowing it.
+  deposited_film_x_Mo:
+    - 0.00
+    - 0.05
+    - 0.10
+    - 0.15
+    - 0.20
+    - 0.25
+    - 0.30
+    - 0.35
+    - 0.40
+    - 0.45
+    - 0.50
+  # Pure Mo stays an energy-reference endpoint ONLY. It is not a plausible
+  # product of this aqueous induced-codeposition experiment and must never
+  # be counted as a deposited-film candidate.
+  reference_only_x_Mo:
+    - 1.00
+  rationale: >-
+    Composition support is unchanged from v1: no new composition evidence
+    exists, and narrowing the support against observed performance would
+    make any later evaluation circular.
+
+# --- Target counts ---------------------------------------------------------
+targets:
+
+  bulk_sqs:
+    realizations_per_composition: 6
+    rationale: >-
+      Two SQS realizations per lattice/composition is too few to separate
+      the spread of a substitutionally disordered solid solution from the
+      composition trend. Six independent realizations give a usable
+      per-composition spread without changing the cell size or the
+      composition grid.
+
+  bulk_melt_quench:
+    realizations_per_composition: 6
+    rationale: >-
+      Melt-quench precursors are randomized packings, so their spread is
+      the whole point of generating them. Six realizations per composition
+      matches the SQS target so that disordered-crystalline and
+      disordered-amorphous branches are weighted comparably.
+
+  bulk_distortions:
+    sqs_parent_realizations_per_lattice_composition: 3
+    ordered_parent_realizations: 1
+    invent_new_modes: false
+    rationale: >-
+      v1 applied the frozen distortion modes to exactly one SQS parent per
+      lattice/composition, so the recoverability and relaxation-penalty
+      descriptors carry no layout spread at all. Applying the SAME frozen
+      modes to three independent SQS parents gives that spread. No new
+      distortion mode is introduced in this policy; an ordered anchor is
+      crystallographically unique and keeps one parent.
+
+  bulk_ordered:
+    realizations_per_phase: 1
+    rationale: >-
+      Ni4Mo and Ni3Mo are crystallographically unique. Emitting several
+      copies of one prototype would be fake independence, not coverage.
+      Expansion for these phases comes from controlled perturbations and
+      derived surfaces, never from multiplying the anchor. NiMo remains
+      unavailable: the delta phase is not in the packaged AFLOW prototype
+      library and PRESAGE refuses to invent coordinates for it.
+
+  bulk_elemental_reference:
+    realizations_per_endpoint: 1
+    rationale: >-
+      An elemental endpoint has no substitutional freedom, so a second
+      realization would be an exact duplicate.
+
+  dry_disordered_surfaces:
+    layouts_per_stratum: 4
+    layouts_per_pure_composition_stratum: 1
+    rationale: >-
+      Four independent substitutional layouts per lattice/facet/composition
+      turn a single arbitrary Mo arrangement into a small distribution over
+      surface arrangements. A pure-element slab has no substitutional
+      freedom, so a second layout would be an exact duplicate by
+      construction and the target stays at one.
+
+  segregation:
+    parent_layouts_per_stratum: 2
+    force_impossible_states: false
+    rationale: >-
+      A segregation energy computed from one parent layout cannot be
+      distinguished from the layout it happened to start from. Two
+      independent parent layouts per allowed state/composition is the
+      minimum that separates the two. States that the existing
+      chemical-validity checks reject stay rejected: the policy never
+      forces an impossible swap state to reach a count.
+
+  ordered_surface_swaps:
+    carry_forward: true
+    rationale: >-
+      Ordered-termination swap variants are deterministic perturbations of
+      a unique crystallographic termination. They are carried forward
+      unchanged; where the existing validity check found no suitable Ni/Mo
+      pair, the variant stays absent.
+
+  stepped_surfaces:
+    layouts_per_stratum: 2
+    rationale: >-
+      Stepped surfaces currently have exactly one layout per
+      composition/state, so a step-site descriptor has no spread at all.
+      Two layouts is the minimum that gives one.
+
+  surface_vacancies:
+    carry_forward: true
+    rationale: >-
+      This policy revision specifies no replication dimension for surface
+      vacancies. They are carried forward at their v1 coverage rather than
+      silently expanded to match neighbouring categories.
+
+  catalytic_adsorption:
+    parent_layouts_per_stratum: 2
+    representatives_per_site_class: 2
+    fabricate_symmetry_equivalents: false
+    rationale: >-
+      An adsorption descriptor from a single parent layout and a single
+      representative per local site class confounds site chemistry with one
+      arbitrary local arrangement. Two independent parent layouts, and up to
+      two genuinely distinct representatives of each AVAILABLE local site
+      class, separate them. "Up to" is load-bearing: where only one
+      distinct representative of a class exists, a symmetry-equivalent
+      duplicate is never fabricated to reach the count.
+
+  oxygen_coverage:
+    parent_realizations_per_condition: 2
+    rationale: >-
+      Adsorbed O can reverse Mo segregation, so the clean/O-covered
+      comparison is only meaningful if both sides carry layout spread. Two
+      independent parent realizations per existing parent/coverage
+      condition.
+
+  explicit_water:
+    packings_per_parent_state: 3
+    rationale: >-
+      One solvent packing is one arbitrary configuration of a liquid. Three
+      deterministic independent packings per parent/state give a minimal
+      configurational spread under the EXISTING density, thickness and
+      minimum-distance policy. These remain explicit-water PRECURSOR
+      hypotheses -- they are not, and are never presented as, equilibrated
+      electrolyte structures.
+
+  volmer_endpoints:
+    pairs_per_parent: 2
+    endpoints_per_pair: 2
+    rationale: >-
+      A single water-dissociation site pair per parent gives one path and
+      no sense of site sensitivity. Two distinct valid pairs per selected
+      parent give two. Same-composition, same-cell, same-fixed-atoms and
+      atom-ordering compatibility between the initial and final endpoint
+      remain hard requirements, exactly as in v1.
+
+  neb:
+    propose_separately: true
+    automatic_per_volmer_pair: false
+    repropose_v1_not_converged: true
+    rationale: >-
+      An NEB is only meaningful between two RELAXED, compatible endpoints,
+      which is not knowable before the endpoint relaxations have run. NEB
+      follow-ups are therefore proposed as a separate, gated stage with an
+      upper-bound candidate count, never auto-required for every Volmer
+      pair. v1 NEBs that ran but did not converge stay distinguishable from
+      those that did, and are re-proposed rather than counted as coverage.
+
+# --- Invariants recorded in the emitted plan -------------------------------
+invariants:
+  experiment_table_read: false
+  her_performance_labels_used: false
+  eta_100_used: false
+  experiment_rankings_used: false
+  targets_optimized_against_performance: false
+  production_v1_modified: false
+  generates_structures: false
+  runs_uma: false
+  submits_slurm_jobs: false

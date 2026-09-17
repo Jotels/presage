@@ -31,6 +31,10 @@ This repository currently implements:
   water-dissociation pairs, oxygen coverages, explicit-water interface
   precursors, and a matching `presage ensemble ...-surface` CLI with its
   own independent audit.
+- A label-blind coverage audit of what the frozen production campaign
+  actually computed, and a deterministic v2 ensemble expansion planner
+  driven by a reviewable target-count policy, behind
+  `presage ensemble coverage-report` and `presage ensemble plan-v2`.
 - A frozen production calculation campaign: a deterministic workflow DAG
   over the bulk and surface hypotheses, a melt/quench MD workflow, a
   descriptor contract with explicit safety classes, a gated NEB follow-up,
@@ -374,6 +378,90 @@ requirements-hpc.txt` for the locked dependencies, then `pip install
 --no-deps -e .` for the `presage` command itself. W&B is a normal locked
 dependency, so the example profile's offline telemetry works in the
 documented environment with no manual extra install.
+
+## Ensemble coverage audit and v2 expansion planning
+
+`production_v1` is **frozen**. Nothing in this layer modifies it, its
+config, or the two source ensembles it was built from -- both commands
+only ever read.
+
+```bash
+uv run presage ensemble coverage-report \
+    --bulk-root data/ensembles/bulk \
+    --surface-root data/ensembles/surface \
+    --campaign-root data/campaigns/production_v1 \
+    --results-root <runtime>/production_v1/results
+
+uv run presage ensemble plan-v2 \
+    --results-root <runtime>/production_v1/results \
+    --policy configs/ensemble_v2_plan.yaml
+```
+
+`coverage-report` audits what v1 actually computed, stratum by stratum,
+and keeps three denominators rigorously distinct:
+
+- **source** -- the hypothesis exists in a frozen ensemble table;
+- **production-successful** -- every production node for it reached
+  `success`;
+- **descriptor-covered** -- at least one descriptor row with
+  `status="computed"` exists for it.
+
+"339 source surface hypotheses", "327 production-successful surface
+hypotheses" and "327 descriptor-covered surface hypotheses" are three
+different numbers about three different things, and every table carries
+its own denominator. Blocked (scientifically impossible), failed
+(execution raised), not-converged (ran, missed `fmax`), waiting (blocked
+upstream) and missing (no completion marker) branches are counted
+separately, never collapsed into one "failed" bucket -- and converged NEBs
+stay distinguishable from non-converged ones. It reports counts by nominal
+`x_Mo`, bulk family/lattice, surface family/facet/lattice-or-phase,
+segregation and adsorbate state, replicate index, adsorption site class,
+explicit-water state, dry and solvated Volmer pairs, plus composition x
+family and composition x facet matrices.
+
+`plan-v2` compares that coverage against the reviewed target policy in
+`configs/ensemble_v2_plan.yaml` and emits, for every stratum: existing
+source count, successful usable count, v2 target, deficit, rationale, and
+whether the deficit can be generated with the current code or needs a
+generator capability that **does not exist yet**. The scientific target
+counts live in that config, not in Python. The capability claims are the
+other way round -- they are code-side facts asserted against named symbols
+in `presage.ensemble.v2_plan.GENERATOR_CAPABILITIES`, so a config file
+cannot claim a replication dimension the generators do not support.
+
+Both commands write machine-readable JSON, compact CSV tables and a
+human-readable Markdown summary. Output is a pure function of the inputs:
+there is deliberately **no wall-clock timestamp** anywhere in it, so two
+runs over identical inputs are byte-identical and two reports diff down to
+only the science that changed. Reports default to a runtime
+`reports/` directory beside the results tree, and both commands refuse to
+write into `data/campaigns/`, `data/ensembles/` or `data/processed/`.
+
+### v2 planning is label-blind, and plans nothing it cannot build
+
+Every input table is read through an explicit column projection, so an
+outcome column added to any of them is not merely ignored -- it is never
+loaded. The curated experiment table is not opened at all. No HER
+performance outcome, `eta_100`, activity ranking or any other experimental
+target variable informs a single number, and no target count is optimized
+against observed performance. **The plan is a structural coverage policy,
+not a fitted model.**
+
+`plan-v2` **executes no calculation**: it generates no structure, loads no
+UMA checkpoint and submits no Slurm job. Where a target needs a generator
+that does not exist -- distortions from several SQS parents, segregation on
+several parent layouts, stepped-surface layouts, a second representative
+per local adsorption-site class, several solvent packings per parent
+state, a second Volmer site-pair per parent -- the plan says so explicitly
+and names the gap, rather than emitting a plan entry that cannot be
+materialized. NEB follow-ups are proposed separately with an upper-bound
+candidate count and never auto-required for every Volmer pair, because an
+NEB is only meaningful between two relaxed, compatible endpoints.
+
+Pure Mo (`x_Mo = 1.00`) remains an energy-reference endpoint only, and the
+policy config refuses to list it as a deposited-film candidate.
+
+See `docs/ensemble_v2_plan_contract.md` for the full contract.
 
 ## `catbot_legacy_data/` is read-only, local-only, and never committed
 

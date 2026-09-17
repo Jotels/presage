@@ -1,7 +1,8 @@
 """`presage ensemble ...` subcommands: generate-bulk, audit-bulk,
-summary-bulk, uma-smoke-bulk, and their PR4 surface/interface
-counterparts generate-surface, audit-surface, summary-surface,
-uma-smoke-surface.
+summary-bulk, uma-smoke-bulk, their PR4 surface/interface counterparts
+generate-surface, audit-surface, summary-surface, uma-smoke-surface, and
+the label-blind v1 coverage audit / v2 expansion planner coverage-report
+and plan-v2.
 
 Real UMA loading goes through `presage.uma.provider.get_provider`, imported
 into this module's namespace so tests can monkeypatch
@@ -21,11 +22,18 @@ import pandas as pd
 import typer
 
 from presage.calc.engine import run_calculation
-from presage.calc.io import write_calculation_outputs
+from presage.calc.io import assert_safe_output_root, write_calculation_outputs
 from presage.calc.spec import CalculationSpec
 from presage.config import load_config
 from presage.ensemble.audit import audit_bulk_ensemble
 from presage.ensemble.config import load_bulk_ensemble_config
+from presage.ensemble.coverage import (
+    CoverageReport,
+    TrackedOutputError,
+    assert_report_root_is_runtime,
+    build_coverage_report,
+    write_coverage_report,
+)
 from presage.ensemble.docs import write_bulk_ensemble_manifest_doc
 from presage.ensemble.generator import (
     BulkEnsembleExistsError,
@@ -46,6 +54,12 @@ from presage.ensemble.surface.generator import (
 )
 from presage.ensemble.surface.generator import manifest_path as surface_manifest_path
 from presage.ensemble.surface.smoke import select_surface_smoke_structures
+from presage.ensemble.v2_plan import (
+    build_v2_plan,
+    load_v2_plan_config,
+    resolve_default_v2_plan_config_path,
+    write_v2_plan,
+)
 from presage.errors import (
     CalculationAlreadyExistsError,
     DeviceUnavailableError,
@@ -674,3 +688,289 @@ def _default_bulk_config_path() -> Path:
     from presage.ensemble.config import resolve_default_bulk_config_path
 
     return resolve_default_bulk_config_path()
+
+
+# --- v1 coverage audit and v2 expansion planning ---------------------------
+#
+# Both commands are READ-ONLY with respect to production_v1, which is
+# frozen. Neither generates a structure, loads UMA, or submits a job.
+
+
+def _default_report_dir(results_root: Path, name: str) -> Path:
+    """Runtime reports live next to the runtime results, never inside the
+    source-controlled campaign or ensemble trees."""
+    return results_root.parent / "reports" / name
+
+
+def _coverage(
+    *,
+    bulk_root: Path,
+    surface_root: Path,
+    campaign_root: Path,
+    results_root: Path,
+    descriptors: Path | None,
+) -> tuple[CoverageReport, Path]:
+    descriptor_table = descriptors or (results_root / "descriptors" / "descriptors.csv")
+    report = build_coverage_report(
+        bulk_root=bulk_root,
+        surface_root=surface_root,
+        campaign_root=campaign_root,
+        results_root=results_root,
+        descriptor_table=descriptor_table,
+    )
+    return report, descriptor_table
+
+
+@ensemble_app.command("coverage-report")
+def coverage_report(
+    bulk_root: Annotated[
+        Path, typer.Option("--bulk-root", help="Frozen bulk ensemble root.")
+    ] = Path("data/ensembles/bulk"),
+    surface_root: Annotated[
+        Path, typer.Option("--surface-root", help="Frozen surface ensemble root.")
+    ] = Path("data/ensembles/surface"),
+    campaign_root: Annotated[
+        Path, typer.Option("--campaign-root", help="Frozen campaign plan root.")
+    ] = Path("data/campaigns/production_v1"),
+    results_root: Annotated[
+        Path, typer.Option("--results-root", help="Runtime production results tree.")
+    ] = Path("runtime/production_v1/results"),
+    descriptors: Annotated[
+        Path | None,
+        typer.Option(
+            "--descriptors",
+            help="Extracted descriptor table (default: <results-root>/descriptors).",
+        ),
+    ] = None,
+    output: Annotated[
+        Path | None,
+        typer.Option(
+            "--output",
+            help="Report directory (default: a runtime reports/ dir beside the "
+            "results tree).",
+        ),
+    ] = None,
+) -> None:
+    """Audit what production v1 actually computed, stratum by stratum.
+
+    Label-blind: the curated experiment table is never opened, and no HER
+    outcome, `eta_100` or ranking informs any number. production_v1 is
+    frozen and is only read.
+    """
+    for label, path in (
+        ("bulk ensemble", bulk_root / "structures.csv"),
+        ("surface ensemble", surface_root / "surface_structures.csv"),
+        ("campaign plan", campaign_root / "workflow_nodes.csv"),
+    ):
+        if not path.is_file():
+            raise _fail(f"{label} not found: {path}")
+    if not results_root.is_dir():
+        raise _fail(f"no results tree at {results_root}")
+
+    destination = output or _default_report_dir(results_root, "ensemble_coverage")
+    try:
+        assert_safe_output_root(destination)
+        assert_report_root_is_runtime(destination, repo_root=Path.cwd())
+    except (UnsafeOutputRootError, TrackedOutputError) as exc:
+        raise _fail(str(exc)) from exc
+
+    report, descriptor_table = _coverage(
+        bulk_root=bulk_root,
+        surface_root=surface_root,
+        campaign_root=campaign_root,
+        results_root=results_root,
+        descriptors=descriptors,
+    )
+    written = write_coverage_report(report, destination)
+
+    bulk_totals = report.totals["bulk"]
+    surface_totals = report.totals["surface"]
+    node_totals = report.totals["nodes"]
+    typer.echo("PRESAGE v1 ensemble coverage audit")
+    typer.echo("==================================")
+    typer.echo(f"results root:     {results_root}")
+    typer.echo(f"descriptor table: {descriptor_table}")
+    typer.echo("")
+    typer.echo("                     source  success  descriptor")
+    typer.echo(
+        f"  bulk               {bulk_totals['n_source_hypotheses']:>7}"
+        f"{bulk_totals['n_production_success']:>9}"
+        f"{bulk_totals['n_descriptor_covered']:>12}"
+    )
+    typer.echo(
+        f"  surface/interface  {surface_totals['n_source_hypotheses']:>7}"
+        f"{surface_totals['n_production_success']:>9}"
+        f"{surface_totals['n_descriptor_covered']:>12}"
+    )
+    typer.echo("")
+    typer.echo(f"nodes planned:    {node_totals['n_planned']}")
+    typer.echo(f"  blocked:        {node_totals['n_blocked']}")
+    typer.echo(f"  not converged:  {node_totals['n_not_converged']}")
+    typer.echo(f"  failed:         {node_totals['n_failed']}")
+    typer.echo(f"  waiting:        {node_totals['n_waiting']}")
+    typer.echo(f"  missing:        {node_totals['n_missing']}")
+    typer.echo("")
+    dry = report.totals["volmer_pairs"]["dry"]
+    solvated = report.totals["volmer_pairs"]["solvated"]
+    neb = report.totals["neb"]
+    typer.echo(f"dry Volmer pairs:       {dry['n_complete']}/{dry['n_pairs']} complete")
+    typer.echo(
+        f"solvated Volmer pairs:  {solvated['n_complete']}/{solvated['n_pairs']} "
+        "complete"
+    )
+    typer.echo(
+        f"NEB:                    {neb['n_total']} total, "
+        f"{neb['n_converged']} converged, {neb['n_not_converged']} not converged"
+    )
+    typer.echo("")
+    typer.echo(f"written ({len(written)} files):")
+    for path in written:
+        typer.echo(f"  {path}")
+    typer.echo(
+        "\nSource, production-successful and descriptor-covered are three "
+        "different denominators and are never interchangeable."
+    )
+
+
+@ensemble_app.command("plan-v2")
+def plan_v2(
+    bulk_root: Annotated[
+        Path, typer.Option("--bulk-root", help="Frozen bulk ensemble root.")
+    ] = Path("data/ensembles/bulk"),
+    surface_root: Annotated[
+        Path, typer.Option("--surface-root", help="Frozen surface ensemble root.")
+    ] = Path("data/ensembles/surface"),
+    campaign_root: Annotated[
+        Path, typer.Option("--campaign-root", help="Frozen campaign plan root.")
+    ] = Path("data/campaigns/production_v1"),
+    results_root: Annotated[
+        Path, typer.Option("--results-root", help="Runtime production results tree.")
+    ] = Path("runtime/production_v1/results"),
+    descriptors: Annotated[Path | None, typer.Option("--descriptors")] = None,
+    policy: Annotated[
+        Path | None,
+        typer.Option("--policy", help="v2 target policy YAML."),
+    ] = None,
+    bulk_config: Annotated[Path | None, typer.Option("--bulk-config")] = None,
+    surface_config: Annotated[Path | None, typer.Option("--surface-config")] = None,
+    output: Annotated[Path | None, typer.Option("--output")] = None,
+) -> None:
+    """Compare v1 coverage against the reviewed v2 target policy.
+
+    PLANNING ONLY. This command generates no structure, runs no UMA and
+    submits no Slurm job, and it never modifies production_v1. A target
+    that needs a generator capability which does not exist yet is reported
+    as exactly that, never as a plan entry that cannot be materialized.
+    """
+    for label, path in (
+        ("bulk ensemble", bulk_root / "structures.csv"),
+        ("surface ensemble", surface_root / "surface_structures.csv"),
+        ("campaign plan", campaign_root / "workflow_nodes.csv"),
+    ):
+        if not path.is_file():
+            raise _fail(f"{label} not found: {path}")
+    if not results_root.is_dir():
+        raise _fail(f"no results tree at {results_root}")
+
+    destination = output or _default_report_dir(results_root, "ensemble_v2_plan")
+    try:
+        assert_safe_output_root(destination)
+        assert_report_root_is_runtime(destination, repo_root=Path.cwd())
+    except (UnsafeOutputRootError, TrackedOutputError) as exc:
+        raise _fail(str(exc)) from exc
+
+    policy_path = policy or resolve_default_v2_plan_config_path()
+    plan_config = load_v2_plan_config(policy_path)
+    report, _ = _coverage(
+        bulk_root=bulk_root,
+        surface_root=surface_root,
+        campaign_root=campaign_root,
+        results_root=results_root,
+        descriptors=descriptors,
+    )
+    plan = build_v2_plan(
+        coverage=report,
+        policy=plan_config,
+        bulk_config=load_bulk_ensemble_config(
+            bulk_config or _default_bulk_config_path()
+        ),
+        surface_config=load_surface_ensemble_config(
+            surface_config or resolve_default_surface_config_path()
+        ),
+        policy_path=policy_path,
+    )
+    written = write_v2_plan(plan, destination)
+
+    totals = plan.projected_totals
+    structural = totals["structural_hypotheses"]
+    typer.echo("PRESAGE ensemble v2 expansion plan")
+    typer.echo("==================================")
+    typer.echo(f"policy:       {plan_config.policy_name} v{plan_config.policy_version}")
+    typer.echo(f"policy file:  {policy_path}")
+    typer.echo("")
+    typer.echo(
+        f"{'category':<22}{'source':>8}{'usable':>8}{'target':>8}"
+        f"{'deficit':>9}{'projected':>11}  new generator"
+    )
+    for category, bucket in totals["by_category"].items():
+        marker = (
+            f"{bucket['n_strata_needing_new_generator']}/{bucket['n_strata']} strata"
+            if bucket["n_strata_needing_new_generator"]
+            else "-"
+        )
+        typer.echo(
+            f"{category:<22}{bucket['n_source']:>8}{bucket['n_usable']:>8}"
+            f"{bucket['v2_target']:>8}{bucket['deficit']:>9}"
+            f"{bucket['projected_v2']:>11}  {marker}"
+        )
+    typer.echo("")
+    for group, bucket in totals["by_major_group"].items():
+        typer.echo(
+            f"{group:<22}{bucket['n_source']:>8}{bucket['n_usable']:>8}"
+            f"{bucket['v2_target']:>8}{bucket['deficit']:>9}"
+            f"{bucket['projected_v2']:>11}"
+        )
+    typer.echo("")
+    typer.echo(
+        f"projected total v2 structural hypotheses: {structural['v2_projected']} "
+        f"(v1 source {structural['v1_source']}, v1 usable "
+        f"{structural['v1_usable']}, deficit {structural['v2_deficit']})"
+    )
+    typer.echo(
+        f"  deposited-film candidates: "
+        f"{totals['deposited_film_candidate_projected_v2']}"
+    )
+    typer.echo(
+        f"  reference-only (x_Mo=1.00 pure Mo): {totals['reference_only_projected_v2']}"
+    )
+    typer.echo(
+        f"  deficit blocked on a generator that does not exist yet: "
+        f"{totals['projected_v2_blocked_on_new_generator_capability']}"
+    )
+    typer.echo("")
+    typer.echo("NEB follow-up (proposed separately, never automatic):")
+    typer.echo(
+        f"  v1: {plan.neb_followup['v1_total']} total, "
+        f"{plan.neb_followup['v1_converged']} converged, "
+        f"{plan.neb_followup['v1_not_converged']} not converged"
+    )
+    typer.echo(
+        f"  v2: {plan.neb_followup['v2_max_candidate_pairs']} upper-bound "
+        f"candidate pairs, {plan.neb_followup['v2_committed_nebs']} committed"
+    )
+    if plan.capability_gaps:
+        typer.echo("")
+        typer.echo("generator capabilities that do not exist yet:")
+        for cap in plan.capabilities:
+            if cap.supported_now:
+                continue
+            typer.echo(f"  {cap.capability_id}: {cap.gap}")
+    typer.echo("")
+    typer.echo(f"written ({len(written)} files):")
+    for path in written:
+        typer.echo(f"  {path}")
+    typer.echo(
+        "\nThis is a structural coverage policy, not a fitted model. No HER "
+        "outcome, eta_100 or experiment ranking informed it, production_v1 "
+        "was not modified, and nothing was generated, run or submitted."
+    )
