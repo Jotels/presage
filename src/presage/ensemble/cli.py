@@ -910,12 +910,14 @@ def plan_v2(
     typer.echo("")
     typer.echo(
         f"{'category':<22}{'source':>8}{'usable':>8}{'target':>8}"
-        f"{'deficit':>9}{'projected':>11}  new generator"
+        f"{'deficit':>9}{'projected':>11}  blocked on new generator code"
     )
     for category, bucket in totals["by_category"].items():
         marker = (
-            f"{bucket['n_strata_needing_new_generator']}/{bucket['n_strata']} strata"
-            if bucket["n_strata_needing_new_generator"]
+            f"{bucket['deficit_blocked_on_new_generator_capability']} blocked "
+            f"({bucket['n_strata_needing_new_generator']}/{bucket['n_strata']} "
+            "strata)"
+            if bucket["deficit_blocked_on_new_generator_capability"]
             else "-"
         )
         typer.echo(
@@ -944,7 +946,11 @@ def plan_v2(
         f"  reference-only (x_Mo=1.00 pure Mo): {totals['reference_only_projected_v2']}"
     )
     typer.echo(
-        f"  deficit blocked on a generator that does not exist yet: "
+        f"  deficit reachable with the current generators: "
+        f"{totals['projected_v2_deficit_reachable_with_current_code']}"
+    )
+    typer.echo(
+        f"  deficit truly blocked on a generator that does not exist yet: "
         f"{totals['projected_v2_blocked_on_new_generator_capability']}"
     )
     typer.echo("")

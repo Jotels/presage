@@ -15,9 +15,13 @@ from pathlib import Path
 import pandas as pd
 import pytest
 
+from presage.ensemble.coverage import HypothesisCoverage
 from presage.ensemble.v2_plan import (
     GENERATOR_CAPABILITIES,
     EnsembleV2PlanConfig,
+    _Context,
+    _oxygen_strata,
+    _volmer_strata,
     build_v2_plan,
     load_v2_plan_config,
     write_v2_plan,
@@ -47,6 +51,65 @@ def _plan(base, *, policy=None, **kwargs):
 
 def _by_stratum(plan):
     return {row.stratum: row for row in plan.strata}
+
+
+def _hypothesis(**overrides) -> HypothesisCoverage:
+    """One surface hypothesis, for the parent-multiplicity rule."""
+    fields: dict = {
+        "scope": "surface",
+        "structure_id": "s_endpoint",
+        "family": "adsorbate_state",
+        "subtype": "volmer_initial",
+        "lattice_family": "fcc",
+        "facet_label": "fcc(111)",
+        "x_Mo": 0.25,
+        "replicate": 0,
+        "site_class": "",
+        "parent_state": "bulk_like",
+        "parent_structure_id": "",
+        "state": "success",
+        "descriptor_covered": True,
+        "n_nodes": 1,
+    }
+    fields.update(overrides)
+    return HypothesisCoverage(**fields)
+
+
+def _endpoint(**overrides) -> HypothesisCoverage:
+    return _hypothesis(**overrides)
+
+
+def _oxygen(**overrides) -> HypothesisCoverage:
+    return _hypothesis(
+        **{
+            "structure_id": "s_oxy",
+            "family": "oxygen_covered",
+            "subtype": "O_low_coverage",
+            **overrides,
+        }
+    )
+
+
+def _rows(builder, base, members):
+    """Run one stratum builder over a hand-made stratum."""
+    base.mkdir(parents=True, exist_ok=True)
+    return builder(
+        _Context(
+            policy=plan_policy(),
+            bulk_config=synthetic_bulk_config(base),
+            surface_config=synthetic_surface_config(base),
+            bulk=[],
+            surface=members,
+        )
+    )
+
+
+def _volmer_rows(base, members):
+    return _rows(_volmer_strata, base, members)
+
+
+def _oxygen_rows(base, members):
+    return _rows(_oxygen_strata, base, members)
 
 
 def test_deficit_is_exactly_target_minus_usable(tmp_path):
@@ -143,23 +206,289 @@ def test_ordered_phases_are_not_multiplied_into_fake_independence(tmp_path):
     assert ordered_totals["projected_v2"] == 2
 
 
-def test_impossible_segregation_states_are_not_required_successes(tmp_path):
+def test_one_blocked_parent_layout_does_not_zero_a_segregation_stratum(tmp_path):
+    """A v1 block is a fact about ONE parent layout, not about the stratum.
+
+    v1 built segregation variants from a single relaxed production parent.
+    "No suitable Ni/Mo swap pair on THAT layout" says nothing about a
+    different independent layout at the same lattice/composition/state, so
+    the reviewed target stands and the deficit stays on the books.
+    """
     _, plan = _plan(tmp_path)
     rows = _by_stratum(plan)
+    layouts = plan_policy().targets.segregation.parent_layouts_per_stratum
 
     blocked = rows["segregation/fcc(111)/x0.2500/mo_rich_top"]
+    # The blocked realization itself remains unusable...
     assert blocked.n_source == 1
     assert blocked.n_usable == 0
-    assert blocked.v2_target == 0
-    assert blocked.deficit == 0
-    assert "BLOCKED" in blocked.notes
+    # ...but the stratum keeps the reviewed parent-layout target, and the
+    # deficit remains rather than being defined away.
+    assert blocked.v2_target == layouts
+    assert blocked.deficit == layouts
+    assert blocked.projected_v2 == layouts
+    # It is still an upper bound: every new layout goes through the same
+    # unchanged per-parent chemical-validity gate.
+    assert blocked.target_projection_basis == "upper_bound"
+    assert "parent-layout fact, not a global" in blocked.notes
+    assert "chemical-validity gate and may itself be rejected" in blocked.notes
 
     possible = rows["segregation/fcc(111)/x0.2500/ni_rich_top"]
     assert possible.n_usable == 1
-    assert possible.v2_target == (
-        plan_policy().targets.segregation.parent_layouts_per_stratum
-    )
+    assert possible.v2_target == layouts
     assert possible.deficit == possible.v2_target - 1
+
+    # Global impossibility comes from real constraints -- composition
+    # support, a phase with no recoverable coordinates -- never from
+    # extrapolating one failed parent layout.
+    assert rows["ordered/NiMo"].v2_target == 0
+    seg = [row for row in plan.strata if row.category == "segregation"]
+    assert [row for row in seg if row.v2_target == 0] == [
+        row
+        for row in seg
+        if row.lattice_or_phase == "ordered"
+        and row.v2_target == 0  # carried-forward ordered swaps only
+    ]
+
+
+def test_segregation_targets_follow_the_frozen_composition_support(tmp_path):
+    """Only the frozen support, never a v1 outcome, gates a stratum."""
+    _, plan = _plan(tmp_path)
+    surface = synthetic_surface_config(tmp_path)
+    layouts = plan_policy().targets.segregation.parent_layouts_per_stratum
+
+    planned = {
+        row.stratum
+        for row in plan.strata
+        if row.category == "segregation" and row.lattice_or_phase != "ordered"
+    }
+    expected = {
+        f"segregation/fcc(111)/x{x:.4f}/{state}"
+        for x in surface.disordered_fcc.x_Mo
+        if surface.disordered_fcc.segregation_min_x_Mo is None
+        or x >= surface.disordered_fcc.segregation_min_x_Mo
+        for state in surface.disordered_fcc.segregation_states
+    }
+    assert expected <= planned
+    for row in plan.strata:
+        if row.category == "segregation" and row.lattice_or_phase != "ordered":
+            assert row.v2_target == layouts, row.stratum
+
+
+def test_volmer_target_multiplies_parent_layouts_pairs_and_endpoints(tmp_path):
+    """A Volmer endpoint target carries all three factors, not just two.
+
+    v1 realized ONE pair on ONE parent layout. The policy asks for
+    independent catalytic parent layouts AND distinct site-pairs per
+    parent, so the projection is layouts x pairs x endpoints, not
+    v1-pairs x pairs x endpoints.
+    """
+    _, plan = _plan(tmp_path)
+    policy = plan_policy()
+    layouts = policy.targets.catalytic_adsorption.parent_layouts_per_stratum
+    pairs = policy.targets.volmer_endpoints.pairs_per_parent
+    endpoints = policy.targets.volmer_endpoints.endpoints_per_pair
+
+    row = _by_stratum(plan)["volmer/fcc(111)/x0.2500/bulk_like"]
+    assert row.n_source == endpoints  # one v1 pair
+    assert row.v2_target == layouts * pairs * endpoints == 8
+
+    # "When available" is load-bearing: this is an upper bound, and pair
+    # compatibility stays a hard gate.
+    assert row.target_projection_basis == "upper_bound"
+    assert "WHEN AVAILABLE" in row.notes
+    assert "atom-ordering" in row.notes
+
+    # Replicating the parent layout is reachable today; a second distinct
+    # pair on each parent is not.
+    assert row.current_code_ceiling == layouts * endpoints
+    assert row.deficit_reachable_with_current_code == layouts * endpoints - row.n_usable
+    assert row.deficit_blocked_on_new_generator_capability == (
+        row.deficit - row.deficit_reachable_with_current_code
+    )
+
+    # The NEB upper bound follows the corrected pair count automatically.
+    volmer = plan.projected_totals["by_category"]["volmer_endpoints"]
+    assert volmer["v2_target"] == row.v2_target
+    assert plan.neb_followup["v2_max_candidate_pairs"] == (
+        volmer["projected_v2"] // endpoints
+    )
+    assert plan.neb_followup["v2_committed_nebs"] == 0
+
+
+def test_ordered_and_pure_volmer_parents_are_not_multiplied(tmp_path):
+    """Parent replication is applied only where it is physically real."""
+    policy = plan_policy()
+    layouts = policy.targets.catalytic_adsorption.parent_layouts_per_stratum
+    pairs = policy.targets.volmer_endpoints.pairs_per_parent
+    endpoints = policy.targets.volmer_endpoints.endpoints_per_pair
+
+    def pair(**overrides):
+        return [
+            _endpoint(structure_id="s_i", subtype="volmer_initial", **overrides),
+            _endpoint(structure_id="s_f", subtype="volmer_final", **overrides),
+        ]
+
+    # A crystallographically unique ordered termination keeps ONE parent,
+    # but still gets the distinct-site-pair factor on that parent.
+    (ordered,) = _volmer_rows(
+        tmp_path / "ordered",
+        pair(
+            lattice_family="ordered",
+            facet_label="Ni4Mo(110)",
+            parent_state="native_termination",
+            x_Mo=0.20,
+        ),
+    )
+    assert ordered.v2_target == 1 * pairs * endpoints == 4
+    assert ordered.v2_target < layouts * pairs * endpoints
+    assert "(ordered)" in ordered.notes
+
+    # A pure-element slab has no substitutional freedom either.
+    (pure,) = _volmer_rows(tmp_path / "pure", pair(x_Mo=0.0))
+    assert pure.v2_target == 1 * pairs * endpoints
+
+    # A substitutionally disordered parent does get replicated.
+    (disordered,) = _volmer_rows(tmp_path / "disordered", pair(x_Mo=0.25))
+    assert disordered.v2_target == layouts * pairs * endpoints
+
+
+def test_ordered_and_pure_oxygen_parents_are_not_multiplied(tmp_path):
+    """An "independent parent realization" must be physically possible.
+
+    Two independent parent realizations per oxygen condition is
+    meaningful on a substitutionally disordered slab, where independent
+    layouts exist. A unique ordered Ni3Mo/Ni4Mo termination and a
+    pure-element slab have exactly one, so the factor is not applied and
+    no independent parent is fabricated to reach the count.
+    """
+    realizations = (
+        plan_policy().targets.oxygen_coverage.parent_realizations_per_condition
+    )
+
+    (ordered,) = _oxygen_rows(
+        tmp_path / "ordered",
+        [
+            _oxygen(
+                lattice_family="ordered",
+                facet_label="Ni4Mo(110)",
+                parent_state="native_termination",
+                x_Mo=0.20,
+            )
+        ],
+    )
+    assert ordered.v2_target == 1
+    assert ordered.v2_target < realizations
+    assert "(ordered)" in ordered.notes
+
+    (pure,) = _oxygen_rows(tmp_path / "pure", [_oxygen(x_Mo=1.0)])
+    assert pure.v2_target == 1
+    assert "(pure)" in pure.notes
+
+    (disordered,) = _oxygen_rows(tmp_path / "disordered", [_oxygen(x_Mo=0.25)])
+    assert disordered.v2_target == realizations
+    assert "(disordered)" in disordered.notes
+
+    # And in the full plan, the disordered synthetic condition is still
+    # replicated -- the rule narrows nothing that is physically real.
+    _, plan = _plan(tmp_path / "plan")
+    row = _by_stratum(plan)["oxygen/fcc(111)/x0.2500/bulk_like/O_low_coverage"]
+    assert row.n_source == 1
+    assert row.v2_target == realizations
+    # Oxygen parent realizations are config-only reachable, so nothing
+    # here is ever reported as blocked on new generator code.
+    assert row.deficit_blocked_on_new_generator_capability == 0
+
+
+def test_adsorption_deficit_splits_into_reachable_now_and_truly_blocked(tmp_path):
+    """Mixed capability: only the site-representative factor is blocked.
+
+    With N v1 site classes and a target of 2 parent layouts x 2
+    representatives per class, the 3N deficit is not all blocked: the
+    first N comes from parent-layout replication, which current config
+    and generator behaviour already support.
+    """
+    _, plan = _plan(tmp_path)
+    policy = plan_policy()
+    layouts = policy.targets.catalytic_adsorption.parent_layouts_per_stratum
+    reps = policy.targets.catalytic_adsorption.representatives_per_site_class
+
+    row = _by_stratum(plan)["adsorbate/fcc(111)/x0.2500/bulk_like/H"]
+    n_classes = row.n_source
+    assert (n_classes, row.n_usable) == (2, 2)
+    assert row.v2_target == n_classes * layouts * reps
+    assert row.deficit == n_classes * layouts * reps - n_classes  # 3N
+
+    # Current code: both parent layouts, one representative per class.
+    assert row.current_code_ceiling == n_classes * layouts
+    assert row.deficit_reachable_with_current_code == n_classes  # N
+    assert (
+        row.deficit_blocked_on_new_generator_capability
+        == n_classes * (reps - 1) * layouts
+    )  # 2N
+    assert (
+        row.deficit_reachable_with_current_code
+        + row.deficit_blocked_on_new_generator_capability
+        == row.deficit
+    )
+    assert row.capability_id == "surface_site_class_representatives"
+    assert row.requires_new_generator_capability is True
+
+
+def test_adsorption_projection_is_a_known_class_baseline_not_an_upper_bound(tmp_path):
+    """The epistemic status of the adsorbate projection is stated honestly."""
+    _, plan = _plan(tmp_path)
+    adsorbates = [row for row in plan.strata if row.category == "adsorbates"]
+    assert adsorbates
+    for row in adsorbates:
+        assert row.target_projection_basis == "v1_known_class_baseline", row.stratum
+        assert "NOT a mathematical upper bound" in row.notes
+        assert "may expose valid local site classes absent" in row.notes
+
+    # Still deterministic: one projected count, characterized, not guessed.
+    _, again = _plan(tmp_path / "again")
+    assert [row.v2_target for row in again.strata if row.category == "adsorbates"] == [
+        row.v2_target for row in adsorbates
+    ]
+
+
+def test_blocked_total_is_the_sum_of_true_blocked_remainders(tmp_path):
+    """The global figure counts unbuildable work, not whole strata."""
+    _, plan = _plan(tmp_path)
+    totals = plan.projected_totals
+
+    blocked = totals["projected_v2_blocked_on_new_generator_capability"]
+    reachable = totals["projected_v2_deficit_reachable_with_current_code"]
+    assert blocked == sum(
+        row.deficit_blocked_on_new_generator_capability for row in plan.strata
+    )
+    assert reachable == sum(
+        row.deficit_reachable_with_current_code for row in plan.strata
+    )
+    assert blocked + reachable == totals["structural_hypotheses"]["v2_deficit"]
+
+    # It is strictly smaller than the old "whole deficit of every stratum
+    # that needs new code for anything" figure, because of the mixed ones.
+    whole_deficits = sum(
+        row.deficit for row in plan.strata if row.requires_new_generator_capability
+    )
+    assert 0 < blocked < whole_deficits
+
+    for row in plan.strata:
+        assert row.current_code_ceiling <= row.v2_target, row.stratum
+        assert (
+            row.deficit_reachable_with_current_code
+            + row.deficit_blocked_on_new_generator_capability
+            == row.deficit
+        ), row.stratum
+        if row.target_fully_reachable_with_current_code:
+            assert row.deficit_blocked_on_new_generator_capability == 0, row.stratum
+
+    # Config-only categories are never reported as blocked at all.
+    for category in ("sqs", "melt_quench", "clean_surfaces", "oxygen_covered"):
+        bucket = totals["by_category"][category]
+        assert bucket["deficit_blocked_on_new_generator_capability"] == 0
+        assert bucket["deficit_reachable_with_current_code"] == bucket["deficit"]
 
 
 def test_capability_claims_are_honest_about_missing_generators(tmp_path):
@@ -178,19 +507,22 @@ def test_capability_claims_are_honest_about_missing_generators(tmp_path):
     } <= unsupported
 
     for row in plan.strata:
-        assert row.can_generate_with_current_code != (
+        assert row.target_fully_reachable_with_current_code != (
             row.requires_new_generator_capability
         )
         if row.requires_new_generator_capability:
             assert row.capability_gap, row.stratum
             assert row.capability_id in unsupported
+            assert row.current_code_ceiling < row.v2_target, row.stratum
         else:
             assert row.capability_gap == ""
+            assert row.current_code_ceiling == row.v2_target, row.stratum
 
-    # The blocked-on-new-code figure is a real subtotal, not a label.
+    # The blocked-on-new-code figure is a real subtotal, not a label: it
+    # sums the per-stratum remainders the current generators cannot build.
     blocked = plan.projected_totals["projected_v2_blocked_on_new_generator_capability"]
     assert blocked == sum(
-        row.deficit for row in plan.strata if row.requires_new_generator_capability
+        row.deficit_blocked_on_new_generator_capability for row in plan.strata
     )
     assert blocked > 0
     assert plan.capability_gaps
@@ -372,8 +704,12 @@ def test_written_plan_covers_json_csv_and_markdown(tmp_path):
         "v2_target",
         "deficit",
         "rationale",
-        "can_generate_with_current_code",
+        "current_code_ceiling",
+        "deficit_reachable_with_current_code",
+        "deficit_blocked_on_new_generator_capability",
+        "target_fully_reachable_with_current_code",
         "requires_new_generator_capability",
+        "target_projection_basis",
     ):
         assert column in strata.columns
     assert strata["rationale"].notna().all()

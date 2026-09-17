@@ -539,6 +539,24 @@ CATEGORY_GROUPS: dict[str, MajorGroup] = {
 }
 
 
+TargetProjectionBasis = Literal[
+    # A firm count: the policy factor times a structural enumeration that
+    # is already known (a composition grid, a unique phase, a frozen mode
+    # set). Nothing about generation can make it larger or smaller.
+    "exact",
+    # An upper bound: every planned realization is still put through a hard
+    # validity gate (segregation chemistry, Volmer pair compatibility), so
+    # generation may yield fewer.
+    "upper_bound",
+    # A baseline built from the local site classes v1 happened to realize.
+    # It is NOT a mathematical upper bound: a parent layout that has not
+    # been generated yet may expose site classes absent from the v1 parent,
+    # which would push the eventual count above this number, while the
+    # "no fabricated symmetry equivalents" rule may push it below.
+    "v1_known_class_baseline",
+]
+
+
 class PlanStratum(BaseModel):
     """One reviewable row of the v2 plan.
 
@@ -568,12 +586,23 @@ class PlanStratum(BaseModel):
     surplus: int
     projected_v2: int
 
+    # Capability accounting. `current_code_ceiling` is how much of
+    # `v2_target` the CURRENT generators could actually materialize, so the
+    # deficit splits into a part that is reachable today (config or
+    # existing generator behaviour) and a part that genuinely waits on a
+    # capability that does not exist yet. Only the latter is ever reported
+    # as blocked: a stratum that needs new code for ONE factor of its
+    # target does not make the whole target unbuildable.
+    current_code_ceiling: int
+    deficit_reachable_with_current_code: int
+    deficit_blocked_on_new_generator_capability: int
+
     rationale: str
     capability_id: str
-    can_generate_with_current_code: bool
+    target_fully_reachable_with_current_code: bool
     requires_new_generator_capability: bool
     capability_gap: str = ""
-    target_is_upper_bound: bool = False
+    target_projection_basis: TargetProjectionBasis = "exact"
     notes: str = ""
 
 
@@ -603,17 +632,32 @@ def _stratum(
     target: int,
     rationale: str,
     capability_id: str,
+    current_code_ceiling: int | None = None,
     lattice_or_phase: str = "none",
     facet: str = "none",
     x_Mo: float | None = None,
     state: str = "none",
     deposited_film_candidate: bool = False,
     reference_only: bool = False,
-    target_is_upper_bound: bool = False,
+    target_projection_basis: TargetProjectionBasis = "exact",
     notes: str = "",
 ) -> PlanStratum:
     usable = sum(1 for m in members if m.state == "success")
     cap = capability(capability_id)
+    if current_code_ceiling is None:
+        if not cap.supported_now:
+            raise ValueError(
+                f"{stratum}: capability {capability_id!r} does not exist yet, "
+                "so this stratum must state how much of its target the "
+                "current generators can still materialize "
+                "(current_code_ceiling); assuming zero would over-report "
+                "blocked work"
+            )
+        ceiling = target
+    else:
+        ceiling = max(0, min(current_code_ceiling, target))
+    deficit = max(0, target - usable)
+    reachable = min(deficit, max(0, ceiling - usable))
     return PlanStratum(
         category=category,
         major_group=CATEGORY_GROUPS[category],
@@ -628,21 +672,51 @@ def _stratum(
         n_usable=usable,
         n_descriptor_covered=sum(1 for m in members if m.descriptor_covered),
         v2_target=target,
-        deficit=max(0, target - usable),
+        deficit=deficit,
         surplus=max(0, usable - target),
         projected_v2=max(target, usable),
+        current_code_ceiling=ceiling,
+        deficit_reachable_with_current_code=reachable,
+        deficit_blocked_on_new_generator_capability=deficit - reachable,
         rationale=rationale,
         capability_id=capability_id,
-        can_generate_with_current_code=cap.supported_now,
-        requires_new_generator_capability=not cap.supported_now,
-        capability_gap=cap.gap if not cap.supported_now else "",
-        target_is_upper_bound=target_is_upper_bound,
+        target_fully_reachable_with_current_code=ceiling >= target,
+        requires_new_generator_capability=ceiling < target,
+        capability_gap=cap.gap if ceiling < target else "",
+        target_projection_basis=target_projection_basis,
         notes=notes,
     )
 
 
 def _facet(lattice: str, miller: list[int]) -> str:
     return f"{lattice}({''.join(str(i) for i in miller)})"
+
+
+ParentLayoutBasis = Literal["disordered", "ordered", "pure"]
+
+
+def _parent_layout_multiplicity(
+    members: list[HypothesisCoverage], policy_layouts: int
+) -> tuple[int, ParentLayoutBasis]:
+    """How many INDEPENDENT parent layouts this stratum can physically have.
+
+    Parent replication only means anything where the parent surface has
+    substitutional freedom. A crystallographically unique ordered
+    termination, or a pure-element slab, has exactly one layout, so a
+    second "independent" copy of it would be an exact duplicate rather
+    than coverage and the policy factor is deliberately not applied there.
+    Where v1 already realized more distinct parents than the policy asks
+    for, the realized count wins so the plan never asks for a regression.
+    """
+    if not members:
+        return policy_layouts, "disordered"
+    realized = len({(m.parent_structure_id, m.replicate) for m in members})
+    if members[0].lattice_family == "ordered":
+        return max(1, realized), "ordered"
+    x = members[0].x_Mo
+    if x is not None and canonical_x(x) in {canonical_x(0.0), canonical_x(1.0)}:
+        return 1, "pure"
+    return max(policy_layouts, realized), "disordered"
 
 
 def _group(
@@ -779,6 +853,10 @@ def _bulk_distortion_strata(context: _Context) -> list[PlanStratum]:
                     target=(
                         target.sqs_parent_realizations_per_lattice_composition * n_modes
                     ),
+                    # The frozen modes are all applicable today, but only
+                    # to the single indexed SQS parent, so exactly one
+                    # parent's worth of the target is reachable now.
+                    current_code_ceiling=n_modes,
                     rationale=target.rationale,
                     capability_id="bulk_distortion_parent_replicates",
                     lattice_or_phase=lattice,
@@ -992,7 +1070,15 @@ def _segregation_strata(context: _Context) -> list[PlanStratum]:
                     and h.x_Mo == x
                     and h.subtype == state
                 ]
-                impossible = bool(members) and all(
+                # A blocked v1 realization is a fact about ONE parent
+                # layout -- the single relaxed production parent offered no
+                # suitable Ni/Mo swap pair -- not about the
+                # composition/state, which the frozen segregation support
+                # still allows. It is counted as 0 usable, its deficit
+                # stands, and the target is left alone. Zeroing the whole
+                # stratum here would extrapolate one layout's failure into
+                # a global impossibility claim the evidence does not carry.
+                blocked_v1 = bool(members) and all(
                     m.state == "blocked" for m in members
                 )
                 rows.append(
@@ -1000,7 +1086,13 @@ def _segregation_strata(context: _Context) -> list[PlanStratum]:
                         category="segregation",
                         stratum=f"segregation/{facet}/x{x:.4f}/{state}",
                         members=members,
-                        target=0 if impossible else target.parent_layouts_per_stratum,
+                        target=target.parent_layouts_per_stratum,
+                        # Today the generator can only build segregation
+                        # variants from parents[0]; where that one parent
+                        # was rejected by the validity gate it will be
+                        # rejected again, so nothing of this target is
+                        # reachable without the multi-parent capability.
+                        current_code_ceiling=0 if blocked_v1 else 1,
                         rationale=target.rationale,
                         capability_id="surface_segregation_parent_layouts",
                         lattice_or_phase=lattice,
@@ -1009,13 +1101,26 @@ def _segregation_strata(context: _Context) -> list[PlanStratum]:
                         state=state,
                         deposited_film_candidate=context.is_deposited(x),
                         reference_only=context.is_reference_only(x),
+                        target_projection_basis="upper_bound",
                         notes=(
-                            "v1 materialization was BLOCKED as chemically "
-                            "impossible at this composition/state; the policy "
-                            "does not force impossible swap states, so the "
-                            "target is 0"
-                            if impossible
-                            else ""
+                            (
+                                "v1 materialization was BLOCKED: no suitable "
+                                "Ni/Mo swap pair existed on THAT relaxed "
+                                "production parent layout. That is a "
+                                "parent-layout fact, not a global "
+                                "impossibility: the frozen segregation "
+                                "composition support still allows this "
+                                "composition/state, so the reviewed target "
+                                "stands, the blocked realization counts as 0 "
+                                "usable and the deficit remains. "
+                                if blocked_v1
+                                else ""
+                            )
+                            + "upper bound: every planned parent layout is put "
+                            "through the SAME unchanged per-parent "
+                            "chemical-validity gate and may itself be "
+                            "rejected; no unchanged structure is ever emitted "
+                            "under a segregation label to reach the count"
                         ),
                     )
                 )
@@ -1060,6 +1165,10 @@ def _stepped_strata(context: _Context) -> list[PlanStratum]:
                     stratum=f"stepped/{facet}/x{x:.4f}/{state}",
                     members=members,
                     target=target.layouts_per_stratum,
+                    # The stepped builder emits exactly one layout per
+                    # stratum today; that one is reachable now, the rest
+                    # waits on the layout index.
+                    current_code_ceiling=1,
                     rationale=target.rationale,
                     capability_id="surface_stepped_layouts",
                     lattice_or_phase=context.surface_config.stepped.lattice_family,
@@ -1108,10 +1217,13 @@ def _fmt(x_Mo: float | None) -> str:
 def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
     """Adsorbate states, grouped by parent surface and adsorbate.
 
-    The target is an UPPER BOUND by construction: the number of distinct
-    local site classes available on a parent layout that has not been
-    generated yet cannot be known without generating it. That is recorded
-    on every row rather than presented as a firm count.
+    The target is a KNOWN-SITE-CLASS PLANNING PROJECTION, deliberately not
+    called an upper bound: it is built from the local site classes the v1
+    parent happened to expose, and an independent parent layout that has
+    not been generated yet may expose classes that parent did not have, so
+    the eventual count can come out ABOVE this number as well as below it.
+    The planner still needs one deterministic pre-generation figure; this
+    is it, with its epistemic status recorded on every row.
     """
     target = context.policy.targets.catalytic_adsorption
     volmer_subtypes = {"volmer_initial", "volmer_final"}
@@ -1120,9 +1232,6 @@ def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
         for h in context.surface
         if h.family == "adsorbate_state" and h.subtype not in volmer_subtypes
     ]
-    multiplier = (
-        target.parent_layouts_per_stratum * target.representatives_per_site_class
-    )
     rows: list[PlanStratum] = []
     for (facet, x, parent_state, adsorbate), members in sorted(
         _group(
@@ -1136,13 +1245,26 @@ def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
         ).items(),
         key=lambda item: str(item[0]),
     ):
+        classes = {m.site_class for m in members if m.site_class}
+        n_classes = len(classes) or len(members)
+        layouts, layout_basis = _parent_layout_multiplicity(
+            members, target.parent_layouts_per_stratum
+        )
         rows.append(
             _stratum(
                 category="adsorbates",
                 lattice_or_phase=members[0].lattice_family,
                 stratum=f"adsorbate/{facet}/x{_fmt(x)}/{parent_state}/{adsorbate}",
                 members=members,
-                target=len(members) * multiplier,
+                target=(n_classes * layouts * target.representatives_per_site_class),
+                # MIXED capability. Replicating the parent layout is
+                # reachable today (surface_adsorption_parent_layouts, and
+                # for an ordered or pure parent there is nothing to
+                # replicate); only the second representative of each site
+                # class needs the catalog capability that does not exist
+                # yet. Reporting the whole deficit as blocked would be
+                # wrong by exactly the parent-layout factor.
+                current_code_ceiling=n_classes * layouts,
                 rationale=target.rationale,
                 capability_id="surface_site_class_representatives",
                 facet=facet,
@@ -1150,13 +1272,20 @@ def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
                 state=f"{parent_state}/{adsorbate}",
                 deposited_film_candidate=context.is_deposited(x),
                 reference_only=context.is_reference_only(x),
-                target_is_upper_bound=True,
+                target_projection_basis="v1_known_class_baseline",
                 notes=(
-                    f"upper bound: v1 realized site classes x "
-                    f"{target.parent_layouts_per_stratum} parent layouts x "
+                    f"v1-known-class baseline: {n_classes} local site "
+                    f"class(es) realized on the v1 parent x {layouts} parent "
+                    f"layout(s) ({layout_basis}) x "
                     f"{target.representatives_per_site_class} representatives "
-                    "per class; the parent-layout factor is reachable today "
-                    "(surface_adsorption_parent_layouts), the per-class "
+                    "per class. NOT a mathematical upper bound: a newly "
+                    "generated parent layout may expose valid local site "
+                    "classes absent from the v1 parent, which would raise the "
+                    "eventual count; equally, where only one distinct "
+                    "representative of a class exists no symmetry-equivalent "
+                    "duplicate is fabricated to reach the count. The "
+                    "parent-layout factor is reachable today "
+                    "(surface_adsorption_parent_layouts); the per-class "
                     "representative factor is not"
                 ),
             )
@@ -1175,19 +1304,32 @@ def _oxygen_strata(context: _Context) -> list[PlanStratum]:
         ).items(),
         key=lambda item: str(item[0]),
     ):
+        # "Independent parent realizations" only exist where the parent
+        # has substitutional freedom. A unique ordered termination or a
+        # pure-element slab has exactly one, and a second copy of it would
+        # be a duplicate, not an independent realization.
+        realizations, realization_basis = _parent_layout_multiplicity(
+            members, target.parent_realizations_per_condition
+        )
         rows.append(
             _stratum(
                 category="oxygen_covered",
                 lattice_or_phase=members[0].lattice_family,
                 stratum=f"oxygen/{facet}/x{_fmt(x)}/{parent_state}/{subtype}",
                 members=members,
-                target=len(members) * target.parent_realizations_per_condition,
+                target=len(members) * realizations,
                 rationale=target.rationale,
                 capability_id="surface_oxygen_parent_realizations",
                 facet=facet,
                 x_Mo=x,
                 state=f"{parent_state}/{subtype}",
                 deposited_film_candidate=context.is_deposited(x),
+                reference_only=context.is_reference_only(x),
+                notes=(
+                    f"{len(members)} v1 coverage condition(s) x "
+                    f"{realizations} independent parent realization(s) "
+                    f"({realization_basis})"
+                ),
             )
         )
     return rows
@@ -1211,6 +1353,10 @@ def _explicit_water_strata(context: _Context) -> list[PlanStratum]:
                 stratum=f"water/{facet}/x{_fmt(x)}/{parent_state}/{subtype}",
                 members=members,
                 target=len(members) * target.packings_per_parent_state,
+                # One deterministic solvent seed per parent/state is
+                # reachable now -- exactly what v1 built; the further
+                # packings wait on the packing index.
+                current_code_ceiling=len(members),
                 rationale=target.rationale,
                 capability_id="surface_explicit_water_seeds",
                 facet=facet,
@@ -1228,6 +1374,7 @@ def _explicit_water_strata(context: _Context) -> list[PlanStratum]:
 
 def _volmer_strata(context: _Context) -> list[PlanStratum]:
     target = context.policy.targets.volmer_endpoints
+    ads_target = context.policy.targets.catalytic_adsorption
     endpoints = [
         h
         for h in context.surface
@@ -1239,26 +1386,42 @@ def _volmer_strata(context: _Context) -> list[PlanStratum]:
         _group(endpoints, lambda h: (h.facet_label, h.x_Mo, h.parent_state)).items(),
         key=lambda item: str(item[0]),
     ):
-        n_pairs_v1 = len(members) // target.endpoints_per_pair
+        # Volmer endpoints live on the catalytic parent surfaces, so the
+        # parent-layout factor is the catalytic one. It is applied only
+        # where parent replication is physically meaningful: a unique
+        # ordered termination and a pure-element slab keep one layout, and
+        # are never multiplied into fake independent parents.
+        layouts, layout_basis = _parent_layout_multiplicity(
+            members, ads_target.parent_layouts_per_stratum
+        )
         rows.append(
             _stratum(
                 category="volmer_endpoints",
                 lattice_or_phase=members[0].lattice_family,
                 stratum=f"volmer/{facet}/x{_fmt(x)}/{parent_state}",
                 members=members,
-                target=(
-                    n_pairs_v1 * target.pairs_per_parent * target.endpoints_per_pair
-                ),
+                target=layouts * target.pairs_per_parent * target.endpoints_per_pair,
+                # One pair per parent is all today's pair selection
+                # returns; the parent-layout factor itself is already
+                # reachable (surface_adsorption_parent_layouts).
+                current_code_ceiling=layouts * target.endpoints_per_pair,
                 rationale=target.rationale,
                 capability_id="surface_volmer_pairs_per_parent",
                 facet=facet,
                 x_Mo=x,
                 state=f"{parent_state}/dry_volmer",
                 deposited_film_candidate=context.is_deposited(x),
+                reference_only=context.is_reference_only(x),
+                target_projection_basis="upper_bound",
                 notes=(
-                    "a pair is only usable when BOTH endpoints relax "
-                    "successfully; same-composition, same-cell, same-fixed-atoms "
-                    "and atom-ordering compatibility remain hard requirements"
+                    f"{layouts} parent layout(s) ({layout_basis}) x "
+                    f"{target.pairs_per_parent} distinct site-pairs per parent "
+                    f"WHEN AVAILABLE x {target.endpoints_per_pair} endpoints "
+                    "per pair; an upper bound, since generation may yield "
+                    "fewer distinct valid pairs. A pair is only usable when "
+                    "BOTH endpoints relax successfully; same-composition, "
+                    "same-cell, same-fixed-atoms and atom-ordering "
+                    "compatibility remain hard requirements"
                 ),
             )
         )
@@ -1278,6 +1441,9 @@ def _projected_totals(strata: list[PlanStratum]) -> dict[str, Any]:
                 "n_usable": 0,
                 "v2_target": 0,
                 "deficit": 0,
+                "deficit_reachable_with_current_code": 0,
+                "deficit_blocked_on_new_generator_capability": 0,
+                "current_code_ceiling": 0,
                 "projected_v2": 0,
                 "n_strata": 0,
                 "n_strata_needing_new_generator": 0,
@@ -1287,6 +1453,13 @@ def _projected_totals(strata: list[PlanStratum]) -> dict[str, Any]:
         bucket["n_usable"] += row.n_usable
         bucket["v2_target"] += row.v2_target
         bucket["deficit"] += row.deficit
+        bucket["deficit_reachable_with_current_code"] += (
+            row.deficit_reachable_with_current_code
+        )
+        bucket["deficit_blocked_on_new_generator_capability"] += (
+            row.deficit_blocked_on_new_generator_capability
+        )
+        bucket["current_code_ceiling"] += row.current_code_ceiling
         bucket["projected_v2"] += row.projected_v2
         bucket["n_strata"] += 1
         bucket["n_strata_needing_new_generator"] += int(
@@ -1303,10 +1476,20 @@ def _projected_totals(strata: list[PlanStratum]) -> dict[str, Any]:
                 "n_usable": 0,
                 "v2_target": 0,
                 "deficit": 0,
+                "deficit_reachable_with_current_code": 0,
+                "deficit_blocked_on_new_generator_capability": 0,
                 "projected_v2": 0,
             },
         )
-        for field in ("n_source", "n_usable", "v2_target", "deficit", "projected_v2"):
+        for field in (
+            "n_source",
+            "n_usable",
+            "v2_target",
+            "deficit",
+            "deficit_reachable_with_current_code",
+            "deficit_blocked_on_new_generator_capability",
+            "projected_v2",
+        ):
             target_bucket[field] += bucket[field]
 
     deposited = [row for row in strata if row.deposited_film_candidate]
@@ -1325,8 +1508,15 @@ def _projected_totals(strata: list[PlanStratum]) -> dict[str, Any]:
             row.projected_v2 for row in deposited
         ),
         "reference_only_projected_v2": sum(row.projected_v2 for row in reference_only),
+        # The SUM OF THE TRUE BLOCKED REMAINDERS, not the total deficit of
+        # every stratum that happens to need new code for part of its
+        # target: a stratum whose parent-layout factor is reachable today
+        # contributes only its unsupported remainder here.
+        "projected_v2_deficit_reachable_with_current_code": sum(
+            row.deficit_reachable_with_current_code for row in strata
+        ),
         "projected_v2_blocked_on_new_generator_capability": sum(
-            row.deficit for row in strata if row.requires_new_generator_capability
+            row.deficit_blocked_on_new_generator_capability for row in strata
         ),
     }
 
@@ -1490,25 +1680,32 @@ def render_v2_plan_markdown(plan: EnsembleV2Plan) -> str:
         "## Projected v2 structural hypotheses",
         "",
         "| category | group | v1 source | v1 usable | v2 target | deficit "
-        "| projected v2 | strata needing new generator |",
-        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        "| deficit reachable now | deficit blocked on new code "
+        "| projected v2 | strata not fully reachable now |",
+        "| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for category, bucket in totals["by_category"].items():
         lines.append(
             f"| {category} | {CATEGORY_GROUPS[category]} | {bucket['n_source']} "
             f"| {bucket['n_usable']} | {bucket['v2_target']} "
-            f"| {bucket['deficit']} | {bucket['projected_v2']} "
+            f"| {bucket['deficit']} "
+            f"| {bucket['deficit_reachable_with_current_code']} "
+            f"| {bucket['deficit_blocked_on_new_generator_capability']} "
+            f"| {bucket['projected_v2']} "
             f"| {bucket['n_strata_needing_new_generator']} |"
         )
     lines += [
         "",
-        "| major group | v1 source | v1 usable | v2 target | deficit | projected v2 |",
-        "| --- | ---: | ---: | ---: | ---: | ---: |",
+        "| major group | v1 source | v1 usable | v2 target | deficit "
+        "| deficit reachable now | deficit blocked on new code | projected v2 |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |",
     ]
     for group, bucket in totals["by_major_group"].items():
         lines.append(
             f"| {group} | {bucket['n_source']} | {bucket['n_usable']} "
             f"| {bucket['v2_target']} | {bucket['deficit']} "
+            f"| {bucket['deficit_reachable_with_current_code']} "
+            f"| {bucket['deficit_blocked_on_new_generator_capability']} "
             f"| {bucket['projected_v2']} |"
         )
     lines += [
@@ -1524,8 +1721,15 @@ def render_v2_plan_markdown(plan: EnsembleV2Plan) -> str:
         f"{totals['reference_only_projected_v2']} are reference-only "
         "(pure Mo, x_Mo = 1.00, is never a deposited-film candidate).",
         "",
-        f"{totals['projected_v2_blocked_on_new_generator_capability']} of the "
-        "deficit cannot be generated with the current code.",
+        f"Of the {structural['v2_deficit']} deficit, "
+        f"{totals['projected_v2_deficit_reachable_with_current_code']} is "
+        "reachable with the current generators (config or existing generator "
+        "behaviour) and "
+        f"{totals['projected_v2_blocked_on_new_generator_capability']} "
+        "genuinely cannot be generated until a new generator capability "
+        "exists. That second figure is the sum of the per-stratum blocked "
+        "REMAINDERS, not the whole deficit of every stratum that needs new "
+        "code for part of its target.",
         "",
         "## NEB follow-up (proposed separately, never automatic)",
         "",
@@ -1555,24 +1759,48 @@ def render_v2_plan_markdown(plan: EnsembleV2Plan) -> str:
             "",
         ]
     lines += [
-        "## Strata requiring a generator that does not exist yet",
+        "## Strata with work blocked on a generator that does not exist yet",
         "",
-        "| stratum | v1 usable | v2 target | deficit | capability |",
-        "| --- | ---: | ---: | ---: | --- |",
+        "Only the blocked REMAINDER is listed as blocked: where part of a "
+        "target is reachable with the current generators, that part appears "
+        "under `reachable now`.",
+        "",
+        "| stratum | v1 usable | v2 target | current-code ceiling "
+        "| reachable now | blocked | capability |",
+        "| --- | ---: | ---: | ---: | ---: | ---: | --- |",
     ]
     blocked = [
         row
         for row in plan.strata
-        if row.requires_new_generator_capability and row.deficit > 0
+        if row.deficit_blocked_on_new_generator_capability > 0
     ]
     for row in blocked:
         lines.append(
             f"| {row.stratum} | {row.n_usable} | {row.v2_target} "
-            f"| {row.deficit} | `{row.capability_id}` |"
+            f"| {row.current_code_ceiling} "
+            f"| {row.deficit_reachable_with_current_code} "
+            f"| {row.deficit_blocked_on_new_generator_capability} "
+            f"| `{row.capability_id}` |"
         )
     if not blocked:
-        lines.append("| _(none)_ | | | | |")
+        lines.append("| _(none)_ | | | | | | |")
     lines += [
+        "",
+        "## How to read a target",
+        "",
+        "`target_projection_basis` records what kind of number a target is:",
+        "",
+        "- `exact` -- a firm count: a policy factor times an enumeration "
+        "that is already known.",
+        "- `upper_bound` -- generation may yield fewer, because each "
+        "realization still has to pass a hard validity gate (segregation "
+        "swap chemistry, Volmer pair compatibility).",
+        "- `v1_known_class_baseline` -- built from the local site classes "
+        "the v1 parent exposed. This is NOT a mathematical upper bound: an "
+        "independent parent layout that has not been generated yet may "
+        "expose additional valid local site classes, so the eventual count "
+        "can exceed it. It is a deterministic pre-generation projection, "
+        "and nothing more.",
         "",
         "Per-stratum rationales, denominators and notes are in "
         f"`{PLAN_STRATA_CSV}` and `{PLAN_JSON_FILENAME}` alongside this file.",

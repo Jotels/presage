@@ -409,9 +409,11 @@ and keeps three denominators rigorously distinct:
 "339 source surface hypotheses", "327 production-successful surface
 hypotheses" and "327 descriptor-covered surface hypotheses" are three
 different numbers about three different things, and every table carries
-its own denominator. Blocked (scientifically impossible), failed
-(execution raised), not-converged (ran, missed `fmax`), waiting (blocked
-upstream) and missing (no completion marker) branches are counted
+its own denominator. Blocked (the materialization gate refused this
+realization -- a statement about that realization, not a global
+impossibility claim), failed (execution raised), not-converged (ran,
+missed `fmax`), waiting (blocked upstream) and missing (no completion
+marker) branches are counted
 separately, never collapsed into one "failed" bucket -- and converged NEBs
 stay distinguishable from non-converged ones. It reports counts by nominal
 `x_Mo`, bulk family/lattice, surface family/facet/lattice-or-phase,
@@ -454,9 +456,24 @@ several parent layouts, stepped-surface layouts, a second representative
 per local adsorption-site class, several solvent packings per parent
 state, a second Volmer site-pair per parent -- the plan says so explicitly
 and names the gap, rather than emitting a plan entry that cannot be
-materialized. NEB follow-ups are proposed separately with an upper-bound
-candidate count and never auto-required for every Volmer pair, because an
-NEB is only meaningful between two relaxed, compatible endpoints.
+materialized.
+
+That claim is made per unit of work, not per stratum. Each stratum reports
+a `current_code_ceiling` -- how much of its target the current generators
+could actually materialize -- so its deficit splits into
+`deficit_reachable_with_current_code` and
+`deficit_blocked_on_new_generator_capability`, and only the second is ever
+reported as blocked. Adsorption is the case that makes the distinction
+matter: replicating the parent layout is reachable today, while a second
+genuinely distinct representative of a local site class is not, so only
+the representative part of its deficit counts as blocked. The global
+"blocked on a generator that does not exist yet" figure is the sum of
+those per-stratum remainders.
+
+NEB follow-ups are proposed separately with an upper-bound candidate count
+that follows the projected Volmer pair count, and are never auto-required
+for every Volmer pair, because an NEB is only meaningful between two
+relaxed, compatible endpoints.
 
 Pure Mo (`x_Mo = 1.00`) remains an energy-reference endpoint only, and the
 policy config refuses to list it as a deposited-film candidate.

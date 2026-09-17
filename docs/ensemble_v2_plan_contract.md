@@ -74,9 +74,27 @@ Whether a replication dimension is reachable **today** is a fact about the
 generators, not a preference. It therefore lives in
 `presage.ensemble.v2_plan.GENERATOR_CAPABILITIES`, asserted against named
 symbols, and a config file cannot claim a capability the code does not
-have. Each stratum reports `can_generate_with_current_code` and
-`requires_new_generator_capability` from that registry, plus the concrete
-gap when there is one.
+have. Each stratum reports `target_fully_reachable_with_current_code` and
+`requires_new_generator_capability`, plus the concrete gap when there is
+one.
+
+Capability is accounted per unit of work, not per stratum. Every stratum
+also reports a `current_code_ceiling`: how much of its `v2_target` the
+CURRENT generators could actually materialize. Its deficit therefore
+splits, exactly and without overlap, into
+
+- `deficit_reachable_with_current_code` -- buildable today, through config
+  or existing generator behaviour;
+- `deficit_blocked_on_new_generator_capability` -- the remainder that
+  genuinely waits on a capability that does not exist yet.
+
+The global `projected_v2_blocked_on_new_generator_capability` is the sum
+of those remainders, **not** the total deficit of every stratum that needs
+new code for part of its target. A stratum with a mixed target contributes
+only its unsupported part: catalytic adsorption asks for
+2 parent layouts x 2 representatives per site class, and the parent-layout
+factor is reachable today, so for N v1 site classes only 2N of the 3N
+deficit is blocked, not 3N.
 
 Capabilities reachable today by config alone: SQS replicates, melt-quench
 replicates, disordered-surface layouts, adsorption parent layouts, oxygen
@@ -104,20 +122,46 @@ parent realizations. Capabilities that **do not exist yet**:
   coordinates, so its target stays 0.
 - No new distortion mode is introduced. The modes planned are exactly the
   frozen modes v1 realized.
-- Segregation states that the existing chemical-validity checks reject stay
-  rejected. A stratum whose v1 materialization was blocked as chemically
-  impossible gets target 0 and an explicit note -- the policy never forces
-  an impossible swap state to reach a count.
-- Adsorption targets are explicit **upper bounds**: the local site classes
-  available on a parent layout that has not been generated yet cannot be
-  known without generating it, and a symmetry-equivalent duplicate is never
-  fabricated to reach a count.
+- Segregation chemical-validity checks are unchanged and stay load-bearing:
+  every planned parent layout is put through the same per-parent gate and
+  may be rejected, and no unchanged structure is ever emitted under a
+  segregation label to reach a count. But a blocked v1 realization is a
+  fact about **one parent layout** -- the single relaxed production parent
+  offered no suitable Ni/Mo swap pair -- not about the composition/state.
+  It is counted as 0 usable and its deficit stands; the stratum keeps the
+  reviewed target, because an independent layout at the same
+  lattice/composition/state may well admit a valid swap pair. A target is
+  zeroed only by an actual scientific or config constraint -- outside the
+  frozen composition support, a pure endpoint with no substitutional
+  freedom, a phase with no recoverable coordinates -- never by
+  extrapolating from one failed parent layout.
+- Parent replication is applied only where it is physically meaningful.
+  A substitutionally disordered parent surface gets the policy's
+  independent-layout factor; a crystallographically unique ordered
+  termination and a pure-element slab keep one layout, since a second copy
+  would be an exact duplicate. This governs the catalytic adsorption,
+  oxygen coverage and Volmer endpoint targets alike.
+- Adsorption targets are a **known-site-class planning projection**, not an
+  upper bound. They are built from the local site classes the v1 parent
+  exposed (`target_projection_basis = v1_known_class_baseline`); an
+  independent parent layout that has not been generated yet may expose
+  additional valid local site classes, so the eventual count can come out
+  above the projection as well as below it. The projection is still a
+  single deterministic pre-generation number; only its epistemic status is
+  qualified. A symmetry-equivalent duplicate is never fabricated to reach a
+  count.
 - Explicit-water states remain **precursor** hypotheses under the unchanged
   density / thickness / minimum-distance policy. They are not, and are
   never presented as, equilibrated electrolyte structures.
-- Volmer endpoints keep the same-composition, same-cell, same-fixed-atoms
-  and atom-ordering compatibility requirements.
-- NEB is proposed separately, with an upper-bound candidate count and zero
+- Volmer endpoint targets are parent layouts x distinct site-pairs per
+  parent x endpoints per pair, with the parent-layout factor taken from the
+  catalytic adsorption policy and applied only where parent replication is
+  physically meaningful (see above). "Two distinct valid pairs per parent"
+  is a `when available` upper bound: generation may yield fewer, and
+  same-composition, same-cell, same-fixed-atoms and atom-ordering
+  compatibility between the endpoints remain hard gates.
+- NEB is proposed separately, with an upper-bound candidate count that
+  follows the projected Volmer pair count automatically, and zero
   committed NEBs. An NEB is only meaningful between two relaxed, compatible
   endpoints, and how many projected pairs qualify is not knowable before
   those relaxations have run.
