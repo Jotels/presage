@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from pathlib import Path
 
 import pandas as pd
 from typer.testing import CliRunner
@@ -10,6 +11,12 @@ from presage.ensemble import cli as ensemble_cli
 from presage.ensemble.smoke import select_smoke_structures
 
 from .calc_helpers import FakeProvider
+from .coverage_helpers import (
+    V2_PLAN_CONFIG_PATH,
+    write_synthetic_bulk_config,
+    write_synthetic_case,
+    write_synthetic_surface_config,
+)
 from .ensemble_helpers import write_experiments_csv, write_small_config
 
 runner = CliRunner()
@@ -234,3 +241,97 @@ def test_smoke_selection_prefers_the_nearest_composition():
     fcc = [s for s in selections if s.subtype == "fcc_sqs"]
     assert fcc[0].structure_id == "a_near"
     assert "bcc SQS near x_Mo=0.30" in missing
+
+
+# --- v1 coverage audit / v2 expansion planner ------------------------------
+
+
+def _coverage_cli_args(case, tmp_path, output):
+    return [
+        "--bulk-root",
+        str(case["bulk_root"]),
+        "--surface-root",
+        str(case["surface_root"]),
+        "--campaign-root",
+        str(case["campaign_root"]),
+        "--results-root",
+        str(case["results_root"]),
+        "--descriptors",
+        str(case["descriptor_table"]),
+        "--output",
+        str(output),
+    ]
+
+
+def test_coverage_and_plan_subcommands_exist():
+    result = runner.invoke(app, ["ensemble", "--help"])
+    assert result.exit_code == 0
+    assert "coverage-report" in result.stdout
+    assert "plan-v2" in result.stdout
+
+
+def test_coverage_report_command_writes_all_artifacts(tmp_path):
+    case = write_synthetic_case(tmp_path)
+    output = tmp_path / "reports" / "coverage"
+
+    result = runner.invoke(
+        app,
+        ["ensemble", "coverage-report", *_coverage_cli_args(case, tmp_path, output)],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "PRESAGE v1 ensemble coverage audit" in result.stdout
+    assert "source  success  descriptor" in result.stdout
+
+    payload = json.loads((output / "coverage_report.json").read_text())
+    assert payload["totals"]["bulk"]["n_source_hypotheses"] == case["n_bulk_source"]
+    assert (output / "coverage_summary.md").is_file()
+    assert (output / "coverage_strata.csv").is_file()
+
+
+def test_plan_v2_command_reports_deficits_and_capability_gaps(tmp_path):
+    case = write_synthetic_case(tmp_path)
+    output = tmp_path / "reports" / "plan"
+
+    result = runner.invoke(
+        app,
+        [
+            "ensemble",
+            "plan-v2",
+            *_coverage_cli_args(case, tmp_path, output),
+            "--policy",
+            str(V2_PLAN_CONFIG_PATH),
+            "--bulk-config",
+            str(write_synthetic_bulk_config(tmp_path)),
+            "--surface-config",
+            str(write_synthetic_surface_config(tmp_path)),
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "projected total v2 structural hypotheses" in result.stdout
+    assert "reference-only (x_Mo=1.00 pure Mo)" in result.stdout
+    assert "generator capabilities that do not exist yet" in result.stdout
+
+    payload = json.loads((output / "ensemble_v2_plan.json").read_text())
+    assert payload["invariants"]["her_performance_labels_used"] is False
+    assert payload["neb_followup"]["v2_committed_nebs"] == 0
+    assert (output / "ensemble_v2_plan.md").is_file()
+
+
+def test_coverage_report_refuses_to_write_into_the_frozen_plan(tmp_path, monkeypatch):
+    case = write_synthetic_case(tmp_path)
+    repo = tmp_path / "repo"
+    (repo / "data" / "campaigns" / "production_v1").mkdir(parents=True)
+    monkeypatch.chdir(repo)
+
+    result = runner.invoke(
+        app,
+        [
+            "ensemble",
+            "coverage-report",
+            *_coverage_cli_args(
+                case, tmp_path, Path("data/campaigns/production_v1/reports")
+            ),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "production_v1 is frozen" in result.stderr
