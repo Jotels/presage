@@ -98,16 +98,64 @@ deficit is blocked, not 3N.
 
 Capabilities reachable today by config alone: SQS replicates, melt-quench
 replicates, disordered-surface layouts, adsorption parent layouts, oxygen
-parent realizations. Capabilities that **do not exist yet**:
+parent realizations, and -- since the structural-replication change
+described below -- distortion SQS parents, segregation parent layouts and
+stepped layouts.
+
+### Structural parent/layout replication is implemented
+
+The three STRUCTURAL replication dimensions now exist in the generators:
+
+| capability | how it is reached |
+| --- | --- |
+| `bulk_distortion_parent_replicates` | `DistortionConfig.parent_sqs_replicate_indices` (optional; absent it resolves to `[parent_sqs_replicate_index]`) lists the SQS parents `_distortion_parents` applies the unchanged frozen modes to |
+| `surface_segregation_parent_layouts` | `DisorderedSurfaceConfig.segregation_parent_replicate_indices` (optional; absent it resolves to `[0]`) selects which clean parent layouts feed segregation, and `_generate_disordered` attempts every configured segregation state on each selected parent, keyed by replicate |
+| `surface_stepped_layouts` | `SteppedConfig.replicates` (default 1) drives a layout loop, and `build_stepped_candidate` takes an explicit replicate/layout index |
+
+Three consequences are load-bearing:
+
+- **Frozen v1 configs still produce frozen v1 behaviour.** All three new
+  fields are additive with v1-preserving defaults, no existing field
+  changed meaning, and the ordered distortion anchors are still applied
+  once each rather than once per SQS parent. In particular the
+  clean-surface replicate count and the segregation parent selection are
+  SEPARATE axes: the frozen config already sets
+  `disordered_*.replicates: 2` while v1 segregated only parent 0, so
+  segregation follows its own `segregation_parent_replicate_indices` list,
+  which defaults to `[0]`. Raising `replicates` for clean-surface coverage
+  alone therefore cannot change the segregation output.
+- **The stepped replicate axis is lateral only.** It reuses the flat-slab
+  separation: a replicate-independent profile seed fixes the vertical
+  Mo-per-layer profile, a replicate-dependent layout seed varies the
+  lateral arrangement, and a colliding layout is deterministically
+  re-seeded rather than shipped twice as independent coverage.
+- **Segregation validity is unchanged.** Each SELECTED parent layout is
+  attempted independently, because a state that no swap pair exists for on
+  one layout is not thereby globally impossible; but a realization that
+  produces no chemically meaningful swap stays absent and is recorded as
+  a `segregation_state_not_realizable` issue. The unchanged clean slab is
+  never emitted under a segregation label to reach a count, and
+  pure-element compositions therefore acquire no segregation variants.
+
+What this means for the plan: `distortions`, `segregation` and
+`stepped_surfaces` no longer report any of their deficit as blocked on
+missing generator code. The segregation target stays
+`target_projection_basis = upper_bound`, because each attempted
+realization still has to pass the per-parent chemical-validity gate --
+that is a validity outcome, not a missing capability.
+
+Capabilities that **do not exist yet** -- interface-state multiplicity,
+the next missing layer:
 
 | capability | why it does not exist yet |
 | --- | --- |
-| `bulk_distortion_parent_replicates` | `DistortionConfig.parent_sqs_replicate_index` is a single index |
-| `surface_segregation_parent_layouts` | segregation variants are built only from `parents[0]` |
-| `surface_stepped_layouts` | `SteppedConfig` has no replicate/layout dimension |
 | `surface_site_class_representatives` | `build_site_catalog` keeps one best candidate per local chemistry class |
 | `surface_explicit_water_seeds` | exactly one solvent seed is derived per parent structure ID |
 | `surface_volmer_pairs_per_parent` | `select_volmer_pair_with_geometry` returns a single pair |
+
+No `production_v2` structures have been materialized: the generators can
+now express these dimensions, but nothing here generates a structure, runs
+UMA, or creates a campaign, and `production_v1` is untouched.
 
 ## Scientific invariants the policy encodes
 

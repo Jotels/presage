@@ -144,3 +144,131 @@ def test_distortion_variants_are_mutually_distinct_structures():
 def test_unknown_distortion_subtype_raises():
     with pytest.raises(ValueError):
         distort(_parent().atoms, "not_a_distortion", production_config(), seed=1)
+
+
+# --- Multiple independent SQS parents (v2 capability) ----------------------
+
+
+def _sqs(replicate: int, x_Mo: float = 0.25, lattice: str = "fcc"):
+    """One SQS parent, tagged with its replicate index."""
+    parent = _parent()
+    parent.extra_fields = {"lattice_family": lattice, "sqs_replicate": replicate}
+    parent.target_x_Mo = x_Mo
+    parent.subtype = f"{lattice}_sqs"
+    return (f"sqs-{lattice}-{x_Mo}-r{replicate}", parent)
+
+
+def _ordered(name: str = "Ni4Mo"):
+    parent = _parent()
+    parent.family = "ordered"
+    parent.subtype = name
+    parent.extra_fields = {"lattice_family": "fcc"}
+    return (f"ordered-{name}", parent)
+
+
+def _config_with_parents(tmp_path, indices, *, replicates=3):
+    from .ensemble_helpers import small_config
+
+    return small_config(
+        tmp_path,
+        sqs={"replicates": replicates},
+        distortions={"parent_sqs_replicate_indices": indices},
+    )
+
+
+def test_legacy_single_index_config_selects_exactly_one_sqs_parent():
+    """Frozen behaviour: `parent_sqs_replicate_index: 0` and no list."""
+    from presage.ensemble.generator import _distortion_parents
+
+    sqs = [_sqs(0), _sqs(1), _sqs(0, x_Mo=0.50), _sqs(1, x_Mo=0.50)]
+    config = production_config()
+    assert config.distortions.parent_sqs_replicate_indices is None
+
+    parents = _distortion_parents(sqs, [_ordered()], config)
+    assert [pid for pid, _ in parents] == [
+        "sqs-fcc-0.25-r0",
+        "sqs-fcc-0.5-r0",
+        "ordered-Ni4Mo",
+    ]
+
+
+def test_multi_parent_config_selects_every_requested_sqs_replicate(tmp_path):
+    from presage.ensemble.generator import _distortion_parents
+
+    sqs = [_sqs(r, x_Mo=x) for x in (0.25, 0.50) for r in (0, 1, 2)]
+    config = _config_with_parents(tmp_path, [0, 1, 2])
+
+    parents = _distortion_parents(sqs, [], config)
+    assert [pid for pid, _ in parents] == [pid for pid, _ in sqs]
+
+    # A subset is honoured exactly, and nothing else leaks in.
+    subset = _distortion_parents(sqs, [], _config_with_parents(tmp_path, [0, 2]))
+    assert [pid for pid, _ in subset] == [
+        "sqs-fcc-0.25-r0",
+        "sqs-fcc-0.25-r2",
+        "sqs-fcc-0.5-r0",
+        "sqs-fcc-0.5-r2",
+    ]
+
+
+def test_ordered_anchors_are_included_once_not_once_per_sqs_parent(tmp_path):
+    """An ordered anchor is crystallographically unique: replicating it
+    would be fake independence, not coverage."""
+    from presage.ensemble.generator import _distortion_parents
+
+    sqs = [_sqs(r) for r in (0, 1, 2)]
+    ordered = [_ordered("Ni4Mo"), _ordered("Ni3Mo")]
+    parents = _distortion_parents(
+        sqs, ordered, _config_with_parents(tmp_path, [0, 1, 2])
+    )
+
+    ids = [pid for pid, _ in parents]
+    assert ids.count("ordered-Ni4Mo") == 1
+    assert ids.count("ordered-Ni3Mo") == 1
+    assert len(parents) == len(sqs) + len(ordered)
+
+
+def test_every_selected_sqs_parent_gets_the_same_frozen_distortion_modes(tmp_path):
+    from presage.ensemble.generator import _distortion_parents
+
+    config = _config_with_parents(tmp_path, [0, 1, 2])
+    parents = _distortion_parents([_sqs(r) for r in (0, 1, 2)], [], config)
+    assert len(parents) == 3
+
+    by_parent = {}
+    for parent_id, parent in parents:
+        variants = generate_distortions_for_parent(
+            parent=parent, parent_structure_id=parent_id, config=config
+        )
+        # The frozen mode set, unchanged, for every parent.
+        assert [v.subtype for v in variants] == list(DISTORTION_SUBTYPES)
+        # Provenance points at the ACTUAL SQS parent structure.
+        assert {v.parent_structure_id for v in variants} == {parent_id}
+        by_parent[parent_id] = variants
+
+    # No new mode was introduced anywhere.
+    assert {v.subtype for variants in by_parent.values() for v in variants} == set(
+        DISTORTION_SUBTYPES
+    )
+
+    # Independent parents get independent seeds, so nothing collapses.
+    seeds = [v.seed for variants in by_parent.values() for v in variants]
+    assert len(set(seeds)) == len(seeds)
+
+
+def test_multi_parent_distortion_generation_is_deterministic(tmp_path):
+    from presage.ensemble.generator import _distortion_parents
+
+    config = _config_with_parents(tmp_path, [0, 1, 2])
+
+    def run():
+        parents = _distortion_parents([_sqs(r) for r in (0, 1, 2)], [], config)
+        return [
+            (pid, v.subtype, v.seed, portable_from_ase(v.atoms).structure_id)
+            for pid, parent in parents
+            for v in generate_distortions_for_parent(
+                parent=parent, parent_structure_id=pid, config=config
+            )
+        ]
+
+    assert run() == run()

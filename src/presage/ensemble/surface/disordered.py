@@ -463,8 +463,23 @@ def build_stepped_candidate(
     state: str,
     config: SurfaceEnsembleConfig,
     bulk_config: BulkEnsembleConfig,
+    replicate: int = 0,
+    layout_attempt: int = 0,
 ) -> SurfaceCandidate:
-    """One stepped fcc(211) slab, `bulk_like` or `mo_rich_top`."""
+    """One stepped fcc(211) slab, `bulk_like` or `mo_rich_top`.
+
+    `replicate` selects an independent LATERAL substitutional layout, using
+    the same profile/layout seed separation the flat disordered slabs use:
+    the vertical Mo-per-layer profile is a property of (facet, x_Mo, state)
+    alone and is derived from a replicate-independent seed, so a later
+    replicate never silently becomes a different vertical-composition
+    hypothesis. `layout_attempt` re-seeds the lateral layout without
+    changing the composition, for the small, highly symmetric cells where
+    farthest-point selection has few distinct outcomes.
+
+    Replicate 0 attempt 0 reproduces the original single-layout seed
+    exactly, so a frozen v1 config keeps its v1 stepped geometry.
+    """
     stepped = config.stepped
     x = canonical_x(x_Mo)
     atoms, a0 = build_stepped_slab(
@@ -480,13 +495,19 @@ def build_stepped_candidate(
         )
 
     layers = resolve_layers(atoms, config, n_expected=stepped.size[2])
-    seed = derive_seed(
+    # The vertical Mo-per-layer profile must NOT depend on `replicate`, so
+    # it keeps the original replicate-free seed; only the lateral layout
+    # seed is advanced per replicate (and per layout attempt).
+    profile_seed = derive_seed(
         config.project_seed, "stepped", facet_label(stepped.facet), x, state
     )
-    # Stepped surfaces have no replicate axis, so profile and layout share
-    # one seed exactly as before this fix.
+    seed = profile_seed
+    if replicate:
+        seed = derive_seed(seed, "replicate", replicate)
+    if layout_attempt:
+        seed = derive_seed(seed, "layout_attempt", layout_attempt)
     substituted = apply_substitution(
-        atoms, x_Mo=x, layers=layers, profile_seed=seed, layout_seed=seed
+        atoms, x_Mo=x, layers=layers, profile_seed=profile_seed, layout_seed=seed
     )
     layers = resolve_layers(substituted, config, n_expected=stepped.size[2])
 
@@ -515,6 +536,8 @@ def build_stepped_candidate(
             "miller_index": list(stepped.facet),
             "x_Mo": x,
             "state": state,
+            "replicate": replicate,
+            "layout_attempt": layout_attempt,
             "size": list(stepped.size),
             "vacuum_A": stepped.vacuum_A,
             "preview_lattice_constant_A": a0,
@@ -533,5 +556,6 @@ def build_stepped_candidate(
             "vacuum_A": stepped.vacuum_A,
             "segregation_state": state,
             "segregation_swaps": swaps,
+            "replicate": replicate,
         },
     )

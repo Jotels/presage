@@ -12,6 +12,7 @@ from collections import Counter
 import numpy as np
 import pandas as pd
 import pytest
+import yaml
 from ase.constraints import FixAtoms
 from pydantic import ValidationError
 
@@ -1041,3 +1042,501 @@ def test_x_mo_helper_matches_the_recorded_total_composition(
         atoms = _atoms(root, row)
         metals = metal_indices(atoms)
         assert x_mo_of(atoms, metals) == pytest.approx(row["total_metal_x_Mo"])
+
+
+# --- Structural parent/layout replication (v2 capabilities) ---------------
+
+
+def _backbone(tmp_path, bulk_config, **overrides):
+    """Run only the clean-slab / segregation / stepped stages.
+
+    Deliberately not the whole ensemble: these capabilities live entirely
+    in the backbone, and skipping the adsorbate, oxygen and solvent stages
+    keeps the test fast.
+    """
+    from datetime import UTC, datetime
+
+    from presage.ensemble.surface.generator import (
+        _Collector,
+        _generate_disordered,
+        _generate_stepped,
+    )
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config = small_surface_config(tmp_path, **overrides)
+    collector = _Collector(
+        root=tmp_path / "out",
+        config=config,
+        created_at=datetime(2024, 1, 1, tzinfo=UTC),
+    )
+    registry: dict = {}
+    stages = {
+        "collector": collector,
+        "registry": registry,
+        "config": config,
+        "bulk_config": bulk_config,
+        "composition_ids": {},
+    }
+    _generate_disordered(**stages)
+    _generate_stepped(**stages)
+    return config, collector, registry
+
+
+def _seg_records(collector):
+    return [r for r in collector.records if r.family == "segregation_variant"]
+
+
+def _stepped_records(collector):
+    return [r for r in collector.records if r.family == "stepped_surface"]
+
+
+def _payload(record):
+    return json.loads(record.generator_config_json)
+
+
+def test_frozen_config_segregates_only_from_parent_0_despite_two_replicates(
+    small_bulk_ensemble, tmp_path
+):
+    """The frozen-v1 regression guard.
+
+    The frozen config ALREADY sets `disordered_*.replicates: 2`, yet v1
+    generated segregation variants from parent replicate 0 only. The clean
+    layout count and the segregation parent selection are therefore two
+    independent axes: with no explicit
+    `segregation_parent_replicate_indices`, both clean layouts must exist
+    and segregation must still come from layout 0 alone.
+    """
+    config, collector, registry = _backbone(
+        tmp_path, small_bulk_ensemble["config"], disordered_fcc={"replicates": 2}
+    )
+    assert config.disordered_fcc.replicates == 2
+    assert config.disordered_fcc.segregation_parent_replicate_indices is None
+    assert config.disordered_fcc.resolved_segregation_parent_replicate_indices == [0]
+
+    # ...and the frozen production config is in exactly that state, so this
+    # is the behaviour regenerating it would reproduce.
+    frozen = yaml.safe_load(PRODUCTION_CONFIG_PATH.read_text())
+    for section in ("disordered_fcc", "disordered_bcc"):
+        assert frozen[section]["replicates"] == 2
+        assert "segregation_parent_replicate_indices" not in frozen[section]
+
+    clean = {
+        (record.facet_label, _payload(record)["x_Mo"], _payload(record)["replicate"])
+        for record in collector.records
+        if record.family == "clean_slab"
+    }
+    # Both independent CLEAN layouts of the segregation facet exist.
+    assert {rep for facet, x, rep in clean if facet == "fcc(111)" and x == 0.25} == {
+        0,
+        1,
+    }
+
+    variants = [r for r in _seg_records(collector) if r.facet_label == "fcc(111)"]
+    assert variants
+    # But segregation came from layout 0 only.
+    assert {_payload(r)["replicate"] for r in variants} == {0}
+
+    states = set(config.disordered_fcc.segregation_states) | set(
+        config.disordered_bcc.segregation_states
+    )
+    segregation_keys = [key for key in registry if key[3] in states]
+    assert segregation_keys
+    assert {key[4] for key in segregation_keys} == {0}
+
+
+def test_explicit_parent_selection_feeds_only_the_selected_layouts(
+    small_bulk_ensemble, tmp_path
+):
+    """The reviewed v2 policy: 4 clean layouts, 2 segregation parents."""
+    config, collector, registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        disordered_fcc={
+            "replicates": 4,
+            "segregation_parent_replicate_indices": [0, 1],
+        },
+    )
+    assert config.disordered_fcc.resolved_segregation_parent_replicate_indices == [
+        0,
+        1,
+    ]
+
+    clean = {
+        (_payload(r)["x_Mo"], _payload(r)["replicate"])
+        for r in collector.records
+        if r.family == "clean_slab" and r.facet_label == "fcc(111)"
+    }
+    # Four independent clean layouts wherever the composition has
+    # substitutional freedom to support them.
+    assert {rep for x, rep in clean if x == 0.25} == {0, 1, 2, 3}
+    assert {rep for x, rep in clean if x == 0.5} == {0, 1, 2, 3}
+
+    variants = [r for r in _seg_records(collector) if r.facet_label == "fcc(111)"]
+    assert variants
+    found = {_payload(r)["replicate"] for r in variants}
+    # Only the SELECTED layouts fed segregation: the extra clean-surface
+    # coverage did not multiply the segregation output.
+    assert found == {0, 1}
+    assert not (found & {2, 3})
+
+    states = set(config.disordered_fcc.segregation_states)
+    fcc_segregation = [key for key in registry if key[0] == "fcc" and key[3] in states]
+    assert fcc_segregation
+    assert {key[4] for key in fcc_segregation} <= {0, 1}
+
+
+def test_raising_clean_replicates_alone_does_not_change_segregation_output(
+    small_bulk_ensemble, tmp_path
+):
+    """The clean-layout axis is inert for segregation unless selected."""
+
+    def run(name, **overrides):
+        _, collector, _ = _backbone(
+            tmp_path / name, small_bulk_ensemble["config"], **overrides
+        )
+        return [
+            (r.subtype, r.facet_label, _payload(r)["x_Mo"], _payload(r)["replicate"])
+            for r in _seg_records(collector)
+        ]
+
+    one = run("one", disordered_fcc={"replicates": 1})
+    two = run("two", disordered_fcc={"replicates": 2})
+    four = run("four", disordered_fcc={"replicates": 4})
+    assert one
+    assert one == two == four
+
+
+def test_each_segregation_variant_points_at_its_own_parent_layout(
+    small_bulk_ensemble, tmp_path
+):
+    _, collector, registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        disordered_fcc={
+            "replicates": 4,
+            "segregation_parent_replicate_indices": [0, 1],
+        },
+    )
+    clean = {
+        (record.facet_label, payload["x_Mo"], payload["replicate"]): record.structure_id
+        for record in collector.records
+        if record.family == "clean_slab"
+        for payload in [_payload(record)]
+    }
+    variants = _seg_records(collector)
+    assert variants
+    for record in variants:
+        payload = _payload(record)
+        key = (record.facet_label, payload["x_Mo"], payload["replicate"])
+        assert record.parent_surface_structure_id == clean[key], key
+        # And the registry entry for that key is the variant itself.
+        registry_key = (
+            payload["lattice"],
+            "".join(str(i) for i in payload["miller_index"]),
+            payload["x_Mo"],
+            record.subtype,
+            payload["replicate"],
+        )
+        assert registry[registry_key].structure_id == record.structure_id
+
+
+def test_a_pure_composition_never_acquires_a_fake_segregation_variant(
+    small_bulk_ensemble, tmp_path
+):
+    """A zero-swap state is recorded as an issue, never emitted as the
+    unchanged clean slab wearing a segregation label."""
+    _, collector, _registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        disordered_fcc={"replicates": 2, "segregation_min_x_Mo": 0.0},
+    )
+    clean_ids = {r.structure_id for r in collector.records if r.family == "clean_slab"}
+    pure = [r for r in _seg_records(collector) if _payload(r)["x_Mo"] == 0.0]
+    assert pure == []
+
+    # ...and the absence is recorded honestly rather than silently.
+    unrealizable = [
+        issue
+        for issue in collector.issues
+        if issue.issue_code == "segregation_state_not_realizable"
+    ]
+    assert unrealizable
+    assert all(issue.x_Mo == 0.0 for issue in unrealizable)
+
+    # No segregation record is a clean slab under another label.
+    assert not {r.structure_id for r in _seg_records(collector)} & clean_ids
+
+
+def test_a_failed_realization_on_one_layout_does_not_block_the_other(
+    small_bulk_ensemble, tmp_path, monkeypatch
+):
+    """A state that cannot be realized on ONE selected layout is not
+    globally impossible, so replicate 1 is still attempted after 0 fails."""
+    from presage.ensemble.surface import generator as gen
+
+    real = gen.build_segregation_candidate
+    blocked_state = "mo_rich_top"
+
+    def fail_on_replicate_0(*, parent, state, config, n_layers):
+        candidate, swaps = real(
+            parent=parent, state=state, config=config, n_layers=n_layers
+        )
+        if state == blocked_state and parent.config_payload["replicate"] == 0:
+            return candidate, []  # no chemically meaningful swap on this layout
+        return candidate, swaps
+
+    monkeypatch.setattr(gen, "build_segregation_candidate", fail_on_replicate_0)
+    _, collector, registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        disordered_fcc={
+            "replicates": 2,
+            "segregation_parent_replicate_indices": [0, 1],
+        },
+    )
+
+    found = {
+        (_payload(r)["x_Mo"], _payload(r)["replicate"])
+        for r in _seg_records(collector)
+        if r.subtype == blocked_state and r.facet_label == "fcc(111)"
+    }
+    assert found, "replicate 1 must still have been attempted"
+    assert all(replicate == 1 for _x, replicate in found)
+    assert any(
+        issue.issue_code == "segregation_state_not_realizable"
+        and issue.subtype == blocked_state
+        for issue in collector.issues
+    )
+
+
+def test_a_selected_parent_layout_that_was_never_built_is_reported(
+    small_bulk_ensemble, tmp_path, monkeypatch
+):
+    """No silent substitution of a different parent layout."""
+    from presage.ensemble.surface import generator as gen
+
+    real = gen.build_disordered_candidate
+
+    def fail_replicate_1(*, replicate, **kwargs):
+        if replicate == 1:
+            raise RuntimeError("synthetic clean-layout failure")
+        return real(replicate=replicate, **kwargs)
+
+    monkeypatch.setattr(gen, "build_disordered_candidate", fail_replicate_1)
+    _, collector, _registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        disordered_fcc={
+            "replicates": 2,
+            "segregation_parent_replicate_indices": [0, 1],
+        },
+    )
+
+    variants = [r for r in _seg_records(collector) if r.facet_label == "fcc(111)"]
+    assert variants
+    # Layout 0 still produced its variants; layout 1 produced none and was
+    # NOT quietly replaced by another layout.
+    assert {_payload(r)["replicate"] for r in variants} == {0}
+    unavailable = [
+        issue
+        for issue in collector.issues
+        if issue.issue_code == "segregation_parent_layout_unavailable"
+    ]
+    assert unavailable
+    assert all("replicate 1" in issue.message for issue in unavailable)
+
+
+def test_multi_parent_segregation_generation_is_deterministic(
+    small_bulk_ensemble, tmp_path
+):
+    def run(name):
+        _, collector, _ = _backbone(
+            tmp_path / name,
+            small_bulk_ensemble["config"],
+            disordered_fcc={
+                "replicates": 4,
+                "segregation_parent_replicate_indices": [0, 1],
+            },
+        )
+        return [
+            (r.structure_id, r.parent_surface_structure_id, r.generator_config_json)
+            for r in _seg_records(collector)
+        ]
+
+    assert run("a") == run("b")
+
+
+@pytest.mark.parametrize(
+    "indices",
+    [
+        pytest.param([], id="empty"),
+        pytest.param([-1], id="negative"),
+        pytest.param([0, 0], id="duplicate"),
+        pytest.param([0, 2], id="index_at_or_above_replicates"),
+    ],
+)
+def test_config_rejects_an_invalid_segregation_parent_selection(tmp_path, indices):
+    with pytest.raises(ValidationError):
+        small_surface_config(
+            tmp_path,
+            disordered_fcc={
+                "replicates": 2,
+                "segregation_parent_replicate_indices": indices,
+            },
+        )
+
+
+def test_the_segregation_parent_selection_does_not_reinterpret_replicates(tmp_path):
+    """Selecting fewer parents than `replicates` is legal and leaves the
+    clean-layout count alone."""
+    config = small_surface_config(
+        tmp_path,
+        disordered_fcc={
+            "replicates": 4,
+            "segregation_parent_replicate_indices": [0, 1],
+        },
+    )
+    assert config.disordered_fcc.replicates == 4
+    assert config.disordered_fcc.resolved_segregation_parent_replicate_indices == [
+        0,
+        1,
+    ]
+
+
+# --- Stepped layouts -------------------------------------------------------
+
+
+def test_frozen_stepped_config_without_replicates_builds_one_layout(
+    small_bulk_ensemble, tmp_path
+):
+    config, collector, registry = _backbone(tmp_path, small_bulk_ensemble["config"])
+    assert (
+        "replicates"
+        not in yaml.safe_load(PRODUCTION_CONFIG_PATH.read_text())["stepped"]
+    )
+    assert config.stepped.replicates == 1
+
+    records = _stepped_records(collector)
+    assert records
+    for state in config.stepped.states:
+        per_state = [r for r in records if r.subtype == state]
+        assert len(per_state) == 1
+        assert _payload(per_state[0])["replicate"] == 0
+        assert ("fcc", "211", 0.25, state, 0) in registry
+    assert ("fcc", "211", 0.25, "bulk_like", 1) not in registry
+
+
+def test_stepped_replicates_build_distinct_layouts_with_one_layer_profile(
+    small_bulk_ensemble, tmp_path
+):
+    config, collector, registry = _backbone(
+        tmp_path, small_bulk_ensemble["config"], stepped={"replicates": 2}
+    )
+    clean = [r for r in _stepped_records(collector) if r.subtype == "bulk_like"]
+    assert len(clean) == 2
+    first, second = sorted(clean, key=lambda r: _payload(r)["replicate"])
+    assert [_payload(r)["replicate"] for r in (first, second)] == [0, 1]
+
+    # Same composition, same VERTICAL Mo-per-layer profile: a replicate is
+    # a lateral rearrangement, not a different composition profile.
+    assert (first.n_Ni, first.n_Mo) == (second.n_Ni, second.n_Mo)
+    assert json.loads(first.layer_compositions_json) == json.loads(
+        second.layer_compositions_json
+    )
+
+    # ...but genuinely distinct lateral arrangements, not a relabelled copy.
+    assert first.structure_id != second.structure_id
+    atoms_first = _atoms(tmp_path / "out", first.model_dump())
+    atoms_second = _atoms(tmp_path / "out", second.model_dump())
+    mo_first = {
+        i for i, s in enumerate(atoms_first.get_chemical_symbols()) if s == "Mo"
+    }
+    mo_second = {
+        i for i, s in enumerate(atoms_second.get_chemical_symbols()) if s == "Mo"
+    }
+    assert mo_first != mo_second
+
+    for replicate in (0, 1):
+        assert ("fcc", "211", 0.25, "bulk_like", replicate) in registry
+
+
+def test_stepped_replicate_0_is_unchanged_by_the_replicate_axis(
+    small_bulk_ensemble, tmp_path
+):
+    """Adding a second layout must not move the frozen first one."""
+    _, one, _ = _backbone(tmp_path / "one", small_bulk_ensemble["config"])
+    _, two, _ = _backbone(
+        tmp_path / "two", small_bulk_ensemble["config"], stepped={"replicates": 2}
+    )
+    frozen = [(r.subtype, r.structure_id) for r in _stepped_records(one)]
+    replicate_0 = [
+        (r.subtype, r.structure_id)
+        for r in _stepped_records(two)
+        if _payload(r)["replicate"] == 0
+    ]
+    assert frozen == replicate_0
+
+
+def test_a_pure_stepped_composition_builds_one_layout_even_with_replicates(
+    small_bulk_ensemble, tmp_path
+):
+    _, collector, registry = _backbone(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        stepped={"x_Mo": [0.0], "replicates": 2},
+    )
+    clean = [r for r in _stepped_records(collector) if r.subtype == "bulk_like"]
+    assert len(clean) == 1
+    assert ("fcc", "211", 0.0, "bulk_like", 1) not in registry
+    assert any(
+        issue.issue_code == "single_replicate_pure_composition"
+        and issue.family == "stepped_surface"
+        for issue in collector.issues
+    )
+
+
+def test_an_exact_duplicate_stepped_layout_is_not_counted_as_coverage(
+    small_bulk_ensemble, tmp_path, monkeypatch
+):
+    """When no distinct second layout exists, none is fabricated."""
+    from presage.ensemble.surface import generator as gen
+
+    real = gen.build_stepped_candidate
+
+    def always_layout_0(*, x_Mo, state, config, bulk_config, replicate, layout_attempt):
+        # Every replicate/attempt collapses onto the same layout.
+        return real(
+            x_Mo=x_Mo,
+            state=state,
+            config=config,
+            bulk_config=bulk_config,
+            replicate=0,
+            layout_attempt=0,
+        )
+
+    monkeypatch.setattr(gen, "build_stepped_candidate", always_layout_0)
+    _, collector, registry = _backbone(
+        tmp_path, small_bulk_ensemble["config"], stepped={"replicates": 2}
+    )
+
+    clean = [r for r in _stepped_records(collector) if r.subtype == "bulk_like"]
+    assert len(clean) == 1
+    assert ("fcc", "211", 0.25, "bulk_like", 1) not in registry
+    assert any(
+        issue.issue_code == "duplicate_structure_id" for issue in collector.issues
+    )
+
+
+def test_stepped_layout_generation_is_deterministic(small_bulk_ensemble, tmp_path):
+    def run(name):
+        _, collector, _ = _backbone(
+            tmp_path / name,
+            small_bulk_ensemble["config"],
+            stepped={"replicates": 2},
+        )
+        return [
+            (r.structure_id, r.generator_config_json)
+            for r in _stepped_records(collector)
+        ]
+
+    assert run("a") == run("b")

@@ -334,17 +334,15 @@ GENERATOR_CAPABILITIES: tuple[GeneratorCapability, ...] = (
     GeneratorCapability(
         capability_id="bulk_distortion_parent_replicates",
         description="frozen distortion modes applied to N independent SQS parents",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
-            "presage.ensemble.config.DistortionConfig.parent_sqs_replicate_index "
-            "is a SINGLE index, so exactly one SQS parent per "
-            "lattice/composition is ever distorted"
-        ),
-        gap=(
-            "the distortion stage must accept a list/count of parent replicate "
-            "indices and iterate over them; the frozen distortion modes "
-            "themselves are unchanged"
+            "presage.ensemble.config.DistortionConfig."
+            "parent_sqs_replicate_indices lists the SQS parents to distort "
+            "(defaulting to [parent_sqs_replicate_index]) and "
+            "presage.ensemble.generator._distortion_parents iterates them, "
+            "applying the SAME frozen distortion modes to each; ordered "
+            "anchors stay unique and are never multiplied"
         ),
     ),
     GeneratorCapability(
@@ -395,30 +393,33 @@ GENERATOR_CAPABILITIES: tuple[GeneratorCapability, ...] = (
     GeneratorCapability(
         capability_id="surface_segregation_parent_layouts",
         description="segregation variants built on N independent parent layouts",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
-            "presage.ensemble.surface.generator._generate_disordered builds "
-            "segregation variants only from parents[0]"
-        ),
-        gap=(
-            "segregation generation must iterate over every generated parent "
-            "replicate and key the registry by replicate, while keeping the "
-            "existing chemical-validity checks that reject impossible states"
+            "presage.ensemble.surface.config.DisorderedSurfaceConfig."
+            "segregation_parent_replicate_indices selects WHICH clean parent "
+            "layouts feed segregation (defaulting to [0], the frozen v1 "
+            "parent, independently of the clean-surface replicates count), "
+            "and presage.ensemble.surface.generator._generate_disordered "
+            "attempts every configured segregation state on each selected "
+            "parent, keying the registry and the provenance payload by "
+            "replicate; the per-parent chemical-validity gate is unchanged "
+            "and a state it rejects on one layout stays absent for that "
+            "layout"
         ),
     ),
     GeneratorCapability(
         capability_id="surface_stepped_layouts",
         description="N independent substitutional layouts per stepped stratum",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
-            "presage.ensemble.surface.config.SteppedConfig has no replicate "
-            "dimension and build_stepped_candidate takes no layout index"
-        ),
-        gap=(
-            "the stepped builder needs a layout index feeding the same "
-            "deterministic substitutional layout rule the flat slabs use"
+            "presage.ensemble.surface.config.SteppedConfig.replicates "
+            "(default 1) drives a layout loop in "
+            "presage.ensemble.surface.generator._generate_stepped, and "
+            "build_stepped_candidate takes an explicit replicate/layout "
+            "index using the same replicate-independent profile seed and "
+            "replicate-dependent layout seed the flat slabs use"
         ),
     ),
     GeneratorCapability(
@@ -853,10 +854,9 @@ def _bulk_distortion_strata(context: _Context) -> list[PlanStratum]:
                     target=(
                         target.sqs_parent_realizations_per_lattice_composition * n_modes
                     ),
-                    # The frozen modes are all applicable today, but only
-                    # to the single indexed SQS parent, so exactly one
-                    # parent's worth of the target is reachable now.
-                    current_code_ceiling=n_modes,
+                    # The frozen modes now apply to every SQS parent listed
+                    # in distortions.parent_sqs_replicate_indices, so the
+                    # whole target is reachable with the current code.
                     rationale=target.rationale,
                     capability_id="bulk_distortion_parent_replicates",
                     lattice_or_phase=lattice,
@@ -1087,12 +1087,16 @@ def _segregation_strata(context: _Context) -> list[PlanStratum]:
                         stratum=f"segregation/{facet}/x{x:.4f}/{state}",
                         members=members,
                         target=target.parent_layouts_per_stratum,
-                        # Today the generator can only build segregation
-                        # variants from parents[0]; where that one parent
-                        # was rejected by the validity gate it will be
-                        # rejected again, so nothing of this target is
-                        # reachable without the multi-parent capability.
-                        current_code_ceiling=0 if blocked_v1 else 1,
+                        # disordered_*.segregation_parent_replicate_indices
+                        # selects as many clean parent layouts as the
+                        # policy asks for and the generator attempts every
+                        # configured segregation state on each of them, so
+                        # the whole parent-layout target is reachable with
+                        # the current code. It stays an UPPER bound:
+                        # an individual realization may still be rejected
+                        # by the unchanged per-parent chemical-validity
+                        # gate. That is a validity outcome, not a missing
+                        # generator capability.
                         rationale=target.rationale,
                         capability_id="surface_segregation_parent_layouts",
                         lattice_or_phase=lattice,
@@ -1165,10 +1169,9 @@ def _stepped_strata(context: _Context) -> list[PlanStratum]:
                     stratum=f"stepped/{facet}/x{x:.4f}/{state}",
                     members=members,
                     target=target.layouts_per_stratum,
-                    # The stepped builder emits exactly one layout per
-                    # stratum today; that one is reachable now, the rest
-                    # waits on the layout index.
-                    current_code_ceiling=1,
+                    # stepped.replicates now drives an independent-layout
+                    # loop, so the whole target is reachable with the
+                    # current code.
                     rationale=target.rationale,
                     capability_id="surface_stepped_layouts",
                     lattice_or_phase=context.surface_config.stepped.lattice_family,

@@ -288,11 +288,19 @@ def _distortion_parents(
     ordered_ids: list[tuple[str, GeneratedStructure]],
     config: BulkEnsembleConfig,
 ) -> list[tuple[str, GeneratedStructure]]:
-    replicate = config.distortions.parent_sqs_replicate_index
+    """The crystalline parents the frozen distortion modes are applied to.
+
+    The SQS parent axis may list several replicate indices, so the same
+    frozen modes are applied to several INDEPENDENT disordered parents per
+    lattice/composition. Ordered anchors are crystallographically unique:
+    they are appended exactly once and are deliberately NOT multiplied by
+    the number of SQS parents.
+    """
+    replicates = set(config.distortions.resolved_parent_sqs_replicate_indices)
     parents = [
         (sid, gen)
         for sid, gen in sqs_ids
-        if gen.extra_fields.get("sqs_replicate") == replicate
+        if gen.extra_fields.get("sqs_replicate") in replicates
     ]
     if config.distortions.include_ordered_parents:
         parents += ordered_ids

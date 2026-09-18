@@ -596,7 +596,7 @@ def _generate_disordered(
                         ),
                     )
 
-                if miller != surface_config.segregation_facet or 0 not in parents:
+                if miller != surface_config.segregation_facet:
                     continue
                 minimum = surface_config.segregation_min_x_Mo
                 maximum = surface_config.segregation_max_x_Mo
@@ -605,41 +605,109 @@ def _generate_disordered(
                 if maximum is not None and x > maximum:
                     continue
 
-                for state in surface_config.segregation_states:
-                    variant, swaps = build_segregation_candidate(
-                        parent=parents[0], state=state, config=config, n_layers=n_layers
-                    )
-                    layers = resolve_layers(variant.atoms, config, n_expected=n_layers)
-                    variant.extra_fields["crystallographic_layers"] = n_layers
-                    variant.extra_fields["fixed_layer_count"] = (
-                        config.constraints.disordered_fixed_layer_count
-                    )
-                    variant.extra_fields["layer_compositions_json"] = _layer_payload(
-                        variant.atoms, layers
-                    )
-                    variant.extra_fields["segregation_swaps_json"] = json.dumps(
-                        swaps, sort_keys=True
-                    )
-                    variant.parent_surface_structure_id = registry[
-                        (lattice, facet_label(miller), x, "bulk_like", 0)
-                    ].structure_id
-                    structure_id = collector.add(
-                        variant, composition_hypothesis_id=composition_ids.get(x)
-                    )
-                    if structure_id is None:
+                # Which clean layouts feed segregation is its OWN config
+                # axis, not "whatever the clean-slab stage happened to
+                # produce": raising `replicates` for clean-surface coverage
+                # must not silently multiply the segregation output. Each
+                # selected parent is then attempted independently, because
+                # a state that no suitable swap pair exists for on one
+                # layout is not thereby impossible on another, so failures
+                # stay local.
+                selected_parents = (
+                    surface_config.resolved_segregation_parent_replicate_indices
+                )
+                for replicate in selected_parents:
+                    if replicate not in parents:
+                        # Config selected this layout, but the clean-slab
+                        # stage did not produce it (build failure, an
+                        # exact-duplicate rejection, or a pure composition
+                        # that collapses to a single layout). Record the
+                        # gap rather than quietly segregating a DIFFERENT
+                        # parent than the one that was asked for.
+                        collector.issues.append(
+                            SurfaceGenerationIssue(
+                                issue_code="segregation_parent_layout_unavailable",
+                                severity="warning",
+                                message=(
+                                    f"{lattice}({facet_label(miller)}) x_Mo={x}: "
+                                    f"clean parent replicate {replicate} was "
+                                    "selected as a segregation parent but was not "
+                                    "generated, so no segregation variant was "
+                                    "built from it and no other layout was "
+                                    "substituted for it."
+                                ),
+                                family="segregation_variant",
+                                subtype="parent_layout",
+                                facet_label=f"{lattice}({facet_label(miller)})",
+                                x_Mo=x,
+                            )
+                        )
                         continue
-                    _register(
-                        registry,
-                        (lattice, facet_label(miller), x, state, 0),
-                        RegisteredSurface(
-                            structure_id=structure_id,
-                            candidate=variant,
-                            atoms=variant.atoms,
-                            layers=layers,
-                            composition_hypothesis_id=composition_ids.get(x),
-                            miller=miller,
-                        ),
-                    )
+                    for state in surface_config.segregation_states:
+                        variant, swaps = build_segregation_candidate(
+                            parent=parents[replicate],
+                            state=state,
+                            config=config,
+                            n_layers=n_layers,
+                        )
+                        if not swaps:
+                            # No chemically meaningful swap on THIS layout.
+                            # The unchanged clean slab is never re-emitted
+                            # under a segregation label to reach a count.
+                            collector.issues.append(
+                                SurfaceGenerationIssue(
+                                    issue_code="segregation_state_not_realizable",
+                                    severity="warning",
+                                    message=(
+                                        f"{lattice}({facet_label(miller)}) "
+                                        f"x_Mo={x} replicate={replicate}: {state} "
+                                        "required no swap on this parent layout "
+                                        "(no suitable Ni/Mo pair), so the variant "
+                                        "was omitted rather than emitting the "
+                                        "unchanged clean slab under a segregation "
+                                        "label. Another parent layout may still "
+                                        "realize this state."
+                                    ),
+                                    family="segregation_variant",
+                                    subtype=state,
+                                    facet_label=f"{lattice}({facet_label(miller)})",
+                                    x_Mo=x,
+                                )
+                            )
+                            continue
+                        layers = resolve_layers(
+                            variant.atoms, config, n_expected=n_layers
+                        )
+                        variant.extra_fields["crystallographic_layers"] = n_layers
+                        variant.extra_fields["fixed_layer_count"] = (
+                            config.constraints.disordered_fixed_layer_count
+                        )
+                        variant.extra_fields["layer_compositions_json"] = (
+                            _layer_payload(variant.atoms, layers)
+                        )
+                        variant.extra_fields["segregation_swaps_json"] = json.dumps(
+                            swaps, sort_keys=True
+                        )
+                        variant.parent_surface_structure_id = registry[
+                            (lattice, facet_label(miller), x, "bulk_like", replicate)
+                        ].structure_id
+                        structure_id = collector.add(
+                            variant, composition_hypothesis_id=composition_ids.get(x)
+                        )
+                        if structure_id is None:
+                            continue
+                        _register(
+                            registry,
+                            (lattice, facet_label(miller), x, state, replicate),
+                            RegisteredSurface(
+                                structure_id=structure_id,
+                                candidate=variant,
+                                atoms=variant.atoms,
+                                layers=layers,
+                                composition_hypothesis_id=composition_ids.get(x),
+                                miller=miller,
+                            ),
+                        )
 
 
 def _generate_stepped(
@@ -654,60 +722,101 @@ def _generate_stepped(
     n_layers = stepped.size[2]
     for x_Mo in stepped.x_Mo:
         x = canonical_x(x_Mo)
+        # A pure-element stepped slab has no substitutional freedom, so a
+        # second "layout" would be an exact duplicate by construction.
+        is_pure = x in (0.0, 1.0)
+        n_replicates = 1 if is_pure else stepped.replicates
+        if is_pure and stepped.replicates > 1:
+            collector.issues.append(
+                SurfaceGenerationIssue(
+                    issue_code="single_replicate_pure_composition",
+                    severity="info",
+                    message=(
+                        f"fcc({facet_label(stepped.facet)}) x_Mo={x}: pure "
+                        "composition has no substitutional freedom, so only one "
+                        "stepped layout was generated."
+                    ),
+                    family="stepped_surface",
+                    subtype="bulk_like",
+                    facet_label=f"fcc({facet_label(stepped.facet)})",
+                    x_Mo=x,
+                )
+            )
         for state in stepped.states:
-            try:
-                candidate = build_stepped_candidate(
-                    x_Mo=x, state=state, config=config, bulk_config=bulk_config
-                )
-            except Exception as exc:  # noqa: BLE001
-                collector.issues.append(
-                    SurfaceGenerationIssue(
-                        issue_code="stepped_slab_build_failed",
-                        severity="error",
-                        message=f"fcc211 x_Mo={x} {state}: {exc}",
-                        family="stepped_surface",
-                        subtype=state,
-                        x_Mo=x,
+            for replicate in range(n_replicates):
+                candidate = None
+                build_error: Exception | None = None
+                # Small, highly symmetric terrace cells have few distinct
+                # farthest-point outcomes, so a later replicate can collide
+                # with an earlier one; re-seed deterministically instead of
+                # shipping the same layout twice as independent coverage.
+                for attempt in range(MAX_LAYOUT_ATTEMPTS):
+                    try:
+                        candidate = build_stepped_candidate(
+                            x_Mo=x,
+                            state=state,
+                            config=config,
+                            bulk_config=bulk_config,
+                            replicate=replicate,
+                            layout_attempt=attempt,
+                        )
+                    except Exception as exc:  # noqa: BLE001
+                        build_error = exc
+                        candidate = None
+                        break
+                    if not collector.is_duplicate(candidate):
+                        break
+                if build_error is not None:
+                    collector.issues.append(
+                        SurfaceGenerationIssue(
+                            issue_code="stepped_slab_build_failed",
+                            severity="error",
+                            message=f"fcc211 x_Mo={x} {state}: {build_error}",
+                            family="stepped_surface",
+                            subtype=state,
+                            x_Mo=x,
+                        )
                     )
+                    break
+                assert candidate is not None
+
+                layers = resolve_layers(candidate.atoms, config, n_expected=n_layers)
+                swaps = candidate.extra_fields.pop("segregation_swaps", [])
+                candidate.extra_fields["segregation_swaps_json"] = json.dumps(
+                    swaps, sort_keys=True
                 )
-                continue
-            layers = resolve_layers(candidate.atoms, config, n_expected=n_layers)
-            swaps = candidate.extra_fields.pop("segregation_swaps", [])
-            candidate.extra_fields["segregation_swaps_json"] = json.dumps(
-                swaps, sort_keys=True
-            )
-            candidate.extra_fields["crystallographic_layers"] = n_layers
-            candidate.extra_fields["fixed_layer_count"] = (
-                config.constraints.disordered_fixed_layer_count
-            )
-            candidate.extra_fields["layer_compositions_json"] = _layer_payload(
-                candidate.atoms, layers
-            )
-            candidate.extra_fields["reference_group_id"] = _segregation_group(
-                lattice="fcc",
-                facet=facet_label(stepped.facet),
-                x_Mo=x,
-                n_atoms=len(candidate.atoms),
-                lattice_constant=candidate.extra_fields.get(
-                    "preview_lattice_constant_A"
-                ),
-            )
-            structure_id = collector.add(
-                candidate, composition_hypothesis_id=composition_ids.get(x)
-            )
-            if structure_id is not None:
-                _register(
-                    registry,
-                    ("fcc", facet_label(stepped.facet), x, state, 0),
-                    RegisteredSurface(
-                        structure_id=structure_id,
-                        candidate=candidate,
-                        atoms=candidate.atoms,
-                        layers=layers,
-                        composition_hypothesis_id=composition_ids.get(x),
-                        miller=stepped.facet,
+                candidate.extra_fields["crystallographic_layers"] = n_layers
+                candidate.extra_fields["fixed_layer_count"] = (
+                    config.constraints.disordered_fixed_layer_count
+                )
+                candidate.extra_fields["layer_compositions_json"] = _layer_payload(
+                    candidate.atoms, layers
+                )
+                candidate.extra_fields["reference_group_id"] = _segregation_group(
+                    lattice="fcc",
+                    facet=facet_label(stepped.facet),
+                    x_Mo=x,
+                    n_atoms=len(candidate.atoms),
+                    lattice_constant=candidate.extra_fields.get(
+                        "preview_lattice_constant_A"
                     ),
                 )
+                structure_id = collector.add(
+                    candidate, composition_hypothesis_id=composition_ids.get(x)
+                )
+                if structure_id is not None:
+                    _register(
+                        registry,
+                        ("fcc", facet_label(stepped.facet), x, state, replicate),
+                        RegisteredSurface(
+                            structure_id=structure_id,
+                            candidate=candidate,
+                            atoms=candidate.atoms,
+                            layers=layers,
+                            composition_hypothesis_id=composition_ids.get(x),
+                            miller=stepped.facet,
+                        ),
+                    )
 
 
 def _generate_ordered(
