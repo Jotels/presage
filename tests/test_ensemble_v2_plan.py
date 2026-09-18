@@ -299,13 +299,11 @@ def test_volmer_target_multiplies_parent_layouts_pairs_and_endpoints(tmp_path):
     assert "WHEN AVAILABLE" in row.notes
     assert "atom-ordering" in row.notes
 
-    # Replicating the parent layout is reachable today; a second distinct
-    # pair on each parent is not.
-    assert row.current_code_ceiling == layouts * endpoints
-    assert row.deficit_reachable_with_current_code == layouts * endpoints - row.n_usable
-    assert row.deficit_blocked_on_new_generator_capability == (
-        row.deficit - row.deficit_reachable_with_current_code
-    )
+    # Both factors are reachable today: parent-layout replication and a
+    # second distinct pair per parent. Nothing here is blocked on code.
+    assert row.current_code_ceiling == row.v2_target
+    assert row.deficit_reachable_with_current_code == row.deficit
+    assert row.deficit_blocked_on_new_generator_capability == 0
 
     # The NEB upper bound follows the corrected pair count automatically.
     volmer = plan.projected_totals["by_category"]["volmer_endpoints"]
@@ -400,13 +398,15 @@ def test_ordered_and_pure_oxygen_parents_are_not_multiplied(tmp_path):
     assert row.deficit_blocked_on_new_generator_capability == 0
 
 
-def test_adsorption_deficit_splits_into_reachable_now_and_truly_blocked(tmp_path):
-    """Mixed capability: only the site-representative factor is blocked.
+def test_adsorption_deficit_is_now_wholly_reachable_with_current_code(tmp_path):
+    """Both adsorption factors exist in the generators.
 
     With N v1 site classes and a target of 2 parent layouts x 2
-    representatives per class, the 3N deficit is not all blocked: the
-    first N comes from parent-layout replication, which current config
-    and generator behaviour already support.
+    representatives per class, the whole 3N deficit is reachable: the
+    parent-layout factor through `surface_adsorption_parent_layouts` and
+    the per-class representative factor through
+    `surface_site_class_representatives`. The invariant
+    reachable + blocked == deficit still has to hold exactly.
     """
     _, plan = _plan(tmp_path)
     policy = plan_policy()
@@ -416,23 +416,21 @@ def test_adsorption_deficit_splits_into_reachable_now_and_truly_blocked(tmp_path
     row = _by_stratum(plan)["adsorbate/fcc(111)/x0.2500/bulk_like/H"]
     n_classes = row.n_source
     assert (n_classes, row.n_usable) == (2, 2)
+    # The TARGET is unchanged by the capability now existing.
     assert row.v2_target == n_classes * layouts * reps
     assert row.deficit == n_classes * layouts * reps - n_classes  # 3N
 
-    # Current code: both parent layouts, one representative per class.
-    assert row.current_code_ceiling == n_classes * layouts
-    assert row.deficit_reachable_with_current_code == n_classes  # N
-    assert (
-        row.deficit_blocked_on_new_generator_capability
-        == n_classes * (reps - 1) * layouts
-    )  # 2N
+    assert row.current_code_ceiling == row.v2_target
+    assert row.deficit_reachable_with_current_code == row.deficit
+    assert row.deficit_blocked_on_new_generator_capability == 0
     assert (
         row.deficit_reachable_with_current_code
         + row.deficit_blocked_on_new_generator_capability
         == row.deficit
     )
     assert row.capability_id == "surface_site_class_representatives"
-    assert row.requires_new_generator_capability is True
+    assert row.requires_new_generator_capability is False
+    assert row.capability_gap == ""
 
 
 def test_adsorption_projection_is_a_known_class_baseline_not_an_upper_bound(tmp_path):
@@ -467,12 +465,11 @@ def test_blocked_total_is_the_sum_of_true_blocked_remainders(tmp_path):
     )
     assert blocked + reachable == totals["structural_hypotheses"]["v2_deficit"]
 
-    # It is strictly smaller than the old "whole deficit of every stratum
-    # that needs new code for anything" figure, because of the mixed ones.
-    whole_deficits = sum(
-        row.deficit for row in plan.strata if row.requires_new_generator_capability
-    )
-    assert 0 < blocked < whole_deficits
+    # Every generator multiplicity dimension the policy asks for now
+    # exists, so nothing is blocked and the whole deficit is reachable.
+    assert blocked == 0
+    assert reachable == totals["structural_hypotheses"]["v2_deficit"] > 0
+    assert not [row for row in plan.strata if row.requires_new_generator_capability]
 
     for row in plan.strata:
         assert row.current_code_ceiling <= row.v2_target, row.stratum
@@ -491,7 +488,7 @@ def test_blocked_total_is_the_sum_of_true_blocked_remainders(tmp_path):
         assert bucket["deficit_reachable_with_current_code"] == bucket["deficit"]
 
 
-INTERFACE_CAPABILITY_GAPS = {
+INTERFACE_MULTIPLICITY_CAPABILITIES = {
     "surface_site_class_representatives",
     "surface_explicit_water_seeds",
     "surface_volmer_pairs_per_parent",
@@ -504,36 +501,40 @@ STRUCTURAL_REPLICATION_CAPABILITIES = {
 STRUCTURAL_REPLICATION_CATEGORIES = ("distortions", "segregation", "stepped_surfaces")
 
 
-def test_capability_claims_are_honest_about_missing_generators(tmp_path):
+def test_every_generator_capability_the_policy_needs_now_exists(tmp_path):
+    """No target in the reviewed policy waits on a generator any more."""
     _, plan = _plan(tmp_path)
 
     unsupported = {
         c.capability_id for c in GENERATOR_CAPABILITIES if not c.supported_now
     }
-    # Structural parent/layout replication now exists; what is still
-    # missing is interface-state multiplicity, and nothing else.
-    assert unsupported == INTERFACE_CAPABILITY_GAPS
+    assert unsupported == set()
+    # The interface-multiplicity dimensions in particular are claimed as
+    # config-reachable facts about named symbols, not as aspirations.
+    by_id = {c.capability_id: c for c in GENERATOR_CAPABILITIES}
+    for capability_id in INTERFACE_MULTIPLICITY_CAPABILITIES:
+        capability = by_id[capability_id]
+        assert capability.supported_now is True
+        assert capability.mechanism == "config_only"
+        assert capability.gap == ""
 
     for row in plan.strata:
         assert row.target_fully_reachable_with_current_code != (
             row.requires_new_generator_capability
         )
-        if row.requires_new_generator_capability:
-            assert row.capability_gap, row.stratum
-            assert row.capability_id in unsupported
-            assert row.current_code_ceiling < row.v2_target, row.stratum
-        else:
-            assert row.capability_gap == ""
-            assert row.current_code_ceiling == row.v2_target, row.stratum
+        assert row.requires_new_generator_capability is False, row.stratum
+        assert row.capability_gap == ""
+        assert row.current_code_ceiling == row.v2_target, row.stratum
 
     # The blocked-on-new-code figure is a real subtotal, not a label: it
-    # sums the per-stratum remainders the current generators cannot build.
+    # sums the per-stratum remainders the current generators cannot build,
+    # and that sum is now exactly zero.
     blocked = plan.projected_totals["projected_v2_blocked_on_new_generator_capability"]
     assert blocked == sum(
         row.deficit_blocked_on_new_generator_capability for row in plan.strata
     )
-    assert blocked > 0
-    assert plan.capability_gaps
+    assert blocked == 0
+    assert plan.capability_gaps == []
 
 
 def test_neb_is_proposed_separately_and_never_committed(tmp_path):
@@ -816,8 +817,8 @@ def test_segregation_deficit_is_not_blocked_even_where_v1_was_blocked(tmp_path):
     assert bucket["n_strata_needing_new_generator"] == 0
 
 
-def test_only_interface_capabilities_still_block_work(tmp_path):
-    """The global blocked figure now covers the interface layer only."""
+def test_no_stratum_is_blocked_solely_on_missing_generator_functionality(tmp_path):
+    """Nothing anywhere in the plan is blocked on code any more."""
     _, plan = _plan(tmp_path)
     totals = plan.projected_totals
 
@@ -826,42 +827,47 @@ def test_only_interface_capabilities_still_block_work(tmp_path):
         for row in plan.strata
         if row.deficit_blocked_on_new_generator_capability > 0
     ]
-    assert blocked_rows
-    assert {row.capability_id for row in blocked_rows} <= INTERFACE_CAPABILITY_GAPS
-    assert {row.category for row in blocked_rows} <= {
-        "adsorbates",
-        "explicit_water",
-        "volmer_endpoints",
-    }
+    assert blocked_rows == []
 
     blocked = totals["projected_v2_blocked_on_new_generator_capability"]
-    # Still the exact sum of the per-stratum blocked remainders.
-    assert blocked == sum(
-        row.deficit_blocked_on_new_generator_capability for row in plan.strata
+    assert blocked == 0
+    for bucket in totals["by_category"].values():
+        assert bucket["deficit_blocked_on_new_generator_capability"] == 0
+        assert bucket["n_strata_needing_new_generator"] == 0
+        assert bucket["deficit_reachable_with_current_code"] == bucket["deficit"]
+
+    # The interface categories in particular, which were the last ones
+    # blocked, are now wholly reachable.
+    for category in ("adsorbates", "explicit_water", "volmer_endpoints"):
+        bucket = totals["by_category"][category]
+        assert bucket["deficit"] > 0, category
+        assert bucket["deficit_blocked_on_new_generator_capability"] == 0, category
+
+    # The invariant still holds exactly, per stratum and in total.
+    assert (
+        blocked + totals["projected_v2_deficit_reachable_with_current_code"]
+        == totals["structural_hypotheses"]["v2_deficit"]
     )
-    assert blocked == sum(
-        totals["by_category"][category]["deficit_blocked_on_new_generator_capability"]
-        for category in ("adsorbates", "explicit_water", "volmer_endpoints")
-    )
-    # The structural-replication deficit that used to be counted as
-    # blocked has moved into the reachable-now column, so the blocked
-    # total is strictly smaller than it was.
     structural = sum(
         totals["by_category"][category]["deficit"]
         for category in STRUCTURAL_REPLICATION_CATEGORIES
     )
     assert structural > 0
     assert totals["projected_v2_deficit_reachable_with_current_code"] >= structural
-    assert (
-        blocked + totals["projected_v2_deficit_reachable_with_current_code"]
-        == totals["structural_hypotheses"]["v2_deficit"]
-    )
 
 
-def test_the_plan_still_reports_the_remaining_interface_gaps(tmp_path):
+def test_the_plan_reports_no_remaining_capability_gap(tmp_path):
+    """No stratum still names a generator gap.
+
+    A SUPPORTED capability may still carry a `gap` note about a physical
+    limit -- the NiMo delta prototype is still unavailable -- but that is a
+    crystallographic fact, not missing generator code, and no stratum
+    reports it as blocking work.
+    """
     _, plan = _plan(tmp_path)
-    assert plan.capability_gaps
-    unsupported = [c for c in plan.capabilities if not c.supported_now]
-    assert {c.capability_id for c in unsupported} == INTERFACE_CAPABILITY_GAPS
-    for capability in unsupported:
-        assert capability.gap
+    assert plan.capability_gaps == []
+    assert [c for c in plan.capabilities if not c.supported_now] == []
+    for capability_id in INTERFACE_MULTIPLICITY_CAPABILITIES:
+        assert not next(
+            c for c in plan.capabilities if c.capability_id == capability_id
+        ).gap

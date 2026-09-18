@@ -176,33 +176,57 @@ def _is_mo_site(site: AdsorptionSiteRecord) -> bool:
     return site.n_local_Mo > 0
 
 
-def select_sites_for_adsorbate(
+def catalog_order(sites: list[AdsorptionSiteRecord]) -> list[AdsorptionSiteRecord]:
+    """The canonical deterministic order of a site catalog.
+
+    Class priority first, then representative index inside a class, then
+    the site ID. Representative 0 of a class therefore always precedes its
+    further representatives, so every selection that takes "the first
+    matching site" keeps choosing exactly what a single-representative
+    (frozen v1) catalog offered.
+    """
+    return sorted(
+        sites, key=lambda s: (s.selection_priority, s.representative_index, s.site_id)
+    )
+
+
+def select_site_classes_for_adsorbate(
     adsorbate: str, sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
-) -> list[AdsorptionSiteRecord]:
-    """A compact, site-diverse selection rather than every adsorbate on
-    every site class."""
+) -> list[str]:
+    """The local chemistry CLASSES one adsorbate is placed on.
+
+    The plan is chemical, so it is expressed over classes; how many
+    distinct representatives of a chosen class the catalog holds is a
+    separate axis (`representatives_per_site_class`) and must not change
+    which classes are chosen. `max_*_sites` is therefore a cap on the
+    number of CLASSES -- with one representative per class that is
+    identical, site for site and in the same order, to the frozen v1
+    selection.
+    """
     settings = config.adsorbates
-    by_class = {site.local_chemistry_class: site for site in sites}
-    ordered = sorted(sites, key=lambda s: (s.selection_priority, s.site_id))
+    ordered = catalog_order(sites)
+    available = {site.local_chemistry_class for site in sites}
 
-    def first_matching(predicate: Any) -> AdsorptionSiteRecord | None:
-        return next((s for s in ordered if predicate(s)), None)
+    def first_matching(predicate: Any) -> str | None:
+        return next((s.local_chemistry_class for s in ordered if predicate(s)), None)
 
-    chosen: list[AdsorptionSiteRecord] = []
+    chosen: list[str] = []
 
-    def add(site: AdsorptionSiteRecord | None) -> None:
-        if site is not None and all(s.site_id != site.site_id for s in chosen):
-            chosen.append(site)
+    def add(class_name: str | None) -> None:
+        if class_name is None or class_name not in available:
+            return
+        if class_name not in chosen:
+            chosen.append(class_name)
 
     if adsorbate == "H":
-        add(by_class.get("ontop_Ni"))
-        add(by_class.get("ontop_Mo"))
-        add(by_class.get("bridge_NiMo"))
+        add("ontop_Ni")
+        add("ontop_Mo")
+        add("bridge_NiMo")
         add(first_matching(lambda s: s.local_chemistry_class.startswith("hollow")))
         limit = settings.max_H_sites
     elif adsorbate == "OH":
-        add(by_class.get("ontop_Ni"))
-        add(by_class.get("ontop_Mo"))
+        add("ontop_Ni")
+        add("ontop_Mo")
         if not chosen:
             add(first_matching(lambda s: s.geometric_site_type == "bridge"))
         limit = settings.max_OH_sites
@@ -223,12 +247,32 @@ def select_sites_for_adsorbate(
         if not chosen:
             add(first_matching(lambda s: s.local_chemistry_class.startswith("hollow")))
         if not chosen:
-            add(ordered[0] if ordered else None)
+            add(ordered[0].local_chemistry_class if ordered else None)
         limit = settings.max_O_sites
     else:
         raise ValueError(f"no site plan for adsorbate {adsorbate!r}")
 
     return chosen[:limit]
+
+
+def select_sites_for_adsorbate(
+    adsorbate: str, sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
+) -> list[AdsorptionSiteRecord]:
+    """A compact, site-diverse selection rather than every adsorbate on
+    every site class.
+
+    Each chosen class contributes EVERY representative the catalog retained
+    for it, in representative order. With the default one representative
+    per class this is byte-identical to the frozen v1 selection.
+    """
+    by_class: dict[str, list[AdsorptionSiteRecord]] = {}
+    for site in catalog_order(sites):
+        by_class.setdefault(site.local_chemistry_class, []).append(site)
+    return [
+        site
+        for class_name in select_site_classes_for_adsorbate(adsorbate, sites, config)
+        for site in by_class[class_name]
+    ]
 
 
 # --- Oxygen coverage -------------------------------------------------------
@@ -299,6 +343,77 @@ def _minimum_image_vector(atoms: Atoms, a: np.ndarray, b: np.ndarray) -> np.ndar
 # --- Volmer water-dissociation pair ---------------------------------------
 
 
+def _water_site_order(
+    sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
+) -> list[AdsorptionSiteRecord]:
+    """Water/OH sites in the v1 preference order, generalized to a ranking.
+
+    v1 took "the first Mo-containing site in catalog order, else the first
+    catalogued site". That is exactly the head of this ranking, so water
+    site 0 is unchanged; the ranking merely says what comes after it.
+    """
+    prefer_mo = config.volmer.prefer_mo_site_for_water
+    return sorted(
+        catalog_order(sites),
+        key=lambda s: (
+            0 if (prefer_mo and _is_mo_site(s)) else 1,
+            s.selection_priority,
+            s.representative_index,
+            s.site_id,
+        ),
+    )
+
+
+def _partner_order(
+    atoms: Atoms,
+    water_site: AdsorptionSiteRecord,
+    sites: list[AdsorptionSiteRecord],
+    config: SurfaceEnsembleConfig,
+) -> list[AdsorptionSiteRecord]:
+    """H-partner sites for one water site, in the v1 preference order.
+
+    Exactly v1's two-step heuristic, made explicit as a full ranking:
+
+    1. the PREFERRED partner -- a site inside the configured separation
+       window, Ni-containing first and then nearest; or, when the window
+       is empty, the FARTHEST site, so the dissociated H* never starts on
+       top of the hydroxyl it came from;
+    2. then every remaining site in catalog order.
+
+    v1 tried the preferred partner and then walked the same remaining
+    order until the final geometry cleared the nonbonded floor, so this
+    list reproduces its choice as element 0 of the accepted subsequence.
+    """
+    volmer = config.volmer
+    ordered = catalog_order(sites)
+    water_point = np.array([water_site.x_A, water_site.y_A, water_site.z_A])
+    others = [s for s in ordered if s.site_id != water_site.site_id]
+
+    def distance(site: AdsorptionSiteRecord) -> float:
+        point = np.array([site.x_A, site.y_A, site.z_A])
+        return float(np.linalg.norm(_minimum_image_vector(atoms, water_point, point)))
+
+    in_window = [
+        (site.n_local_Ni == 0, distance(site), site.site_id, site)
+        for site in others
+        if volmer.h_partner_min_separation_A
+        <= distance(site)
+        <= volmer.h_partner_max_separation_A
+    ]
+    if in_window:
+        in_window.sort(key=lambda item: (item[0], item[1], item[2]))
+        preferred = in_window[0][3]
+    else:
+        fallback = sorted(
+            ((-distance(site), site.site_id, site) for site in others),
+            key=lambda item: (item[0], item[1]),
+        )
+        if not fallback:
+            return []
+        preferred = fallback[0][2]
+    return [preferred] + [s for s in others if s.site_id != preferred.site_id]
+
+
 def select_volmer_sites(
     atoms: Atoms, sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
 ) -> tuple[AdsorptionSiteRecord, AdsorptionSiteRecord] | None:
@@ -306,60 +421,16 @@ def select_volmer_sites(
 
     Heuristic, explicitly NOT a claim about the minimum-energy pathway:
     prefer a Mo-containing site for the water/OH and an adjacent
-    Ni-containing site for the dissociated H.
+    Ni-containing site for the dissociated H. Geometry is NOT checked here;
+    `select_volmer_pairs_with_geometry` does that.
     """
     if len(sites) < 2:
         return None
-    volmer = config.volmer
-    ordered = sorted(sites, key=lambda s: (s.selection_priority, s.site_id))
-
-    water_site = None
-    if volmer.prefer_mo_site_for_water:
-        water_site = next((s for s in ordered if _is_mo_site(s)), None)
-    if water_site is None:
-        water_site = ordered[0]
-
-    water_point = np.array([water_site.x_A, water_site.y_A, water_site.z_A])
-    candidates = []
-    for site in ordered:
-        if site.site_id == water_site.site_id:
-            continue
-        point = np.array([site.x_A, site.y_A, site.z_A])
-        distance = float(
-            np.linalg.norm(_minimum_image_vector(atoms, water_point, point))
-        )
-        if (
-            volmer.h_partner_min_separation_A
-            <= distance
-            <= volmer.h_partner_max_separation_A
-        ):
-            candidates.append((site.n_local_Ni == 0, distance, site.site_id, site))
-
-    if not candidates:
-        # No site inside the preferred window: take the FARTHEST available
-        # site rather than an arbitrary one, so the dissociated H* does not
-        # start on top of the hydroxyl it came from.
-        fallback = [
-            (
-                -float(
-                    np.linalg.norm(
-                        _minimum_image_vector(
-                            atoms, water_point, np.array([s.x_A, s.y_A, s.z_A])
-                        )
-                    )
-                ),
-                s.site_id,
-                s,
-            )
-            for s in ordered
-            if s.site_id != water_site.site_id
-        ]
-        if not fallback:
-            return None
-        fallback.sort(key=lambda item: (item[0], item[1]))
-        return water_site, fallback[0][2]
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]))
-    return water_site, candidates[0][3]
+    water_site = _water_site_order(sites, config)[0]
+    partners = _partner_order(atoms, water_site, sites, config)
+    if not partners:
+        return None
+    return water_site, partners[0]
 
 
 def _min_internal_separation(placements: list[tuple[str, np.ndarray]]) -> float:
@@ -377,67 +448,302 @@ def _min_internal_separation(placements: list[tuple[str, np.ndarray]]) -> float:
     return best
 
 
-def select_volmer_pair_with_geometry(
-    atoms: Atoms, sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
-) -> tuple[AdsorptionSiteRecord, AdsorptionSiteRecord] | VolmerSelectionFailure:
-    """Pick a Volmer (water, H partner) pair that is also geometrically sane.
+def volmer_pair_geometry_ok(
+    *,
+    water_site: AdsorptionSiteRecord,
+    h_site: AdsorptionSiteRecord,
+    config: SurfaceEnsembleConfig,
+) -> bool:
+    """Whether one candidate pair's FINAL geometry clears the contact floor.
 
-    Site-to-site distance alone is not sufficient: the hydroxyl hydrogen and
-    the dissociated H* are offset from their sites, so a nominally
+    Site-to-site distance alone is not sufficient: the hydroxyl hydrogen
+    and the dissociated H* are offset from their sites, so a nominally
     acceptable site separation can still put the two hydrogens too close.
-    Candidates are therefore tried in preference order and the first whose
-    resulting FINAL geometry clears the nonbonded floor is accepted.
-
-    Returns a `VolmerSelectionFailure` -- never a forced or invented pair --
-    when no partner works, distinguishing an outright shortage of catalogued
-    sites from a heuristic that found no compatible partner among sites that
-    do exist (e.g. an all-Mo top layer with no Ni-containing site for the
-    preferred mixed Ni-Mo final state).
+    Every pair -- the first and every further one -- passes through exactly
+    this gate; none is ever waived to reach a requested pair count.
     """
+    _initial, final = volmer_placements(
+        water_site=water_site, h_site=h_site, config=config
+    )
+    # The hydroxyl's own O-H bond is intramolecular; compare the H* to the
+    # OH fragment instead of every pair blindly.
+    hydroxyl = final[:2]
+    hydrogen = final[2:]
+    separation = min(
+        float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
+        for _sa, a in hydroxyl
+        for _sb, b in hydrogen
+    )
+    return separation >= config.sanity.min_nonbonded_A
+
+
+# Candidate site coordinates are compared at this many decimals (1e-3 A)
+# when deciding whether two pairs are the same underlying pair expressed
+# twice rather than independent coverage. It is a numerical-identity
+# tolerance only: genuine site distinctness is governed by
+# `adsorption_sites.representative_min_separation_A`, three orders of
+# magnitude above it.
+_PAIR_COINCIDENCE_DIGITS = 3
+
+
+def _pair_identity(
+    water_site: AdsorptionSiteRecord, h_site: AdsorptionSiteRecord
+) -> frozenset[tuple[str, float, float, float]]:
+    """Order-free identity of a candidate pair.
+
+    A frozenset, so (A water, B partner) and (B water, A partner) collapse
+    to ONE pair: the same two sites with the roles swapped is the same
+    underlying site pair under the current representation, not a second
+    independent one. Coordinates are rounded so two catalog entries that
+    coincide numerically also collapse.
+    """
+    return frozenset(
+        (
+            site.local_chemistry_class,
+            round(float(site.x_A), _PAIR_COINCIDENCE_DIGITS),
+            round(float(site.y_A), _PAIR_COINCIDENCE_DIGITS),
+            round(float(site.z_A), _PAIR_COINCIDENCE_DIGITS),
+        )
+        for site in (water_site, h_site)
+    )
+
+
+def _placement_identity(
+    placements: list[tuple[str, np.ndarray]],
+) -> tuple[tuple[str, float, float, float], ...]:
+    """Order-free numerical identity of one realized endpoint geometry."""
+    return tuple(
+        sorted(
+            (
+                symbol,
+                round(float(point[0]), _PAIR_COINCIDENCE_DIGITS),
+                round(float(point[1]), _PAIR_COINCIDENCE_DIGITS),
+                round(float(point[2]), _PAIR_COINCIDENCE_DIGITS),
+            )
+            for symbol, point in placements
+        )
+    )
+
+
+def _endpoint_identities(
+    water_site: AdsorptionSiteRecord,
+    h_site: AdsorptionSiteRecord,
+    config: SurfaceEnsembleConfig,
+) -> tuple[
+    tuple[tuple[str, float, float, float], ...],
+    tuple[tuple[str, float, float, float], ...],
+]:
+    """The (initial, final) geometries one candidate pair actually builds.
+
+    Two pairs with different site pairs can still REALIZE the same
+    endpoint. The initial state is an intact H2O on the water site
+    oriented away from the H partner, so two partners that are COLLINEAR
+    with the water site produce a byte-identical initial endpoint even
+    though the pairs are different site pairs. A pair is persisted as two
+    endpoint structures, so such a collision cannot be written: the
+    colliding endpoint is dropped as an exact duplicate and the pair is
+    left with only one half, which is not a usable reaction pair.
+    """
+    initial, final = volmer_placements(
+        water_site=water_site, h_site=h_site, config=config
+    )
+    return _placement_identity(initial), _placement_identity(final)
+
+
+def _ranked_valid_pairs(
+    atoms: Atoms,
+    sites: list[AdsorptionSiteRecord],
+    config: SurfaceEnsembleConfig,
+) -> tuple[
+    list[tuple[AdsorptionSiteRecord, AdsorptionSiteRecord]],
+    list[AdsorptionSiteRecord],
+]:
+    """Every valid, deduplicated candidate pair of one catalog, best first.
+
+    The ranking is purely the v1 scientific heuristic -- water sites in
+    Mo-first catalog order, partners in the separation-window order of
+    `_partner_order` -- lexicographic in (water rank, partner rank).
+    Reversed, coincident and otherwise equivalent duplicates collapse via
+    `_pair_identity`, and every surviving pair has cleared the unchanged
+    geometry gate. NOTHING re-ranks this list afterwards: pair diversity is
+    not a scientific criterion here, so a pair is never demoted for
+    sharing a site with another pair.
+
+    Returns the ranking together with the water-site order it was built
+    from, because the EXISTENCE rule is stated in terms of the preferred
+    water site.
+    """
+    water_order = _water_site_order(sites, config)
+    ranked: list[tuple[AdsorptionSiteRecord, AdsorptionSiteRecord]] = []
+    seen: set[frozenset[tuple[str, float, float, float]]] = set()
+    for water_site in water_order:
+        for partner in _partner_order(atoms, water_site, sites, config):
+            identity = _pair_identity(water_site, partner)
+            if len(identity) < 2 or identity in seen:
+                continue
+            if not volmer_pair_geometry_ok(
+                water_site=water_site, h_site=partner, config=config
+            ):
+                continue
+            seen.add(identity)
+            ranked.append((water_site, partner))
+    return ranked, water_order
+
+
+def _v1_best_pair(
+    atoms: Atoms,
+    sites: list[AdsorptionSiteRecord],
+    config: SurfaceEnsembleConfig,
+) -> tuple[AdsorptionSiteRecord, AdsorptionSiteRecord] | None:
+    """The single pair the frozen v1 logic selects from `sites`, or None.
+
+    EXISTENCE is decided exactly as v1 decided it: by the PREFERRED water
+    site alone. If the site the heuristic wants the water on admits no
+    geometrically acceptable H partner, this catalog has no Volmer pair --
+    v1 never quietly demoted the water to a less-preferred site to
+    manufacture one. Because the ranking is lexicographic in (water rank,
+    partner rank), that is exactly the condition that the best-ranked
+    candidate sits on the preferred water site.
+    """
+    if len(sites) < 2:
+        return None
+    ranked, water_order = _ranked_valid_pairs(atoms, sites, config)
+    if not ranked or ranked[0][0].site_id != water_order[0].site_id:
+        return None
+    return ranked[0]
+
+
+def select_volmer_pairs_with_geometry(
+    atoms: Atoms,
+    sites: list[AdsorptionSiteRecord],
+    config: SurfaceEnsembleConfig,
+    *,
+    max_pairs: int = 1,
+) -> list[tuple[AdsorptionSiteRecord, AdsorptionSiteRecord]] | VolmerSelectionFailure:
+    """Up to `max_pairs` DISTINCT, individually valid Volmer site pairs.
+
+    EXPANSION, NOT REDEFINITION. Pair 0 is pinned to the hypothesis the
+    frozen v1 logic selects, and the richer catalog may only ADD pairs
+    after it:
+
+    1. the canonical v1 subcatalog is the `representative_index == 0`
+       sites -- exactly the catalog a frozen single-representative run
+       produced;
+    2. the unchanged v1 single-pair logic runs on that subcatalog;
+    3. if it yields a pair, THAT pair is pair 0, whatever the fuller
+       catalog would have ranked first. Enabling
+       `adsorption_sites.representatives_per_site_class > 1` therefore
+       cannot move, re-partner or re-rank the existing v1 hypothesis;
+    4. further pairs are then taken from the FULL catalog ranking, in that
+       ranking's own order, skipping pair 0's identity;
+    5. only if the canonical subcatalog genuinely admits no valid pair may
+       the full catalog supply pair 0 instead -- a surface the richer
+       catalog rescues is reported as having a pair, not as a failure.
+
+    Ranking order is never overridden for diversity. Two pairs sharing
+    their water site are two different reaction hypotheses -- (water A,
+    H C) is not (water A, H B) -- so a higher-ranked valid pair is NEVER
+    skipped in favour of a lower-ranked disjoint one. The only thing that
+    removes a candidate is genuine equivalence: a reversed or coincident
+    site pair, or a pair that REALIZES an endpoint geometry an
+    already-selected pair realizes (see `_endpoint_identities`), which
+    could not be persisted as an independent pair at all.
+
+    The count is an UPPER BOUND: fewer valid distinct pairs than requested
+    are returned as fewer, never padded, and no pair is ever waived past
+    the geometry gate to reach it. Returns a `VolmerSelectionFailure` --
+    never a forced or invented pair -- when not even one pair works.
+
+    With every axis at its default the catalog is entirely
+    representative 0, so the canonical subcatalog IS the full catalog and
+    `max_pairs=1` returns precisely the single pair
+    `select_volmer_pair_with_geometry` returned before this axis existed.
+    """
+    if max_pairs <= 0:
+        raise ValueError("max_pairs must be positive")
     site_classes = sorted({s.local_chemistry_class for s in sites})
     if len(sites) < 2:
         return VolmerSelectionFailure(
             reason_code="too_few_sites", n_sites=len(sites), site_classes=site_classes
         )
 
-    selection = select_volmer_sites(atoms, sites, config)
-    if selection is None:  # pragma: no cover - guarded by the len check above
-        return VolmerSelectionFailure(
-            reason_code="too_few_sites", n_sites=len(sites), site_classes=site_classes
-        )
-    water_site, preferred = selection
-
-    ordered = [preferred] + [
-        site
-        for site in sorted(sites, key=lambda s: (s.selection_priority, s.site_id))
-        if site.site_id not in {water_site.site_id, preferred.site_id}
-    ]
-    for partner in ordered:
-        _initial, final = volmer_placements(
-            water_site=water_site, h_site=partner, config=config
-        )
-        # The hydroxyl's own O-H bond is intramolecular; compare the H* to
-        # the OH fragment instead of every pair blindly.
-        hydroxyl = final[:2]
-        hydrogen = final[2:]
-        separation = min(
-            float(np.linalg.norm(np.asarray(a) - np.asarray(b)))
-            for _sa, a in hydroxyl
-            for _sb, b in hydrogen
-        )
-        if separation >= config.sanity.min_nonbonded_A:
-            return water_site, partner
-    return VolmerSelectionFailure(
-        reason_code="no_compatible_pair", n_sites=len(sites), site_classes=site_classes
+    canonical = _v1_best_pair(
+        atoms, [s for s in sites if s.representative_index == 0], config
     )
+    ranked, water_order = _ranked_valid_pairs(atoms, sites, config)
+
+    if canonical is not None:
+        selected = [canonical]
+    else:
+        # The representative-0 catalog offers nothing; the richer catalog
+        # still may, and a real pair beats an invented failure.
+        if not ranked or ranked[0][0].site_id != water_order[0].site_id:
+            return VolmerSelectionFailure(
+                reason_code="no_compatible_pair",
+                n_sites=len(sites),
+                site_classes=site_classes,
+            )
+        selected = [ranked[0]]
+
+    used = {_pair_identity(*selected[0])}
+    realized = set(_endpoint_identities(selected[0][0], selected[0][1], config))
+    for pair in ranked:
+        if len(selected) >= max_pairs:
+            break
+        identity = _pair_identity(*pair)
+        if identity in used:
+            continue
+        endpoints = _endpoint_identities(pair[0], pair[1], config)
+        # Equivalent-duplicate removal, NOT a diversity preference: a pair
+        # that realizes an endpoint an already-selected pair realizes
+        # cannot be persisted as an independent pair, so it is not
+        # additional coverage. Ranking order is untouched -- the next
+        # candidate in the SAME order is considered, never a lower-ranked
+        # one promoted for being disjoint.
+        if any(endpoint in realized for endpoint in endpoints):
+            continue
+        selected.append(pair)
+        used.add(identity)
+        realized.update(endpoints)
+    return selected
 
 
-def reaction_pair_id(parent_structure_id: str, kind: str) -> str:
-    payload = json.dumps(
-        {"parent": parent_structure_id, "kind": kind},
-        sort_keys=True,
-        separators=(",", ":"),
-    )
+def select_volmer_pair_with_geometry(
+    atoms: Atoms, sites: list[AdsorptionSiteRecord], config: SurfaceEnsembleConfig
+) -> tuple[AdsorptionSiteRecord, AdsorptionSiteRecord] | VolmerSelectionFailure:
+    """The single best Volmer pair -- the unchanged single-pair API.
+
+    A thin compatibility wrapper over `select_volmer_pairs_with_geometry`
+    with `max_pairs=1`, kept so every existing caller and every frozen v1
+    pathway keeps its exact behaviour.
+    """
+    selection = select_volmer_pairs_with_geometry(atoms, sites, config, max_pairs=1)
+    if isinstance(selection, VolmerSelectionFailure):
+        return selection
+    return selection[0]
+
+
+def reaction_pair_id(
+    parent_structure_id: str,
+    kind: str,
+    *,
+    pair_index: int = 0,
+    packing_index: int = 0,
+) -> str:
+    """Stable identity of one reaction endpoint pair.
+
+    The two multiplicity axes enter the payload ONLY when they are
+    non-zero, so the first pair of the first packing keeps byte-identical
+    frozen v1 IDs while every further (pair, packing) realization gets its
+    own unambiguous ID. The axes are separate keys, never combined into
+    one number, so provenance can be read back per axis.
+    """
+    payload_fields: dict[str, Any] = {"parent": parent_structure_id, "kind": kind}
+    if pair_index:
+        payload_fields["pair_index"] = int(pair_index)
+    if packing_index:
+        payload_fields["packing_index"] = int(packing_index)
+    payload = json.dumps(payload_fields, sort_keys=True, separators=(",", ":"))
     return "rxn_" + hashlib.sha256(payload.encode("utf-8")).hexdigest()[:12]
 
 

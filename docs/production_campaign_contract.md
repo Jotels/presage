@@ -87,6 +87,15 @@ surface/root/Ni3Mo(101)/term0/ads:H@ontop_Mo
 bulk/melt_quench/<pr3 structure id>/md
 ```
 
+Where a v2 multiplicity axis is enabled, the key carries a **realization
+suffix** naming which realization it is — `#rep1` (the second distinct
+representative of one local site class), `#pair1` (the second distinct
+Volmer site pair on one parent), `#pack2` (the third solvent packing).
+Realization 0 of every axis carries **no** suffix, so every frozen v1 key
+is byte-identical to what it was before the axes existed, and the axes
+stay separately readable rather than collapsing into one counter
+(`.../water:solvated_volmer_final#pair1#pack2`).
+
 The PR4 preview structure ID is kept only as `preview_surface_structure_id`
 provenance. **It is never used as a production structure ID**, and the
 audit fails if one appears in `resolved_structure_id`.
@@ -263,8 +272,12 @@ Adsorbates, oxygen coverage and explicit water, all built on the relaxed
 dry parent:
 
 - *Adsorbates:* sites are re-enumerated on the relaxed parent and matched
-  to the **same requested local-chemistry class**. An `ontop_Mo` hypothesis
-  stays `ontop_Mo` or it blocks.
+  to the **same requested local-chemistry class** and, where the catalog
+  retains several distinct representatives of a class, the same requested
+  representative index. An `ontop_Mo` hypothesis stays `ontop_Mo` or it
+  blocks; a hypothesis on the second distinct representative blocks rather
+  than falling back to the first. A v1 recipe carries no index, resolves to
+  representative 0, and is therefore materialized exactly as before.
 - *Oxygen coverage:* nominal coverage level and the deterministic greedy
   well-spaced selection preserved. **Mo is never moved in response to O** —
   adsorbate-induced segregation is what the calculation is meant to test,
@@ -273,14 +286,24 @@ dry parent:
   in one node**, so they share one cell, one non-reactive substrate
   ordering and an identical elemental composition by construction. The
   reactive triad is appended last, which is the ordering contract the
-  permanent PR4 pair audit checks.
+  permanent PR4 pair audit checks. Production rebuilds **the pair the
+  hypothesis recorded** — each site's chemistry class *and* representative
+  index, plus the pair index — rather than re-running the selector, which
+  would hand back pair 0 for every pair. A v1 recipe records no indices,
+  they resolve to 0, and the pair is rebuilt exactly as before.
 - *Explicit water:* re-packed around the relaxed parent with the same
   deterministic solvent seed, density (1.0 g/cm³) and thickness (6.0 Å)
-  policy. All three solvated states of one parent come from **one packing
-  node**, so the initial and final Volmer members have byte-identical
-  spectator water before relaxation. It remains an unequilibrated
-  **precursor**: no MD, no equilibration, no K⁺, no OH⁻, no counterions, no
-  applied field, no surface charge.
+  policy. The solvated states of **one (pair, packing) realization** come
+  from one packing node, so the initial and final Volmer members have
+  byte-identical spectator water before relaxation. Two packings, or two
+  reaction pairs, are two different solvent boxes and therefore two
+  different materialization nodes; the packing index is part of the recipe
+  and enters the production solvent seed through the same derivation rule
+  the preview generator uses, so packing *k* re-packs as packing *k*
+  instead of collapsing onto the v1 seed. Packing 0 keeps the v1 seed
+  exactly. It remains an unequilibrated **precursor**: no MD, no
+  equilibration, no K⁺, no OH⁻, no counterions, no applied field, no
+  surface charge.
 
 ---
 

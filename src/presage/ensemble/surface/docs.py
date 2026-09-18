@@ -140,6 +140,18 @@ def _water_rows(structures: pd.DataFrame) -> list[str]:
     return lines
 
 
+def _max_representatives(sites: pd.DataFrame) -> int:
+    """How many representatives of one class the catalog actually holds.
+
+    Read off the data rather than restated from the config, so the manifest
+    cannot claim a cap the ensemble does not have. A frozen v1 catalog has
+    no `representative_index` column at all and reports 1.
+    """
+    if sites.empty or "representative_index" not in sites.columns:
+        return 1
+    return int(sites["representative_index"].max()) + 1
+
+
 def _site_class_rows(sites: pd.DataFrame) -> list[str]:
     if sites.empty:
         return ["_No adsorption sites were catalogued._"]
@@ -269,8 +281,10 @@ def write_surface_ensemble_manifest_doc(*, root: Path, docs_path: Path) -> Path:
         "## Adsorption site catalog",
         "",
         "Sites are classified by their ACTUAL local coordinating ensemble, "
-        "capped at one representative per local-chemistry class. A retained "
-        "site is never claimed to be the lowest-energy site.",
+        f"capped at {_max_representatives(sites)} representative(s) per "
+        "local-chemistry class -- an upper bound, so a class with only one "
+        "physically distinct member keeps one. A retained site is never "
+        "claimed to be the lowest-energy site.",
         "",
         *_site_class_rows(sites),
         "",

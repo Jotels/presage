@@ -61,6 +61,30 @@ def nominal_density_g_cm3(
     return n_water / volume / _DENSITY_TO_NUMBER_DENSITY
 
 
+# Sub-seed label for the packing axis. Kept as a module constant because
+# the preview generator and the production materializer MUST derive a
+# packing index the same way, or "packing 2" would mean two different
+# solvent boxes on the two sides of the campaign.
+PACKING_SEED_LABEL = "water_packing"
+
+
+def packing_seed(base_seed: int, packing_index: int) -> int:
+    """The deterministic seed of one packing of a parent/state identity.
+
+    Packing 0 IS the base seed: the frozen v1 solvent seed, and therefore
+    the frozen v1 geometry, byte for byte. Every further packing index
+    derives its own independent seed by SHA256 from that same scientific
+    identity (never from `hash()`, never from a counter that depends on
+    generation order), so packing k is reproducible from the parent/state
+    alone and is a genuinely different realization of the same policy.
+    """
+    if packing_index < 0:
+        raise ValueError("packing_index must be non-negative")
+    if packing_index == 0:
+        return int(base_seed)
+    return derive_seed(base_seed, PACKING_SEED_LABEL, packing_index)
+
+
 def solvent_region(atoms: Atoms, config: SurfaceEnsembleConfig) -> tuple[float, float]:
     """(z_low, z_high) of the water region above the topmost metal atom."""
     settings = config.explicit_water

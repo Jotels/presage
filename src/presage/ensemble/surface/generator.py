@@ -70,6 +70,7 @@ from presage.ensemble.surface.records import (
     AdsorptionSiteRecord,
     SurfaceGenerationIssue,
     SurfaceStructureRecord,
+    realization_suffix,
 )
 from presage.ensemble.surface.sites import (
     build_site_catalog,
@@ -128,6 +129,14 @@ def _package_versions() -> dict[str, str]:
         "pymatgen-core",
         "numpy",
         "pandas",
+        # The adsorption-site catalog is symmetry-reduced through
+        # pymatgen's AdsorbateSiteFinder, which reaches spglib for the
+        # surface symmetry and scipy for the neighbour/Delaunay work.
+        # Which representatives survive is therefore sensitive to these
+        # two, and auditing a site catalog is impossible without knowing
+        # which versions produced it.
+        "scipy",
+        "spglib",
     ):
         try:
             versions[distribution] = importlib_metadata.version(distribution)
@@ -331,6 +340,9 @@ class _Collector:
             adsorption_site_id=extra.get("adsorption_site_id"),
             adsorbate_counts_json=extra.get("adsorbate_counts_json"),
             realized_coverage_ML=extra.get("realized_coverage_ML"),
+            site_representative_index=extra.get("site_representative_index"),
+            reaction_pair_index=extra.get("reaction_pair_index"),
+            water_packing_index=extra.get("water_packing_index"),
             n_water=extra.get("n_water"),
             solvent_seed=extra.get("solvent_seed"),
             target_water_density_g_cm3=extra.get("target_water_density_g_cm3"),
@@ -1183,6 +1195,7 @@ def _generate_catalytic_states(
                     {
                         "adsorbate_state": adsorbate,
                         "adsorption_site_id": site.site_id,
+                        "site_representative_index": site.representative_index,
                         "adsorbate_counts_json": json.dumps(
                             dict(sorted(counts.items()))
                         ),
@@ -1197,7 +1210,12 @@ def _generate_catalytic_states(
                     SurfaceCandidate(
                         atoms=atoms,
                         family="adsorbate_state",
-                        subtype=f"{adsorbate}_{site.local_chemistry_class}",
+                        subtype=(
+                            f"{adsorbate}_{site.local_chemistry_class}"
+                            + realization_suffix(
+                                representative_index=site.representative_index
+                            )
+                        ),
                         parent_surface_structure_id=parent.structure_id,
                         parent_bulk_structure_id=(
                             parent.candidate.parent_bulk_structure_id
@@ -1206,6 +1224,10 @@ def _generate_catalytic_states(
                             **parent.candidate.config_payload,
                             "adsorbate": adsorbate,
                             "site_class": site.local_chemistry_class,
+                            # The SITE CLASS is unchanged by this axis: the
+                            # representative index selects a distinct member
+                            # of that same class, never a new class.
+                            "site_representative_index": site.representative_index,
                         },
                         extra_fields=extra,
                     ),
@@ -1217,6 +1239,28 @@ def _generate_catalytic_states(
         )
 
 
+def _volmer_failure_issue(
+    *,
+    issue_code: str,
+    parent: RegisteredSurface,
+    selection: ads.VolmerSelectionFailure,
+) -> SurfaceGenerationIssue:
+    return SurfaceGenerationIssue(
+        issue_code=issue_code,
+        severity="warning",
+        message=f"{parent.structure_id}: {selection.message}",
+        structure_id=parent.structure_id,
+        details_json=json.dumps(
+            {
+                "reason_code": selection.reason_code,
+                "n_retained_sites": selection.n_sites,
+                "retained_site_classes": selection.site_classes,
+            },
+            sort_keys=True,
+        ),
+    )
+
+
 def _generate_volmer_pair(
     *,
     collector: _Collector,
@@ -1224,62 +1268,76 @@ def _generate_volmer_pair(
     sites: list[AdsorptionSiteRecord],
     config: SurfaceEnsembleConfig,
 ) -> None:
-    selection = ads.select_volmer_pair_with_geometry(parent.atoms, sites, config)
+    """Seed up to `volmer.pairs_per_parent` distinct dry Volmer pairs.
+
+    Each selected pair produces its OWN initial and final endpoint, its own
+    `reaction_pair_id` and its own reference group, so two pairs on one
+    parent are never confusable. The count is an upper bound: a parent that
+    offers only one geometrically valid pair emits one.
+    """
+    selection = ads.select_volmer_pairs_with_geometry(
+        parent.atoms, sites, config, max_pairs=config.volmer.pairs_per_parent
+    )
     if isinstance(selection, ads.VolmerSelectionFailure):
         collector.issues.append(
-            SurfaceGenerationIssue(
+            _volmer_failure_issue(
                 issue_code="volmer_pair_unavailable",
-                severity="warning",
-                message=f"{parent.structure_id}: {selection.message}",
-                structure_id=parent.structure_id,
-                details_json=json.dumps(
-                    {
-                        "reason_code": selection.reason_code,
-                        "n_retained_sites": selection.n_sites,
-                        "retained_site_classes": selection.site_classes,
-                    },
-                    sort_keys=True,
-                ),
+                parent=parent,
+                selection=selection,
             )
         )
         return
 
-    water_site, h_site = selection
-    initial, final = ads.volmer_placements(
-        water_site=water_site, h_site=h_site, config=config
-    )
-    pair_id = ads.reaction_pair_id(parent.structure_id, "dry_volmer")
+    for pair_index, (water_site, h_site) in enumerate(selection):
+        initial, final = ads.volmer_placements(
+            water_site=water_site, h_site=h_site, config=config
+        )
+        pair_id = ads.reaction_pair_id(
+            parent.structure_id, "dry_volmer", pair_index=pair_index
+        )
+        suffix = realization_suffix(pair_index=pair_index)
 
-    for role, placements in (("volmer_initial", initial), ("volmer_final", final)):
-        counts = Counter(symbol for symbol, _ in placements)
-        extra = dict(parent.candidate.extra_fields)
-        extra.update(
-            {
-                "adsorbate_state": role,
-                "adsorption_site_id": water_site.site_id,
-                "adsorbate_counts_json": json.dumps(dict(sorted(counts.items()))),
-                "reaction_pair_id": pair_id,
-                "reaction_role": role,
-                "reference_group_id": _group_id("rxn", {"pair": pair_id}),
-            }
-        )
-        extra.pop("segregation_swaps_json", None)
-        collector.add(
-            SurfaceCandidate(
-                atoms=ads.attach(parent.atoms, placements),
-                family="adsorbate_state",
-                subtype=role,
-                parent_surface_structure_id=parent.structure_id,
-                parent_bulk_structure_id=parent.candidate.parent_bulk_structure_id,
-                config_payload={
-                    **parent.candidate.config_payload,
-                    "volmer_water_site": water_site.local_chemistry_class,
-                    "volmer_h_site": h_site.local_chemistry_class,
-                },
-                extra_fields=extra,
-            ),
-            composition_hypothesis_id=parent.composition_hypothesis_id,
-        )
+        for role, placements in (("volmer_initial", initial), ("volmer_final", final)):
+            counts = Counter(symbol for symbol, _ in placements)
+            extra = dict(parent.candidate.extra_fields)
+            extra.update(
+                {
+                    "adsorbate_state": role,
+                    "adsorption_site_id": water_site.site_id,
+                    "adsorbate_counts_json": json.dumps(dict(sorted(counts.items()))),
+                    "reaction_pair_id": pair_id,
+                    "reaction_pair_index": pair_index,
+                    "reaction_role": role,
+                    "reference_group_id": _group_id("rxn", {"pair": pair_id}),
+                }
+            )
+            extra.pop("segregation_swaps_json", None)
+            collector.add(
+                SurfaceCandidate(
+                    atoms=ads.attach(parent.atoms, placements),
+                    family="adsorbate_state",
+                    subtype=f"{role}{suffix}",
+                    parent_surface_structure_id=parent.structure_id,
+                    parent_bulk_structure_id=parent.candidate.parent_bulk_structure_id,
+                    config_payload={
+                        **parent.candidate.config_payload,
+                        "volmer_water_site": water_site.local_chemistry_class,
+                        "volmer_h_site": h_site.local_chemistry_class,
+                        # The CLASS alone no longer identifies a site once a
+                        # class can hold several representatives, so the
+                        # representative index travels with it.
+                        "volmer_water_site_representative_index": (
+                            water_site.representative_index
+                        ),
+                        "volmer_h_site_representative_index": (
+                            h_site.representative_index
+                        ),
+                        "volmer_pair_index": pair_index,
+                    },
+                    extra_fields=extra,
+                ),
+                composition_hypothesis_id=parent.composition_hypothesis_id,
+            )
 
 
 def _generate_oxygen_states(
@@ -1378,6 +1436,26 @@ def _generate_water_states(
     registry: dict[tuple[Any, ...], RegisteredSurface],
     config: SurfaceEnsembleConfig,
 ) -> None:
+    """Explicit-water precursors over TWO independent multiplicity axes.
+
+    * `explicit_water.packings_per_parent_state` -- independent solvent
+      realizations of one parent/state, under the entirely unchanged
+      density / thickness / minimum-distance policy;
+    * `explicit_water.volmer_pairs_per_parent` -- distinct reaction site
+      pairs the solvated endpoints are seeded on.
+
+    The axes are kept strictly separate and neither is allowed to multiply
+    the other by accident. A solvated ENDPOINT PAIR exists per (reaction
+    pair, packing); `solvated_clean` is not a reaction endpoint, so it
+    carries the packing axis alone and is emitted once per packing, from
+    the SAME solvent build as that packing's first pair -- which is exactly
+    what v1 did with its single build.
+
+    PAIR INTEGRITY: within one (pair, packing) the initial and final
+    endpoints are assembled from ONE solvent build and one designated
+    reactive molecule, so their spectator water is byte-identical by
+    construction. The two endpoints never sample solvent independently.
+    """
     settings = config.explicit_water
     parents = _resolve_parents(
         registry=registry,
@@ -1394,113 +1472,174 @@ def _generate_water_states(
             layers=parent.layers,
             config=config,
         )
-        selection = ads.select_volmer_pair_with_geometry(parent.atoms, sites, config)
+        selection = ads.select_volmer_pairs_with_geometry(
+            parent.atoms,
+            sites,
+            config,
+            max_pairs=settings.volmer_pairs_per_parent,
+        )
         if isinstance(selection, ads.VolmerSelectionFailure):
             collector.issues.append(
-                SurfaceGenerationIssue(
+                _volmer_failure_issue(
                     issue_code="solvated_volmer_unavailable",
-                    severity="warning",
-                    message=f"{parent.structure_id}: {selection.message}",
-                    structure_id=parent.structure_id,
-                    details_json=json.dumps(
-                        {
-                            "reason_code": selection.reason_code,
-                            "n_retained_sites": selection.n_sites,
-                            "retained_site_classes": selection.site_classes,
-                        },
-                        sort_keys=True,
-                    ),
-                )
-            )
-            continue
-        water_site, h_site = selection
-
-        # Reserve the active site BEFORE packing: the reactive molecule is
-        # later replaced by an adsorbed H2O / OH + H, and a spectator packed
-        # above that site would overlap it.
-        initial, final = ads.volmer_placements(
-            water_site=water_site, h_site=h_site, config=config
-        )
-        reserved = [position for _symbol, position in (*initial, *final)]
-
-        seed = derive_seed(config.project_seed, "solvent", parent.structure_id)
-        try:
-            solvent_seed = solvent.build_solvent_seed(
-                atoms=parent.atoms,
-                config=config,
-                seed=seed,
-                keep_out_positions=reserved,
-            )
-        except Exception as exc:  # noqa: BLE001
-            collector.issues.append(
-                SurfaceGenerationIssue(
-                    issue_code="water_packing_failed",
-                    severity="warning",
-                    message=f"{parent.structure_id}: {exc}",
-                    structure_id=parent.structure_id,
+                    parent=parent,
+                    selection=selection,
                 )
             )
             continue
 
-        active_point = np.array([water_site.x_A, water_site.y_A, water_site.z_A])
-        reactive_index = solvent.choose_reactive_molecule(solvent_seed, active_point)
-        pair_id = ads.reaction_pair_id(parent.structure_id, "solvated_volmer")
-        bounds = json.dumps(
-            solvent.solvent_bounds_payload(solvent_seed), sort_keys=True
-        )
+        base_seed = derive_seed(config.project_seed, "solvent", parent.structure_id)
         group = _group_id("sol", {"parent": parent.structure_id})
 
-        states = (
-            ("solvated_clean", None, None, None),
-            ("solvated_volmer_initial", reactive_index, initial, pair_id),
-            ("solvated_volmer_final", reactive_index, final, pair_id),
-        )
-        for state, replaced, placements, reaction in states:
-            atoms = solvent.assemble_solvated(
-                solvent_seed,
-                reactive_index=replaced,
-                reactive_placements=placements,
-            )
-            extra = dict(parent.candidate.extra_fields)
-            extra.update(
-                {
-                    "adsorbate_state": state,
-                    "n_water": solvent_seed["n_water"],
-                    "solvent_seed": seed,
-                    "target_water_density_g_cm3": settings.target_density_g_cm3,
-                    "realized_nominal_water_density_g_cm3": round(
-                        float(solvent_seed["realized_density_g_cm3"]), 8
-                    ),
-                    "solvent_region_bounds_json": bounds,
-                    "reference_group_id": (
-                        _group_id("rxn", {"pair": reaction}) if reaction else group
-                    ),
-                    "reaction_pair_id": reaction,
-                    "reaction_role": state if reaction else None,
-                    "adsorption_site_id": water_site.site_id if reaction else None,
-                }
-            )
-            extra.pop("segregation_swaps_json", None)
-            collector.add(
-                SurfaceCandidate(
-                    atoms=atoms,
-                    family="explicit_water_precursor",
-                    subtype=state,
-                    parent_surface_structure_id=parent.structure_id,
-                    parent_bulk_structure_id=parent.candidate.parent_bulk_structure_id,
-                    seed=seed,
-                    config_payload={
-                        **parent.candidate.config_payload,
-                        "solvent_state": state,
-                        "n_water": solvent_seed["n_water"],
-                        "target_density_g_cm3": settings.target_density_g_cm3,
-                        "solvent_thickness_A": settings.solvent_thickness_A,
-                        "packing_restarts": solvent_seed["restarts"],
-                    },
-                    extra_fields=extra,
-                ),
-                composition_hypothesis_id=parent.composition_hypothesis_id,
-            )
+        for packing_index in range(settings.packings_per_parent_state):
+            seed = solvent.packing_seed(base_seed, packing_index)
+            for pair_index, (water_site, h_site) in enumerate(selection):
+                # Reserve the active site BEFORE packing: the reactive
+                # molecule is later replaced by an adsorbed H2O / OH + H,
+                # and a spectator packed above that site would overlap it.
+                initial, final = ads.volmer_placements(
+                    water_site=water_site, h_site=h_site, config=config
+                )
+                reserved = [position for _symbol, position in (*initial, *final)]
+                try:
+                    solvent_seed = solvent.build_solvent_seed(
+                        atoms=parent.atoms,
+                        config=config,
+                        seed=seed,
+                        keep_out_positions=reserved,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    collector.issues.append(
+                        SurfaceGenerationIssue(
+                            issue_code="water_packing_failed",
+                            severity="warning",
+                            message=(
+                                f"{parent.structure_id} (pair {pair_index}, "
+                                f"packing {packing_index}): {exc}"
+                            ),
+                            structure_id=parent.structure_id,
+                        )
+                    )
+                    continue
+
+                active_point = np.array(
+                    [water_site.x_A, water_site.y_A, water_site.z_A]
+                )
+                reactive_index = solvent.choose_reactive_molecule(
+                    solvent_seed, active_point
+                )
+                pair_id = ads.reaction_pair_id(
+                    parent.structure_id,
+                    "solvated_volmer",
+                    pair_index=pair_index,
+                    packing_index=packing_index,
+                )
+                bounds = json.dumps(
+                    solvent.solvent_bounds_payload(solvent_seed), sort_keys=True
+                )
+                suffix = realization_suffix(
+                    pair_index=pair_index, packing_index=packing_index
+                )
+
+                states: list[tuple[str, int | None, Any, str | None]] = []
+                if pair_index == 0:
+                    # `solvated_clean` belongs to the PACKING, not to a
+                    # reaction pair, so it is emitted once per packing.
+                    states.append(("solvated_clean", None, None, None))
+                states.extend(
+                    [
+                        ("solvated_volmer_initial", reactive_index, initial, pair_id),
+                        ("solvated_volmer_final", reactive_index, final, pair_id),
+                    ]
+                )
+
+                for state, replaced, placements, reaction in states:
+                    atoms = solvent.assemble_solvated(
+                        solvent_seed,
+                        reactive_index=replaced,
+                        reactive_placements=placements,
+                    )
+                    # A clean state has no pair identity; its subtype and
+                    # provenance carry the packing axis only.
+                    state_suffix = (
+                        suffix
+                        if reaction
+                        else realization_suffix(packing_index=packing_index)
+                    )
+                    extra = dict(parent.candidate.extra_fields)
+                    extra.update(
+                        {
+                            "adsorbate_state": state,
+                            "n_water": solvent_seed["n_water"],
+                            "solvent_seed": seed,
+                            "water_packing_index": packing_index,
+                            "reaction_pair_index": pair_index if reaction else None,
+                            "target_water_density_g_cm3": settings.target_density_g_cm3,
+                            "realized_nominal_water_density_g_cm3": round(
+                                float(solvent_seed["realized_density_g_cm3"]), 8
+                            ),
+                            "solvent_region_bounds_json": bounds,
+                            "reference_group_id": (
+                                _group_id("rxn", {"pair": reaction})
+                                if reaction
+                                else _group_id(
+                                    "sol",
+                                    {
+                                        "parent": parent.structure_id,
+                                        "packing_index": packing_index,
+                                    },
+                                )
+                                if packing_index
+                                else group
+                            ),
+                            "reaction_pair_id": reaction,
+                            "reaction_role": state if reaction else None,
+                            "adsorption_site_id": (
+                                water_site.site_id if reaction else None
+                            ),
+                        }
+                    )
+                    extra.pop("segregation_swaps_json", None)
+                    collector.add(
+                        SurfaceCandidate(
+                            atoms=atoms,
+                            family="explicit_water_precursor",
+                            subtype=f"{state}{state_suffix}",
+                            parent_surface_structure_id=parent.structure_id,
+                            parent_bulk_structure_id=(
+                                parent.candidate.parent_bulk_structure_id
+                            ),
+                            seed=seed,
+                            config_payload={
+                                **parent.candidate.config_payload,
+                                "solvent_state": state,
+                                "n_water": solvent_seed["n_water"],
+                                "target_density_g_cm3": settings.target_density_g_cm3,
+                                "solvent_thickness_A": settings.solvent_thickness_A,
+                                "packing_restarts": solvent_seed["restarts"],
+                                "water_packing_index": packing_index,
+                                **(
+                                    {
+                                        "volmer_pair_index": pair_index,
+                                        "volmer_water_site": (
+                                            water_site.local_chemistry_class
+                                        ),
+                                        "volmer_h_site": h_site.local_chemistry_class,
+                                        "volmer_water_site_representative_index": (
+                                            water_site.representative_index
+                                        ),
+                                        "volmer_h_site_representative_index": (
+                                            h_site.representative_index
+                                        ),
+                                    }
+                                    if reaction
+                                    else {}
+                                ),
+                            },
+                            extra_fields=extra,
+                        ),
+                        composition_hypothesis_id=parent.composition_hypothesis_id,
+                    )
 
 
 # --- Output ----------------------------------------------------------------

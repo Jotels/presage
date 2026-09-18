@@ -1540,3 +1540,258 @@ def test_stepped_layout_generation_is_deterministic(small_bulk_ensemble, tmp_pat
         ]
 
     assert run("a") == run("b")
+
+
+# --- Interface-state multiplicity (v2 capabilities) ------------------------
+
+
+def _catalytic(tmp_path, bulk_config, **overrides):
+    """Run the backbone plus the catalytic and explicit-water stages.
+
+    The interface multiplicity axes all live downstream of the clean
+    slabs, so the ordered/defect/oxygen stages are skipped to keep this
+    fast without weakening what is asserted.
+    """
+    from datetime import UTC, datetime
+
+    from presage.ensemble.surface.generator import (
+        _Collector,
+        _generate_catalytic_states,
+        _generate_disordered,
+        _generate_water_states,
+    )
+
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    config = small_surface_config(tmp_path, **overrides)
+    collector = _Collector(
+        root=tmp_path / "out",
+        config=config,
+        created_at=datetime(2024, 1, 1, tzinfo=UTC),
+    )
+    registry: dict = {}
+    _generate_disordered(
+        collector=collector,
+        registry=registry,
+        config=config,
+        bulk_config=bulk_config,
+        composition_ids={},
+    )
+    _generate_catalytic_states(collector=collector, registry=registry, config=config)
+    _generate_water_states(collector=collector, registry=registry, config=config)
+    return config, collector
+
+
+def _volmer_records(collector):
+    return [
+        r
+        for r in collector.records
+        if r.family == "adsorbate_state" and r.subtype.startswith("volmer_")
+    ]
+
+
+def _water_records(collector, state: str):
+    return [
+        r
+        for r in collector.records
+        if r.family == "explicit_water_precursor" and r.adsorbate_state == state
+    ]
+
+
+def test_frozen_config_emits_one_representative_one_pair_one_packing(
+    small_bulk_ensemble, tmp_path
+):
+    """The frozen-v1 regression guard for all three interface axes."""
+    config, collector = _catalytic(tmp_path, small_bulk_ensemble["config"])
+    assert config.adsorption_sites.representatives_per_site_class == 1
+    assert config.volmer.pairs_per_parent == 1
+    assert config.explicit_water.packings_per_parent_state == 1
+    assert config.explicit_water.volmer_pairs_per_parent == 1
+
+    # One site per class per parent.
+    for parent in {s.parent_surface_structure_id for s in collector.sites}:
+        classes = [
+            s.local_chemistry_class
+            for s in collector.sites
+            if s.parent_surface_structure_id == parent
+        ]
+        assert len(classes) == len(set(classes))
+    assert all(s.representative_index == 0 for s in collector.sites)
+
+    # One dry pair per parent, and one solvent packing per water parent.
+    for record in _volmer_records(collector):
+        assert "#" not in record.subtype
+        assert record.reaction_pair_index in (None, 0)
+    for record in collector.records:
+        if record.family == "explicit_water_precursor":
+            assert "#" not in record.subtype
+            assert record.water_packing_index in (None, 0)
+    for parent, group in Counter(
+        r.parent_surface_structure_id
+        for r in _water_records(collector, "solvated_clean")
+    ).items():
+        assert group == 1, parent
+
+
+def test_two_representatives_add_adsorbate_states_without_new_site_classes(
+    small_bulk_ensemble, tmp_path
+):
+    _, v1 = _catalytic(tmp_path / "v1", small_bulk_ensemble["config"])
+    _, v2 = _catalytic(
+        tmp_path / "v2",
+        small_bulk_ensemble["config"],
+        adsorption_sites={"representatives_per_site_class": 2},
+    )
+
+    def _classes(collector):
+        return {
+            (s.parent_surface_structure_id, s.local_chemistry_class)
+            for s in collector.sites
+        }
+
+    # No class appears or disappears: only members within a class.
+    assert _classes(v2) == _classes(v1)
+    assert len(v2.sites) > len(v1.sites)
+    assert {s.representative_index for s in v2.sites} == {0, 1}
+
+    def _ads(collector):
+        return [
+            r
+            for r in collector.records
+            if r.family == "adsorbate_state" and not r.subtype.startswith("volmer_")
+        ]
+
+    v1_ads, v2_ads = _ads(v1), _ads(v2)
+    assert len(v2_ads) > len(v1_ads)
+    # Every v1 adsorbate state survives unchanged as representative 0.
+    v1_ids = {r.structure_id for r in v1_ads}
+    assert v1_ids <= {r.structure_id for r in v2_ads}
+    for record in v2_ads:
+        if record.structure_id in v1_ids:
+            assert record.site_representative_index == 0
+            assert "#" not in record.subtype
+        else:
+            assert record.site_representative_index is not None
+
+
+def test_two_volmer_pairs_give_two_complete_distinct_endpoint_pairs(
+    small_bulk_ensemble, tmp_path
+):
+    _, v1 = _catalytic(tmp_path / "v1", small_bulk_ensemble["config"])
+    _, v2 = _catalytic(
+        tmp_path / "v2",
+        small_bulk_ensemble["config"],
+        volmer={"pairs_per_parent": 2},
+    )
+
+    v1_pairs = Counter(r.reaction_pair_id for r in _volmer_records(v1))
+    v2_pairs = Counter(r.reaction_pair_id for r in _volmer_records(v2))
+    assert v1_pairs and set(v1_pairs.values()) == {2}
+    assert set(v2_pairs.values()) == {2}
+    # At least one parent genuinely produced a second distinct pair, and
+    # every v1 pair ID survives unchanged as pair 0.
+    assert len(v2_pairs) > len(v1_pairs)
+    assert set(v1_pairs) <= set(v2_pairs)
+
+    by_parent: dict[str, set[int]] = {}
+    for record in _volmer_records(v2):
+        by_parent.setdefault(record.parent_surface_structure_id, set()).add(
+            record.reaction_pair_index
+        )
+    assert any(indices == {0, 1} for indices in by_parent.values())
+    # Never more than the requested upper bound.
+    assert all(indices <= {0, 1} for indices in by_parent.values())
+
+
+def test_three_packings_give_three_distinct_solvent_realizations(
+    small_bulk_ensemble, tmp_path
+):
+    _, v1 = _catalytic(tmp_path / "v1", small_bulk_ensemble["config"])
+    _, v2 = _catalytic(
+        tmp_path / "v2",
+        small_bulk_ensemble["config"],
+        explicit_water={"packings_per_parent_state": 3},
+    )
+
+    v1_clean = _water_records(v1, "solvated_clean")
+    v2_clean = _water_records(v2, "solvated_clean")
+    assert len(v2_clean) == 3 * len(v1_clean)
+    # Packing 0 is the unchanged v1 structure and the unchanged v1 seed.
+    v1_by_parent = {r.parent_surface_structure_id: r for r in v1_clean}
+    for record in v2_clean:
+        if record.water_packing_index == 0:
+            original = v1_by_parent[record.parent_surface_structure_id]
+            assert record.structure_id == original.structure_id
+            assert record.solvent_seed == original.solvent_seed
+    # Three distinct deterministic seeds and three distinct structures.
+    for parent in v1_by_parent:
+        group = [r for r in v2_clean if r.parent_surface_structure_id == parent]
+        assert sorted(r.water_packing_index for r in group) == [0, 1, 2]
+        assert len({r.solvent_seed for r in group}) == 3
+        assert len({r.structure_id for r in group}) == 3
+
+
+def test_a_solvated_pair_shares_its_own_packing_in_both_endpoints(
+    small_bulk_ensemble, tmp_path
+):
+    """Pair integrity per (pair, packing), across BOTH interface axes."""
+    _, collector = _catalytic(
+        tmp_path,
+        small_bulk_ensemble["config"],
+        explicit_water={
+            "packings_per_parent_state": 2,
+            "volmer_pairs_per_parent": 2,
+        },
+    )
+    solvated = [
+        r
+        for r in collector.records
+        if r.family == "explicit_water_precursor" and r.reaction_pair_id
+    ]
+    assert solvated
+    groups: dict[str, list] = {}
+    for record in solvated:
+        groups.setdefault(record.reaction_pair_id, []).append(record)
+
+    axes = set()
+    for pair_id, members in groups.items():
+        assert len(members) == 2, pair_id
+        # One pair ID is exactly one (pair index, packing index).
+        assert len({r.reaction_pair_index for r in members}) == 1
+        assert len({r.water_packing_index for r in members}) == 1
+        # Both endpoints came out of ONE solvent build.
+        assert len({r.solvent_seed for r in members}) == 1
+        assert len({r.n_water for r in members}) == 1
+        assert {r.reaction_role for r in members} == {
+            "solvated_volmer_initial",
+            "solvated_volmer_final",
+        }
+        axes.add((members[0].reaction_pair_index, members[0].water_packing_index))
+
+    # Both axes are realized, and they multiply without collapsing.
+    assert {pair for pair, _packing in axes} == {0, 1}
+    assert {packing for _pair, packing in axes} == {0, 1}
+    assert len(axes) == 4
+
+
+def test_interface_multiplicity_generation_is_deterministic(
+    small_bulk_ensemble, tmp_path
+):
+    overrides = {
+        "adsorption_sites": {"representatives_per_site_class": 2},
+        "volmer": {"pairs_per_parent": 2},
+        "explicit_water": {
+            "packings_per_parent_state": 2,
+            "volmer_pairs_per_parent": 2,
+        },
+    }
+    _, first = _catalytic(tmp_path / "a", small_bulk_ensemble["config"], **overrides)
+    _, second = _catalytic(tmp_path / "b", small_bulk_ensemble["config"], **overrides)
+
+    assert [(r.structure_id, r.subtype) for r in first.records] == [
+        (r.structure_id, r.subtype) for r in second.records
+    ]
+    assert [(s.site_id, s.representative_index) for s in first.sites] == [
+        (s.site_id, s.representative_index) for s in second.sites
+    ]
+    # Every emitted structure is distinct: no axis produced a duplicate.
+    assert len({r.structure_id for r in first.records}) == len(first.records)

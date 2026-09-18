@@ -722,7 +722,19 @@ def _build_interfaces(
     ):
         family = str(row["family"])
         if family == "explicit_water_precursor":
-            joint[("water", str(row["parent_surface_structure_id"]))].append(row)
+            # One solvent packing is one materialization. Two packings of
+            # one parent are two different solvent boxes and must NOT share
+            # a materialization node, so the group is keyed by the parent
+            # AND the realization axes. `solvated_clean` has no pair of its
+            # own and joins pair 0 of its packing -- exactly the grouping
+            # v1 had, where there was only ever one packing and one pair.
+            joint[
+                (
+                    "water",
+                    f"{row['parent_surface_structure_id']}"
+                    f"{keys.water_group_discriminator(row)}",
+                )
+            ].append(row)
         elif pd.notna(row["reaction_pair_id"]):
             joint[("volmer", str(row["reaction_pair_id"]))].append(row)
         else:
@@ -826,10 +838,14 @@ def _build_interfaces(
                     **keys.child_materialization_recipe(member),
                 }
             )
+        # The group key must distinguish two pairs or two packings of one
+        # parent, or two materialization nodes would claim one hypothesis
+        # key. Realization 0 keeps the unsuffixed frozen v1 key.
+        group_suffix = keys.joint_group_suffix(members)
         group_key = (
-            f"{parent_key}/volmer_pair"
+            f"{parent_key}/volmer_pair{group_suffix}"
             if group_kind == "volmer"
-            else f"{parent_key}/water_pack"
+            else f"{parent_key}/water_pack{group_suffix}"
         )
         recipe = {
             "kind": (
