@@ -466,24 +466,40 @@ def select_production_site(
     *,
     sites: list[AdsorptionSiteRecord],
     requested_class: str,
+    representative_index: int = 0,
 ) -> AdsorptionSiteRecord:
-    """Pick the production site matching the REQUESTED chemistry class.
+    """Pick the production site matching the REQUESTED site identity.
 
     Site enumeration is re-run on the relaxed parent, so the geometry has
-    moved. What must not move is the chemistry: an `ontop_Mo` hypothesis
-    stays an `ontop_Mo` hypothesis or it is blocked. Ties break on site ID
-    so the choice is deterministic.
+    moved. What must not move is the identity: an `ontop_Mo` hypothesis
+    stays an `ontop_Mo` hypothesis, and the SECOND distinct representative
+    of a class stays the second, or the node is blocked. Ties break on site
+    ID so the choice is deterministic.
+
+    `representative_index` defaults to 0, so a frozen v1 hypothesis -- and
+    any catalog built with the default one representative per class -- is
+    resolved exactly as before this axis existed.
     """
-    matches = sorted(
-        (s for s in sites if s.local_chemistry_class == requested_class),
-        key=lambda s: s.site_id,
-    )
-    if not matches:
+    in_class = [s for s in sites if s.local_chemistry_class == requested_class]
+    if not in_class:
         available = sorted({s.local_chemistry_class for s in sites})
         raise MaterializationBlocked(
             f"local chemistry class {requested_class!r} does not exist on the "
             f"relaxed production parent (available: {available}). Substituting "
             "a different class would silently change the hypothesis."
+        )
+    matches = sorted(
+        (s for s in in_class if s.representative_index == representative_index),
+        key=lambda s: s.site_id,
+    )
+    if not matches:
+        available_indices = sorted({s.representative_index for s in in_class})
+        raise MaterializationBlocked(
+            f"local chemistry class {requested_class!r} exposes only "
+            f"representative(s) {available_indices} on the relaxed production "
+            f"parent, not representative {representative_index}. The requested "
+            "distinct site does not physically exist here; substituting "
+            "another representative would silently change the hypothesis."
         )
     return matches[0]
 
@@ -507,7 +523,11 @@ def materialize_adsorbate(
         config=config,
         n_layers=n_layers,
     )
-    site = select_production_site(sites=sites, requested_class=requested_class)
+    site = select_production_site(
+        sites=sites,
+        requested_class=requested_class,
+        representative_index=int(recipe.get("site_representative_index", 0) or 0),
+    )
     placements = ads.build_adsorbate_placements(
         adsorbate=adsorbate, site=site, config=config
     )
@@ -594,9 +614,6 @@ def materialize_dry_volmer_pair(
     checks).
     """
     members = recipe["members"]
-    water_class = str(members[0]["water_site_class"])
-    h_class = str(members[0]["h_site_class"])
-
     sites = _site_catalog(
         relaxed_parent,
         parent_structure_id=parent_structure_id,
@@ -604,9 +621,9 @@ def materialize_dry_volmer_pair(
         config=config,
         n_layers=n_layers,
     )
-    water_site = select_production_site(sites=sites, requested_class=water_class)
-    h_candidates = [s for s in sites if s.site_id != water_site.site_id]
-    h_site = select_production_site(sites=h_candidates, requested_class=h_class)
+    water_site, h_site = resolve_recorded_pair_sites(
+        sites=sites, pair_recipe=members[0]
+    )
 
     initial, final = ads.volmer_placements(
         water_site=water_site, h_site=h_site, config=config
@@ -617,6 +634,39 @@ def materialize_dry_volmer_pair(
     }
     _assert_pair_integrity(states["volmer_initial"], states["volmer_final"])
     return states
+
+
+def resolve_recorded_pair_sites(
+    *,
+    sites: list[AdsorptionSiteRecord],
+    pair_recipe: dict[str, Any],
+) -> tuple[AdsorptionSiteRecord, AdsorptionSiteRecord]:
+    """The production sites of THE pair a hypothesis recorded.
+
+    Production must rebuild the pair the hypothesis names. Re-running the
+    selector here would always hand back pair 0, so a `pair_index=1`
+    hypothesis would silently be materialized as pair 0 -- two different
+    scientific questions answered by one structure.
+
+    The pair is therefore resolved from its recorded identity: the local
+    chemistry class AND the representative index of each of its two sites.
+    A frozen v1 recipe carries neither index, both default to 0, and on a
+    catalog with one representative per class that resolves to exactly the
+    site the old class-only match returned.
+    """
+    water_class = str(pair_recipe["water_site_class"])
+    h_class = str(pair_recipe["h_site_class"])
+    water_index = int(pair_recipe.get("water_site_representative_index", 0) or 0)
+    h_index = int(pair_recipe.get("h_site_representative_index", 0) or 0)
+
+    water_site = select_production_site(
+        sites=sites, requested_class=water_class, representative_index=water_index
+    )
+    h_candidates = [s for s in sites if s.site_id != water_site.site_id]
+    h_site = select_production_site(
+        sites=h_candidates, requested_class=h_class, representative_index=h_index
+    )
+    return water_site, h_site
 
 
 def _assert_pair_integrity(initial: Atoms, final: Atoms) -> None:
@@ -654,9 +704,17 @@ def materialize_explicit_water(
 
     Still a PRECURSOR: no molecular dynamics, no equilibration, and no K+,
     OH-, counterion, applied field or surface charge. The density and
-    thickness policy and the deterministic solvent seed are preserved, and
-    all three solvated states share ONE packing, so the initial and final
-    Volmer members have byte-identical spectator water before relaxation.
+    thickness policy are preserved, and the states of ONE (pair, packing)
+    group share ONE packing, so the initial and final Volmer members have
+    byte-identical spectator water before relaxation.
+
+    `solvent_seed` already carries the packing index (see
+    `production_solvent_seed`), so packing k re-packs as packing k rather
+    than collapsing onto the single v1 seed.
+
+    The reaction pair is resolved from the recorded pair identity where the
+    recipe carries one. A frozen v1 recipe carries none, and then -- and
+    only then -- the pair is re-selected here exactly as v1 re-selected it.
     """
     sites = _site_catalog(
         relaxed_parent,
@@ -665,13 +723,19 @@ def materialize_explicit_water(
         config=config,
         n_layers=n_layers,
     )
-    selection = ads.select_volmer_pair_with_geometry(relaxed_parent, sites, config)
-    if isinstance(selection, ads.VolmerSelectionFailure):
-        raise MaterializationBlocked(
-            f"solvated Volmer pair unavailable on the relaxed production "
-            f"parent: {selection.message}"
+    pair_recipe = _recorded_pair_recipe(recipe)
+    if pair_recipe is None:
+        selection = ads.select_volmer_pair_with_geometry(relaxed_parent, sites, config)
+        if isinstance(selection, ads.VolmerSelectionFailure):
+            raise MaterializationBlocked(
+                f"solvated Volmer pair unavailable on the relaxed production "
+                f"parent: {selection.message}"
+            )
+        water_site, h_site = selection
+    else:
+        water_site, h_site = resolve_recorded_pair_sites(
+            sites=sites, pair_recipe=pair_recipe
         )
-    water_site, h_site = selection
     initial, final = ads.volmer_placements(
         water_site=water_site, h_site=h_site, config=config
     )
@@ -701,6 +765,30 @@ def materialize_explicit_water(
     return states
 
 
-def production_solvent_seed(*, project_seed: int, hypothesis_key: str) -> int:
-    """Deterministic SHA256-derived solvent seed (never `hash()`)."""
-    return derive_seed(project_seed, "production_solvent", hypothesis_key)
+def _recorded_pair_recipe(recipe: dict[str, Any]) -> dict[str, Any] | None:
+    """The recorded Volmer pair identity of a joint water group, if any.
+
+    `solvated_clean` is not a reaction endpoint and carries no pair, so the
+    identity is taken from whichever member recorded one. Members of one
+    group are all realizations of the SAME (pair, packing), so any of them
+    answers; the planner emits them in sorted hypothesis-key order, so
+    taking the first that records a pair is deterministic.
+    """
+    for member in recipe.get("members", []):
+        if member.get("water_site_class") is not None:
+            return dict(member)
+    return None
+
+
+def production_solvent_seed(
+    *, project_seed: int, hypothesis_key: str, packing_index: int = 0
+) -> int:
+    """Deterministic SHA256-derived solvent seed (never `hash()`).
+
+    Packing 0 is the unchanged frozen v1 seed. Further packings derive
+    their own seed through the SAME rule the preview generator uses
+    (`presage.ensemble.surface.water.packing_seed`), so "packing k" means
+    one thing across preview and production.
+    """
+    base = derive_seed(project_seed, "production_solvent", hypothesis_key)
+    return solvent.packing_seed(base, packing_index)

@@ -263,8 +263,12 @@ def materialize_node(
         )
         produced = _label_members(states, members, role_key="role")
         diagnostics["jointly_materialized"] = sorted(produced)
+        diagnostics["reaction_pair_index"] = _group_index(recipe, "pair_index")
         return produced, diagnostics
 
+    # The packing index is carried by the recipe, so a production_v2 group
+    # re-packs the packing it names. Absent it is 0 -- the frozen v1 seed.
+    packing_index = _group_index(recipe, "water_packing_index")
     states = mat.materialize_explicit_water(
         recipe=recipe,
         relaxed_parent=parent,
@@ -272,14 +276,41 @@ def materialize_node(
         miller=miller,
         config=surface_config,
         solvent_seed=mat.production_solvent_seed(
-            project_seed=surface_config.project_seed, hypothesis_key=own_key
+            project_seed=surface_config.project_seed,
+            hypothesis_key=own_key,
+            packing_index=packing_index,
         ),
         n_layers=layers,
     )
     produced = _label_members(states, members, role_key="solvent_state")
     diagnostics["jointly_materialized"] = sorted(produced)
     diagnostics["explicit_water_is_precursor"] = True
+    diagnostics["water_packing_index"] = packing_index
+    diagnostics["reaction_pair_index"] = _group_index(recipe, "pair_index")
     return produced, diagnostics
+
+
+def _group_index(recipe: dict[str, Any], field: str) -> int:
+    """One realization index shared by every member of a joint group.
+
+    Members of a joint group are, by construction, the members of ONE
+    (pair, packing) realization, so their indices agree; disagreement would
+    mean the planner grouped two different realizations into one
+    materialization and is refused rather than silently resolved.
+    """
+    values = {
+        int(member.get(field, 0) or 0)
+        for member in recipe.get("members", [])
+        if member.get(field) is not None
+    }
+    if not values:
+        return 0
+    if len(values) > 1:
+        raise mat.MaterializationBlocked(
+            f"joint materialization group mixes {field} values {sorted(values)}; "
+            "one materialization cannot stand for two different realizations"
+        )
+    return values.pop()
 
 
 def _label_members(

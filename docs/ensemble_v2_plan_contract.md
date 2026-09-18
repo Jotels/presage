@@ -90,17 +90,17 @@ splits, exactly and without overlap, into
 
 The global `projected_v2_blocked_on_new_generator_capability` is the sum
 of those remainders, **not** the total deficit of every stratum that needs
-new code for part of its target. A stratum with a mixed target contributes
-only its unsupported part: catalytic adsorption asks for
-2 parent layouts x 2 representatives per site class, and the parent-layout
-factor is reachable today, so for N v1 site classes only 2N of the 3N
-deficit is blocked, not 3N.
+new code for part of its target. That accounting is unchanged; what has
+changed is its result. **Every generator multiplicity dimension the
+reviewed v2 policy asks for now exists, so that global figure is zero and
+the whole deficit sits in `deficit_reachable_with_current_code`.**
 
 Capabilities reachable today by config alone: SQS replicates, melt-quench
 replicates, disordered-surface layouts, adsorption parent layouts, oxygen
-parent realizations, and -- since the structural-replication change
-described below -- distortion SQS parents, segregation parent layouts and
-stepped layouts.
+parent realizations, distortion SQS parents, segregation parent layouts,
+stepped layouts, and -- since the interface-multiplicity change described
+below -- site-class representatives, explicit-water packings and Volmer
+pairs per parent.
 
 ### Structural parent/layout replication is implemented
 
@@ -144,18 +144,61 @@ missing generator code. The segregation target stays
 realization still has to pass the per-parent chemical-validity gate --
 that is a validity outcome, not a missing capability.
 
-Capabilities that **do not exist yet** -- interface-state multiplicity,
-the next missing layer:
+### Interface-state multiplicity is implemented
 
-| capability | why it does not exist yet |
+The three INTERFACE multiplicity dimensions now exist in the generators
+too, which was the last missing layer:
+
+| capability | how it is reached |
 | --- | --- |
-| `surface_site_class_representatives` | `build_site_catalog` keeps one best candidate per local chemistry class |
-| `surface_explicit_water_seeds` | exactly one solvent seed is derived per parent structure ID |
-| `surface_volmer_pairs_per_parent` | `select_volmer_pair_with_geometry` returns a single pair |
+| `surface_site_class_representatives` | `AdsorptionSiteConfig.representatives_per_site_class` (default 1) with `representative_min_separation_A` (default 1.0 Å) drives `sites.select_class_representatives`: representative 0 is the v1 candidate, further ones are taken greedily in the same rank order only when they clear the in-plane periodic minimum-image floor |
+| `surface_explicit_water_seeds` | `ExplicitWaterConfig.packings_per_parent_state` (default 1) drives the packing loop, with `water.packing_seed` deriving packing 0 as the unchanged v1 seed and every further packing by SHA256 from the same parent/state identity |
+| `surface_volmer_pairs_per_parent` | `VolmerConfig.pairs_per_parent` and `ExplicitWaterConfig.volmer_pairs_per_parent` (both default 1) drive `adsorbates.select_volmer_pairs_with_geometry`, which pins pair 0 to the pair the canonical `representative_index == 0` subcatalog selects, then appends further pairs from the full catalog in plain ranking order -- no diversity re-ranking -- each through the unchanged v1 geometry gate; `select_volmer_pair_with_geometry` remains as the single-pair API |
+
+Four consequences are load-bearing:
+
+- **Frozen v1 configs still produce frozen v1 behaviour.** All five new
+  fields are additive with v1-preserving defaults, no existing field
+  changed meaning, and index 0 of every axis reproduces the v1 site, pair,
+  seed, structure ID, subtype and hypothesis key exactly. This holds even
+  when a *non-frozen* config enriches the catalog: expanding
+  `representatives_per_site_class` adds Volmer hypotheses and never
+  redefines the existing one, because pair 0 is resolved on the
+  representative-0 subcatalog.
+- **The axes stay separate.** Site-class representatives, Volmer pairs and
+  water packings multiply nothing but themselves; the dry and solvated
+  Volmer stages take their pair counts from separate fields; and a
+  hypothesis records each index in its own provenance field rather than in
+  one combined counter. `solvated_clean` is not a reaction endpoint and
+  carries the packing axis alone.
+- **Pair integrity is unchanged and now applies per realization.** Within
+  one (pair, packing) the initial and final endpoints come from one solvent
+  build and one designated reactive molecule, so their spectator water is
+  byte-identical by construction; `_assert_pair_integrity` and the
+  permanent PR4 reaction-pair audit still check it.
+- **Production rebuilds the realization the hypothesis names.** The pair's
+  site identities and the packing index are frozen into the materialization
+  recipe, so a `pair_index=1` hypothesis is not silently re-materialized as
+  pair 0 and a `packing_index=2` hypothesis is not collapsed onto the v1
+  seed. Two packings, or two pairs, are two materialization nodes.
+
+What this means for the plan: `adsorbates`, `explicit_water` and
+`volmer_endpoints` no longer report any of their deficit as blocked on
+missing generator code, so **no category does**.
+
+**Capability is not a guarantee of realization.** These targets stay upper
+bounds, and the honest failure modes are unchanged: a local site class may
+physically offer only one distinct representative, a parent may offer only
+one geometrically valid Volmer pair, and a requested packing may fail to
+place without overlaps under the unchanged solvent policy. In each case
+fewer structures are emitted and the shortfall is recorded as a generation
+issue -- nothing is fabricated to reach a count.
 
 No `production_v2` structures have been materialized: the generators can
-now express these dimensions, but nothing here generates a structure, runs
-UMA, or creates a campaign, and `production_v1` is untouched.
+now express every dimension the policy asks for, but nothing here generates
+a structure, runs UMA, or creates a campaign, and `production_v1` is
+untouched. **The next step is materialization/estimation of a
+production_v2 campaign, not another capability-design change.**
 
 ## Scientific invariants the policy encodes
 
@@ -200,7 +243,10 @@ UMA, or creates a campaign, and `production_v1` is untouched.
   count.
 - Explicit-water states remain **precursor** hypotheses under the unchanged
   density / thickness / minimum-distance policy. They are not, and are
-  never presented as, equilibrated electrolyte structures.
+  never presented as, equilibrated electrolyte structures. The packing
+  target is an upper bound (`target_projection_basis = upper_bound`): a
+  packing that cannot be placed without overlaps is recorded as a failure
+  rather than shipped.
 - Volmer endpoint targets are parent layouts x distinct site-pairs per
   parent x endpoints per pair, with the parent-layout factor taken from the
   catalytic adsorption policy and applied only where parent replication is

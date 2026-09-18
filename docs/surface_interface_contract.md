@@ -354,11 +354,38 @@ periodic minimum-image distances -- `ontop_Ni`, `ontop_Mo`, `bridge_NiMo`,
 `hollow_Ni2Mo` with zero coordinating Ni; this classification exists
 because that happened.)
 
-At most **one representative per local-chemistry class** is retained, and
-at most eight classes per surface, ranked by a configured priority. This
-keeps the ensemble compact while preserving chemical diversity. **A
-retained site is never claimed to be the lowest-energy site** -- PR4 has
-computed no energies and cannot make that claim.
+Up to `adsorption_sites.representatives_per_site_class` representatives
+per local-chemistry class are retained, and at most eight classes per
+surface, ranked by a configured priority. This keeps the ensemble compact
+while preserving chemical diversity. **A retained site is never claimed to
+be the lowest-energy site** -- PR4 has computed no energies and cannot
+make that claim.
+
+The representative count defaults to **1**, which is the frozen v1 catalog
+site-for-site and ID-for-ID. Above 1 the axis works strictly *within* an
+existing class -- it never splits, merges or invents a class:
+
+- representative 0 is exactly the candidate a one-representative catalog
+  retains, the lowest canonical `(x, y, z)` of its class;
+- further representatives are taken greedily in that same deterministic
+  rank order, and only when they clear
+  `adsorption_sites.representative_min_separation_A` (default 1.0 Å) from
+  every already-selected representative under the **in-plane periodic
+  minimum image**. That one rule rejects exact duplicates, periodic images
+  and near-coincident points alike;
+- the count is an **upper bound**. A class whose only other members sit
+  inside that floor yields exactly one representative; no
+  symmetry-equivalent duplicate is ever fabricated to reach a number.
+
+The floor is deliberately not reused from `sanity.min_nonbonded_A`
+(1.60 Å): the canonical pair of genuinely different same-class sites, the
+fcc and hcp hollows of a close-packed (111) surface, are only ~1.44 Å apart
+on Ni, so that threshold would reject the very case this axis exists for.
+
+Each site records its `representative_index` alongside its class, and that
+index travels with the hypothesis into the adsorbate subtype, the
+production hypothesis key and the materialization recipe, so two
+representatives of one class are never confusable.
 
 Adsorbates are placed at config-driven anchor heights above the site:
 H (1.5 Å), O and OH (1.8 Å), H2O (2.2 Å), with O-H bond lengths and H-O-H
@@ -390,6 +417,54 @@ the nonbonded distance floor is accepted. Where no partner site yields an
 acceptable geometry, a `volmer_pair_unavailable` warning is recorded and
 the pair is skipped -- PR4 does not ship an H···H contact at 1.3 Å and call
 it a reaction state.
+
+`volmer.pairs_per_parent` (default 1, the frozen v1 single pair) asks for
+up to N **distinct** valid pairs on one parent. Candidates are ranked by
+exactly that same heuristic -- Mo-preferred water site first, then the
+partner order above -- and every pair, the first and every further one,
+passes the identical geometry gate; none is ever waived to reach a count.
+
+**Pair 0 is expansion-safe.** Enriching the site catalog
+(`adsorption_sites.representatives_per_site_class > 1`) introduces new
+candidate partner sites, and a new representative can be nearer to the
+water site than the v1 partner and so outrank it. That would *redefine*
+the existing v1 hypothesis rather than add to it, so pair 0 is pinned
+explicitly:
+
+1. the `representative_index == 0` sites form the canonical v1
+   subcatalog -- exactly the catalog a frozen single-representative run
+   produced;
+2. the unchanged v1 single-pair logic runs on that subcatalog;
+3. if it yields a pair, **that** pair is pair 0, whatever the fuller
+   catalog would rank first;
+4. further pairs then come from the full catalog ranking, in that
+   ranking's own order;
+5. only when the canonical subcatalog genuinely admits no valid pair may
+   the full catalog supply pair 0 instead -- a surface the richer catalog
+   rescues is reported as having a pair, not as a deficit.
+
+**Distinct is not disjoint.** After pair 0, further pairs are taken in
+plain ranking order. Sharing a site does not make two pairs the same
+hypothesis: `(water A, H C)` is a different reaction from
+`(water A, H B)`, so a higher-ranked valid pair is never skipped in
+favour of a lower-ranked disjoint one. Ranking order is scientific; pair
+diversity is not a criterion here.
+
+Only genuine **equivalence** removes a candidate: the same two sites with
+the roles reversed, sites that coincide numerically, or a pair that
+*realizes* an endpoint geometry an already-selected pair realizes. The
+last case is real -- the initial endpoint is an intact H2O oriented away
+from the H partner, so two partners collinear with the water site build a
+byte-identical `volmer_initial`. Such a pair cannot be persisted as an
+independent pair at all (one of its two endpoints would be dropped as an
+exact duplicate, leaving a half pair), so it is not counted as additional
+coverage. Each selected pair gets its own `reaction_pair_id`, its own
+initial and final endpoints, and its own recorded site identities.
+
+Existence is still decided by the **preferred** water site alone, exactly
+as before: if the site the heuristic wants the water on admits no
+acceptable partner, the parent is reported as having no Volmer pair rather
+than demoting the water to a less-preferred site to manufacture one.
 
 ### 8.2 Oxygen coverage
 
@@ -441,10 +516,34 @@ potential. PR4 models a neutral water-metal interface. Potential- and
 pH-dependent treatment (and the reference-electrode bookkeeping it
 requires) belongs to later work and is not faked here.
 
-The three states of one solvent seed share a **byte-identical spectator
-set** -- only the single designated reactive molecule differs between them.
-That is what makes the solvated reaction pair comparable rather than a
-comparison of two unrelated solvent configurations.
+The states of one solvent seed share a **byte-identical spectator set** --
+only the single designated reactive molecule differs between them. That is
+what makes the solvated reaction pair comparable rather than a comparison
+of two unrelated solvent configurations.
+
+Two independent multiplicity axes live here, and they are never allowed to
+multiply each other by accident:
+
+- `explicit_water.packings_per_parent_state` (default 1) is how many
+  independent solvent realizations are packed per parent/state, under the
+  entirely unchanged density / thickness / minimum-distance policy.
+  Packing 0 *is* the frozen v1 seed and the frozen v1 geometry; every
+  further packing derives its own seed by SHA256 from the same scientific
+  parent/state identity, never from a counter or from `hash()`.
+- `explicit_water.volmer_pairs_per_parent` (default 1) is how many
+  distinct reaction site pairs the solvated endpoints are seeded on. It is
+  deliberately separate from `volmer.pairs_per_parent`: the dry and
+  solvated families are different hypotheses with different costs.
+
+A solvated endpoint pair therefore exists per (reaction pair, packing), and
+**within one such realization the initial and final endpoints come from one
+solvent build and one designated reactive molecule** -- they never sample
+solvent independently. `solvated_clean` is not a reaction endpoint, so it
+carries the packing axis alone and is emitted once per packing, from the
+same build as that packing's first pair, which is exactly what v1 did with
+its single build. A packing that cannot be placed without overlaps is
+recorded as a `water_packing_failed` issue rather than shipped: requesting
+three packings is a request, not a guarantee.
 
 ---
 
@@ -471,6 +570,35 @@ angle. Conversely, a 1.7 Å metal-metal contact is a real defect that a
 floor loose enough to permit O-H would miss. Validation therefore groups
 atoms into molecules first (each H assigned to its nearest O within bonding
 range) and excludes intramolecular pairs from the nonbonded check.
+
+### 10.1 Output schema version and environment provenance
+
+`SURFACE_GENERATION_SCHEMA_VERSION` describes the **persisted record
+layout**, not the scientific config. It is **2** for newly generated
+ensembles, having been bumped when the v2 interface axes added
+`site_representative_index`, `reaction_pair_index` and
+`water_packing_index` to `SurfaceStructureRecord` and
+`representative_index` to `AdsorptionSiteRecord`.
+
+The bump is backward compatible in both directions that matter:
+
+- every new field has a default that reproduces the v1 single
+  realization, so a stored schema-1 row that carries none of them still
+  loads and still means what it meant;
+- the frozen v1 `generation_manifest.json` is **not** rewritten. It keeps
+  reporting `generation_schema_version: 1`, which is the schema it was
+  actually generated under; relabelling it would be a provenance lie.
+
+The scientific config schema is deliberately **unchanged** -- the record
+layout grew, the science did not.
+
+The manifest's `package_versions` records `scipy` and `spglib` alongside
+the existing entries. The adsorption-site catalog is symmetry-reduced
+through pymatgen's `AdsorbateSiteFinder`, which reaches spglib for the
+surface symmetry and scipy for the neighbour work, and which sites survive
+that reduction has drifted with those versions in practice. An ensemble
+that does not record them cannot be audited against the environment that
+produced its site catalog.
 
 `presage ensemble audit-surface` re-derives everything independently from
 the on-disk JSON rather than trusting the tables: structure IDs, file

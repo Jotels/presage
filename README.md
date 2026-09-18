@@ -451,24 +451,28 @@ not a fitted model.**
 
 `plan-v2` **executes no calculation**: it generates no structure, loads no
 UMA checkpoint and submits no Slurm job. Where a target needs a generator
-that does not exist -- distortions from several SQS parents, segregation on
-several parent layouts, stepped-surface layouts, a second representative
-per local adsorption-site class, several solvent packings per parent
-state, a second Volmer site-pair per parent -- the plan says so explicitly
-and names the gap, rather than emitting a plan entry that cannot be
-materialized.
+that does not exist, the plan says so explicitly and names the gap, rather
+than emitting a plan entry that cannot be materialized.
 
 That claim is made per unit of work, not per stratum. Each stratum reports
 a `current_code_ceiling` -- how much of its target the current generators
 could actually materialize -- so its deficit splits into
 `deficit_reachable_with_current_code` and
 `deficit_blocked_on_new_generator_capability`, and only the second is ever
-reported as blocked. Adsorption is the case that makes the distinction
-matter: replicating the parent layout is reachable today, while a second
-genuinely distinct representative of a local site class is not, so only
-the representative part of its deficit counts as blocked. The global
-"blocked on a generator that does not exist yet" figure is the sum of
-those per-stratum remainders.
+reported as blocked. The global "blocked on a generator that does not
+exist yet" figure is the sum of those per-stratum remainders.
+
+Every replication dimension the reviewed v2 policy asks for now exists in
+the generators -- SQS and melt-quench replicates, distortion parents,
+surface layouts, segregation parents, stepped layouts, several
+representatives per local adsorption-site class, several deterministic
+solvent packings per parent state, and several distinct Volmer site-pairs
+per parent -- so that figure is currently zero. Capability is not a
+guarantee of realization: these stay upper bounds, because a site class
+may physically offer one distinct representative, a parent one valid pair,
+and a packing may fail to place without overlaps. Each new dimension is an
+additive, v1-defaulted config field, so the frozen v1 configs still drive
+exactly the v1 generator behaviour.
 
 NEB follow-ups are proposed separately with an upper-bound candidate count
 that follows the projected Volmer pair count, and are never auto-required

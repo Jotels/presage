@@ -155,7 +155,7 @@ Segregation variants preserve the total metal composition exactly -- they are in
 
 ## Adsorption site catalog
 
-Sites are classified by their ACTUAL local coordinating ensemble, capped at one representative per local-chemistry class. A retained site is never claimed to be the lowest-energy site.
+Sites are classified by their ACTUAL local coordinating ensemble, capped at 1 representative(s) per local-chemistry class -- an upper bound, so a class with only one physically distinct member keeps one. A retained site is never claimed to be the lowest-energy site.
 
 | local chemistry class | count | geometric types |
 | --- | ---: | --- |

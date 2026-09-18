@@ -220,6 +220,27 @@ class CatalyticCoreConfig(_Base):
 
 
 class AdsorptionSiteConfig(_Base):
+    """Adsorption-site enumeration, classification and per-class thinning.
+
+    `representatives_per_site_class` is an UPPER BOUND, not a quota. The
+    site-class DEFINITION is untouched by it: the classes are still derived
+    from the actual coordinating ensemble, and no class is ever split or
+    invented to reach a count. It only says how many genuinely distinct
+    members of an EXISTING class the catalog may retain. It defaults to 1,
+    which is exactly the frozen v1 catalog, and where a class physically
+    contains only one distinct member exactly one is emitted.
+
+    `representative_min_separation_A` is the floor that makes "distinct"
+    mean something: two representatives of one class must be at least this
+    far apart in-plane under the periodic minimum image. It is deliberately
+    NOT reused from `sanity.min_nonbonded_A` (1.60 A): the canonical pair
+    of genuinely different same-class sites, the fcc and hcp hollows of a
+    close-packed (111) surface, are only ~1.44 A apart on Ni, so that floor
+    would reject the very case this axis exists for. 1.0 A sits below every
+    physically distinct site separation on a close-packed metal and far
+    above any numerical/PBC image duplicate.
+    """
+
     finder_distance_A: float
     site_positions: list[str]
     symm_reduce: float
@@ -229,6 +250,24 @@ class AdsorptionSiteConfig(_Base):
     surface_z_window_A: float
     max_classes_per_surface: int
     class_priority: list[str]
+    representatives_per_site_class: int = 1
+    representative_min_separation_A: float = 1.0
+
+    @model_validator(mode="after")
+    def _check(self) -> AdsorptionSiteConfig:
+        if self.representatives_per_site_class <= 0:
+            raise ValueError(
+                "adsorption_sites.representatives_per_site_class must be "
+                "positive; omit the field to keep the frozen v1 catalog of "
+                "one representative per local chemistry class"
+            )
+        if self.representative_min_separation_A <= 0:
+            raise ValueError(
+                "adsorption_sites.representative_min_separation_A must be "
+                "positive: without a separation floor two representatives of "
+                "one class could be the same site twice"
+            )
+        return self
 
 
 class AdsorbateConfig(_Base):
@@ -245,10 +284,29 @@ class AdsorbateConfig(_Base):
 
 
 class VolmerConfig(_Base):
+    """Dry Volmer (water dissociation) endpoint pairs.
+
+    `pairs_per_parent` is an UPPER BOUND on how many DISTINCT, individually
+    valid (water site, H-partner site) pairs are seeded on one catalytic
+    parent. It defaults to 1 -- the single frozen v1 pair -- and where only
+    one valid pair exists exactly one is emitted. No geometric or chemical
+    gate is relaxed to reach the count.
+    """
+
     states: list[str]
     prefer_mo_site_for_water: bool
     h_partner_min_separation_A: float
     h_partner_max_separation_A: float
+    pairs_per_parent: int = 1
+
+    @model_validator(mode="after")
+    def _check(self) -> VolmerConfig:
+        if self.pairs_per_parent <= 0:
+            raise ValueError(
+                "volmer.pairs_per_parent must be positive; omit the field to "
+                "keep the frozen v1 single pair per parent"
+            )
+        return self
 
 
 class OxygenParentsConfig(_Base):
@@ -269,6 +327,25 @@ class ExplicitWaterParentsConfig(_Base):
 
 
 class ExplicitWaterConfig(_Base):
+    """Explicit-water precursor interfaces.
+
+    Two INDEPENDENT multiplicity axes live here and must not be conflated:
+
+    - `packings_per_parent_state` is how many deterministic independent
+      solvent realizations are packed per parent/state, under the entirely
+      unchanged density / thickness / minimum-distance policy;
+    - `volmer_pairs_per_parent` is how many distinct reaction site-pairs
+      the SOLVATED endpoints are seeded on.
+
+    They multiply only where the science says so: a solvated endpoint pair
+    exists per (reaction pair, packing), while `solvated_clean` is not a
+    reaction endpoint and carries the packing axis alone. Both default to
+    1, which is exactly frozen v1, so neither can silently multiply the
+    other. The solvated pair count is deliberately separate from
+    `volmer.pairs_per_parent`: the dry and solvated families are different
+    hypotheses with different costs and different v2 targets.
+    """
+
     target_density_g_cm3: float
     solvent_thickness_A: float
     lower_offset_above_metal_A: float
@@ -279,6 +356,22 @@ class ExplicitWaterConfig(_Base):
     max_restarts: int
     states: list[str]
     parents: ExplicitWaterParentsConfig
+    packings_per_parent_state: int = 1
+    volmer_pairs_per_parent: int = 1
+
+    @model_validator(mode="after")
+    def _check(self) -> ExplicitWaterConfig:
+        if self.packings_per_parent_state <= 0:
+            raise ValueError(
+                "explicit_water.packings_per_parent_state must be positive; "
+                "omit the field to keep the frozen v1 single packing"
+            )
+        if self.volmer_pairs_per_parent <= 0:
+            raise ValueError(
+                "explicit_water.volmer_pairs_per_parent must be positive; "
+                "omit the field to keep the frozen v1 single solvated pair"
+            )
+        return self
 
 
 class SurfaceSanityConfig(_Base):

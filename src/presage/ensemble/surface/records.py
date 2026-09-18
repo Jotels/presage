@@ -23,7 +23,21 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict
 
-SURFACE_GENERATION_SCHEMA_VERSION = 1
+# Surface/interface generation OUTPUT schema.
+#
+# 2 -- adds the three v2 interface multiplicity columns
+#      (`site_representative_index`, `reaction_pair_index`,
+#      `water_packing_index` on `SurfaceStructureRecord`, and
+#      `representative_index` on `AdsorptionSiteRecord`).
+# 1 -- the frozen v1 production ensemble.
+#
+# The bump is BACKWARD COMPATIBLE and describes only the persisted record
+# layout: every new field has a default that reproduces the v1 single
+# realization, so a schema-1 row that lacks all of them still loads. The
+# frozen v1 `generation_manifest.json` is NOT rewritten -- it keeps
+# recording the schema it was actually generated under. This is
+# deliberately NOT the scientific config schema, which is unchanged.
+SURFACE_GENERATION_SCHEMA_VERSION = 2
 
 RecommendedTask = Literal["oc25"]
 
@@ -40,6 +54,35 @@ SurfaceFamily = Literal[
 LatticeFamilyName = Literal["fcc", "bcc", "ordered"]
 
 IssueSeverity = Literal["error", "warning", "info"]
+
+
+def realization_suffix(
+    *,
+    representative_index: int | None = None,
+    pair_index: int | None = None,
+    packing_index: int | None = None,
+) -> str:
+    """Identity suffix for a non-canonical realization of a v2 axis.
+
+    ONE definition, used by the generator for record subtypes AND by the
+    campaign for hypothesis keys, so a suffix can never mean two different
+    things on the two sides of the campaign.
+
+    Index 0 (or absent) contributes NOTHING, so every frozen v1 subtype and
+    hypothesis key is byte-identical to what it was before these axes
+    existed. The axes are appended in a fixed order and stay separately
+    readable -- `#pair1#pack2` is pair 1 of packing 2, never a single
+    combined counter.
+    """
+    parts = []
+    for label, index in (
+        ("rep", representative_index),
+        ("pair", pair_index),
+        ("pack", packing_index),
+    ):
+        if index:
+            parts.append(f"#{label}{int(index)}")
+    return "".join(parts)
 
 
 class SurfaceStructureRecord(BaseModel):
@@ -110,6 +153,18 @@ class SurfaceStructureRecord(BaseModel):
     adsorption_site_id: str | None = None
     adsorbate_counts_json: str | None = None
     realized_coverage_ML: float | None = None
+    # Which representative of its local chemistry class the state sits on.
+    # Absent (None) on everything that is not a single-site adsorbate
+    # state; 0 is the representative a frozen v1 catalog retained.
+    site_representative_index: int | None = None
+
+    # --- Reaction / solvent multiplicity ---
+    # The three interface multiplicity axes are recorded SEPARATELY and are
+    # never folded into one another: a hypothesis can carry a reaction-pair
+    # index, a water-packing index, both, or neither. Absent means the
+    # frozen v1 single realization.
+    reaction_pair_index: int | None = None
+    water_packing_index: int | None = None
 
     # --- Solvent ---
     n_water: int | None = None
@@ -136,7 +191,13 @@ class SurfaceStructureRecord(BaseModel):
 
 class AdsorptionSiteRecord(BaseModel):
     """One retained representative adsorption site on a catalytic-core
-    surface. PR4 never claims a retained site is the lowest-energy site."""
+    surface. PR4 never claims a retained site is the lowest-energy site.
+
+    `selection_priority` ranks the CLASS; `representative_index` ranks the
+    representative WITHIN its class, 0 being the canonical one a
+    single-representative (frozen v1) catalog retains. The two together are
+    the stable identity of a site independently of its coordinates.
+    """
 
     model_config = ConfigDict(extra="forbid")
 
@@ -155,6 +216,7 @@ class AdsorptionSiteRecord(BaseModel):
     n_local_Mo: int
     coordination_count: int
     selection_priority: int
+    representative_index: int = 0
     source_library: str
     source_library_version: str
 

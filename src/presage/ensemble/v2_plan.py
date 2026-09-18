@@ -445,16 +445,21 @@ GENERATOR_CAPABILITIES: tuple[GeneratorCapability, ...] = (
     GeneratorCapability(
         capability_id="surface_site_class_representatives",
         description="up to N distinct representatives of each local site class",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
-            "presage.ensemble.surface.sites.build_site_catalog keeps exactly "
-            "ONE best candidate per local chemistry class"
-        ),
-        gap=(
-            "the site catalog needs a per-class retention count plus a "
-            "deterministic minimum-separation rule, so a second representative "
-            "is genuinely distinct rather than a symmetry image of the first"
+            "presage.ensemble.surface.config.AdsorptionSiteConfig."
+            "representatives_per_site_class (default 1) and "
+            "representative_min_separation_A (default 1.0 A) drive "
+            "presage.ensemble.surface.sites.select_class_representatives, "
+            "which keeps the v1 canonical candidate as representative 0 and "
+            "then greedily takes further candidates in the same deterministic "
+            "rank order only when they clear the in-plane periodic "
+            "minimum-image separation floor; the class DEFINITION is "
+            "unchanged, exact and symmetry-image duplicates fail the floor, "
+            "and AdsorptionSiteRecord.representative_index carries the "
+            "identity through the adsorbate states, the hypothesis keys and "
+            "presage.campaign.materialize.select_production_site"
         ),
     ),
     GeneratorCapability(
@@ -470,31 +475,44 @@ GENERATOR_CAPABILITIES: tuple[GeneratorCapability, ...] = (
     GeneratorCapability(
         capability_id="surface_explicit_water_seeds",
         description="N deterministic independent solvent packings per parent/state",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
-            "presage.ensemble.surface.generator._generate_water_states derives "
-            "exactly one solvent seed per parent structure ID"
-        ),
-        gap=(
-            "the solvent stage needs a packing index folded into the derived "
-            "seed and into the hypothesis key, under the unchanged density / "
-            "thickness / minimum-distance policy"
+            "presage.ensemble.surface.config.ExplicitWaterConfig."
+            "packings_per_parent_state (default 1) drives the packing loop in "
+            "presage.ensemble.surface.generator._generate_water_states, with "
+            "presage.ensemble.surface.water.packing_seed deriving packing 0 as "
+            "the unchanged v1 seed and every further packing by SHA256 from "
+            "the same parent/state identity, under the unchanged density / "
+            "thickness / minimum-distance policy; the index reaches the "
+            "hypothesis key and the recipe, and "
+            "presage.campaign.materialize.production_solvent_seed re-derives "
+            "it by the SAME rule, so production re-packs the packing the "
+            "hypothesis names. Within one packing the initial and final "
+            "endpoints are assembled from ONE build and share their spectator "
+            "water by construction"
         ),
     ),
     GeneratorCapability(
         capability_id="surface_volmer_pairs_per_parent",
         description="N distinct valid Volmer site-pairs per parent",
-        supported_now=False,
-        mechanism="requires_new_code",
+        supported_now=True,
+        mechanism="config_only",
         evidence=(
             "presage.ensemble.surface.adsorbates."
-            "select_volmer_pair_with_geometry returns a SINGLE pair"
-        ),
-        gap=(
-            "pair selection must return the top-N disjoint valid pairs while "
-            "preserving same-composition, same-cell, same-fixed-atoms and "
-            "atom-ordering compatibility between the endpoints"
+            "select_volmer_pairs_with_geometry returns up to N distinct pairs "
+            "ranked by the unchanged v1 heuristic and each passing the "
+            "unchanged v1 geometry gate (max_pairs=1 is the old single-pair "
+            "result, still exposed as select_volmer_pair_with_geometry); "
+            "volmer.pairs_per_parent and explicit_water.volmer_pairs_per_parent "
+            "(both default 1) drive the dry and solvated stages separately, "
+            "reversed-order and coincident pairs collapse to one, each pair "
+            "gets its own reaction_pair_id and endpoint hypotheses, and the "
+            "pair's site identities are frozen into the recipe so "
+            "presage.campaign.materialize.resolve_recorded_pair_sites "
+            "rebuilds THAT pair instead of re-selecting pair 0. "
+            "Same-composition, same-cell, same-fixed-atoms and atom-ordering "
+            "compatibility stay enforced by _assert_pair_integrity"
         ),
     ),
     GeneratorCapability(
@@ -1260,14 +1278,10 @@ def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
                 stratum=f"adsorbate/{facet}/x{_fmt(x)}/{parent_state}/{adsorbate}",
                 members=members,
                 target=(n_classes * layouts * target.representatives_per_site_class),
-                # MIXED capability. Replicating the parent layout is
-                # reachable today (surface_adsorption_parent_layouts, and
-                # for an ordered or pure parent there is nothing to
-                # replicate); only the second representative of each site
-                # class needs the catalog capability that does not exist
-                # yet. Reporting the whole deficit as blocked would be
-                # wrong by exactly the parent-layout factor.
-                current_code_ceiling=n_classes * layouts,
+                # Both factors are reachable today: the parent layout
+                # through surface_adsorption_parent_layouts, the per-class
+                # representative through surface_site_class_representatives.
+                # No ceiling override, so the ceiling is the target.
                 rationale=target.rationale,
                 capability_id="surface_site_class_representatives",
                 facet=facet,
@@ -1287,9 +1301,10 @@ def _adsorbate_strata(context: _Context) -> list[PlanStratum]:
                     "eventual count; equally, where only one distinct "
                     "representative of a class exists no symmetry-equivalent "
                     "duplicate is fabricated to reach the count. The "
-                    "parent-layout factor is reachable today "
-                    "(surface_adsorption_parent_layouts); the per-class "
-                    "representative factor is not"
+                    "Both factors are reachable with the current "
+                    "generators, but reachable is not guaranteed: a class "
+                    "that physically offers one distinct representative "
+                    "yields one"
                 ),
             )
         )
@@ -1356,19 +1371,23 @@ def _explicit_water_strata(context: _Context) -> list[PlanStratum]:
                 stratum=f"water/{facet}/x{_fmt(x)}/{parent_state}/{subtype}",
                 members=members,
                 target=len(members) * target.packings_per_parent_state,
-                # One deterministic solvent seed per parent/state is
-                # reachable now -- exactly what v1 built; the further
-                # packings wait on the packing index.
-                current_code_ceiling=len(members),
+                # The packing axis exists in the generator
+                # (explicit_water.packings_per_parent_state), so the whole
+                # target is reachable; no ceiling override.
                 rationale=target.rationale,
                 capability_id="surface_explicit_water_seeds",
                 facet=facet,
                 x_Mo=x,
                 state=f"{parent_state}/{subtype}",
                 deposited_film_candidate=context.is_deposited(x),
+                target_projection_basis="upper_bound",
                 notes=(
                     "explicit-water PRECURSOR hypotheses; not a claim of an "
-                    "equilibrated electrolyte structure"
+                    "equilibrated electrolyte structure. An upper bound: a "
+                    "requested packing that cannot be placed without "
+                    "overlaps under the unchanged density / thickness / "
+                    "minimum-distance policy is recorded as a packing "
+                    "failure rather than shipped"
                 ),
             )
         )
@@ -1404,10 +1423,11 @@ def _volmer_strata(context: _Context) -> list[PlanStratum]:
                 stratum=f"volmer/{facet}/x{_fmt(x)}/{parent_state}",
                 members=members,
                 target=layouts * target.pairs_per_parent * target.endpoints_per_pair,
-                # One pair per parent is all today's pair selection
-                # returns; the parent-layout factor itself is already
-                # reachable (surface_adsorption_parent_layouts).
-                current_code_ceiling=layouts * target.endpoints_per_pair,
+                # Both factors are reachable today: the parent layout
+                # through surface_adsorption_parent_layouts, the second
+                # distinct pair through surface_volmer_pairs_per_parent.
+                # It stays an upper bound (see `target_projection_basis`):
+                # a parent that offers one valid pair yields one.
                 rationale=target.rationale,
                 capability_id="surface_volmer_pairs_per_parent",
                 facet=facet,

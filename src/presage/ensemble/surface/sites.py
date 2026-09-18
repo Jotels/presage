@@ -6,9 +6,11 @@ LOCAL CHEMISTRY (which top-layer Ni/Mo atoms coordinate it), because on a
 Ni-Mo alloy the chemical identity of the ensemble matters far more than the
 bare geometric label.
 
-At most one representative is retained per local-chemistry class per
-surface, chosen deterministically. PRESAGE never claims the retained site
-is the lowest-energy site of its class.
+Up to `adsorption_sites.representatives_per_site_class` representatives
+are retained per local-chemistry class per surface, chosen
+deterministically; the field defaults to 1, which is the frozen v1
+catalog. PRESAGE never claims a retained site is the lowest-energy site of
+its class.
 """
 
 from __future__ import annotations
@@ -95,6 +97,68 @@ def _coordinating_metals(
         # still classifiable rather than silently dropped.
         within = [min(scored)]
     return [index for _distance, index in within]
+
+
+def minimum_image_xy_distance(cell: np.ndarray, a: np.ndarray, b: np.ndarray) -> float:
+    """In-plane (xy) periodic minimum-image distance between two points.
+
+    Site distinctness is an IN-PLANE question: two candidates of one local
+    chemistry class sit at the same height above the same surface, so a 3D
+    distance would only add the z noise of the finder offset.
+    """
+    delta = np.asarray(b, dtype=float)[:2] - np.asarray(a, dtype=float)[:2]
+    best = float("inf")
+    for na in (-1, 0, 1):
+        for nb in (-1, 0, 1):
+            shifted = delta + na * cell[0][:2] + nb * cell[1][:2]
+            best = min(best, float(np.linalg.norm(shifted)))
+    return best
+
+
+def select_class_representatives(
+    *,
+    candidates: list[dict[str, Any]],
+    cell: np.ndarray,
+    limit: int,
+    min_separation_A: float,
+) -> list[dict[str, Any]]:
+    """Up to `limit` genuinely distinct members of ONE local chemistry class.
+
+    `candidates` must already be in the deterministic canonical rank order
+    (lowest rounded (x, y, z) first), so `candidates[0]` is exactly the
+    single representative frozen v1 retained. That candidate is always
+    representative 0.
+
+    Further representatives are taken greedily in the same rank order, and
+    only if they clear `min_separation_A` from EVERY already-selected
+    representative under the in-plane periodic minimum image. That single
+    rule does all three jobs at once: it rejects exact duplicates, it
+    rejects periodic images of an already-selected site (their minimum
+    image distance is 0), and it rejects near-coincident candidates that
+    would be the same adsorption environment twice.
+
+    The count is an UPPER BOUND. A class whose only other members sit
+    inside the separation floor yields exactly one representative; nothing
+    is fabricated to reach `limit`.
+    """
+    if not candidates:
+        return []
+    selected = [candidates[0]]
+    if limit <= 1:
+        return selected
+    for candidate in candidates[1:]:
+        if len(selected) >= limit:
+            break
+        point = np.asarray(candidate["point"], dtype=float)
+        if all(
+            minimum_image_xy_distance(
+                cell, point, np.asarray(chosen["point"], dtype=float)
+            )
+            >= min_separation_A
+            for chosen in selected
+        ):
+            selected.append(candidate)
+    return selected
 
 
 def classify_site(species: list[str]) -> str:
@@ -224,7 +288,18 @@ def build_site_catalog(
     layers: list[list[int]],
     config: SurfaceEnsembleConfig,
 ) -> list[AdsorptionSiteRecord]:
-    """Enumerate, classify, and deterministically thin adsorption sites."""
+    """Enumerate, classify, and deterministically thin adsorption sites.
+
+    Thinning happens on two independent axes, and neither changes what a
+    local chemistry class IS:
+
+    * across classes -- at most `max_classes_per_surface`, in the
+      configured `class_priority` order (unchanged);
+    * within a class -- at most `representatives_per_site_class` genuinely
+      distinct members, the first of which is exactly the single site v1
+      retained. The field defaults to 1, so the frozen v1 catalog is
+      reproduced site-for-site and ID-for-ID.
+    """
     site_config = config.adsorption_sites
     slab = _as_pymatgen_slab(atoms, miller)
     finder = AdsorbateSiteFinder(slab)
@@ -243,8 +318,9 @@ def build_site_catalog(
     cell = atoms.get_cell().array
     inverse = np.linalg.inv(cell[:2, :2].T)
 
-    # class -> best candidate, chosen by a stable canonical coordinate rule.
-    best: dict[str, tuple[tuple[float, float, float], dict[str, Any]]] = {}
+    # class -> every candidate of that class, keyed by the same stable
+    # canonical coordinate rule v1 used to pick its single best.
+    pools: dict[str, list[tuple[tuple[float, float, float], dict[str, Any]]]] = {}
 
     for geometric_type in _GEOMETRIC_TYPES:
         for raw_point in found.get(geometric_type, []):
@@ -254,7 +330,7 @@ def build_site_catalog(
             )
             species = [symbols[i] for i in neighbours]
             class_name = classify_site(species)
-            # Canonical, deterministic tie-break: lowest (x, y, z).
+            # Canonical, deterministic rank key: lowest (x, y, z) first.
             key = (
                 round(float(point[0]), 6),
                 round(float(point[1]), 6),
@@ -266,40 +342,48 @@ def build_site_catalog(
                 "neighbours": neighbours,
                 "species": species,
             }
-            if class_name not in best or key < best[class_name][0]:
-                best[class_name] = (key, payload)
+            pools.setdefault(class_name, []).append((key, payload))
 
     priority = {name: rank for rank, name in enumerate(site_config.class_priority)}
     ranked = sorted(
-        best.items(),
+        pools.items(),
         key=lambda item: (priority.get(item[0], len(priority)), item[0]),
     )[: site_config.max_classes_per_surface]
 
     records: list[AdsorptionSiteRecord] = []
-    for rank, (class_name, (_key, payload)) in enumerate(ranked):
-        point = np.asarray(payload["point"], dtype=float)
-        neighbours = list(payload["neighbours"])
-        species = list(payload["species"])
-        frac_xy = inverse @ point[:2]
-        records.append(
-            AdsorptionSiteRecord(
-                site_id=_site_id(parent_structure_id, class_name, point),
-                parent_surface_structure_id=parent_structure_id,
-                geometric_site_type=str(payload["geometric_site_type"]),
-                local_chemistry_class=class_name,
-                x_A=float(point[0]),
-                y_A=float(point[1]),
-                z_A=float(point[2]),
-                frac_x=float(frac_xy[0] % 1.0),
-                frac_y=float(frac_xy[1] % 1.0),
-                nearby_metal_indices_json=json.dumps([int(i) for i in neighbours]),
-                nearby_metal_species_json=json.dumps(species),
-                n_local_Ni=species.count("Ni"),
-                n_local_Mo=species.count("Mo"),
-                coordination_count=len(neighbours),
-                selection_priority=rank,
-                source_library=SITE_SOURCE_LIBRARY,
-                source_library_version=SITE_SOURCE_VERSION,
-            )
+    for rank, (class_name, pool) in enumerate(ranked):
+        candidates = [payload for _key, payload in sorted(pool, key=lambda p: p[0])]
+        representatives = select_class_representatives(
+            candidates=candidates,
+            cell=cell,
+            limit=site_config.representatives_per_site_class,
+            min_separation_A=site_config.representative_min_separation_A,
         )
+        for representative_index, payload in enumerate(representatives):
+            point = np.asarray(payload["point"], dtype=float)
+            neighbours = list(payload["neighbours"])
+            species = list(payload["species"])
+            frac_xy = inverse @ point[:2]
+            records.append(
+                AdsorptionSiteRecord(
+                    site_id=_site_id(parent_structure_id, class_name, point),
+                    parent_surface_structure_id=parent_structure_id,
+                    geometric_site_type=str(payload["geometric_site_type"]),
+                    local_chemistry_class=class_name,
+                    x_A=float(point[0]),
+                    y_A=float(point[1]),
+                    z_A=float(point[2]),
+                    frac_x=float(frac_xy[0] % 1.0),
+                    frac_y=float(frac_xy[1] % 1.0),
+                    nearby_metal_indices_json=json.dumps([int(i) for i in neighbours]),
+                    nearby_metal_species_json=json.dumps(species),
+                    n_local_Ni=species.count("Ni"),
+                    n_local_Mo=species.count("Mo"),
+                    coordination_count=len(neighbours),
+                    selection_priority=rank,
+                    representative_index=representative_index,
+                    source_library=SITE_SOURCE_LIBRARY,
+                    source_library_version=SITE_SOURCE_VERSION,
+                )
+            )
     return records

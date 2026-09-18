@@ -288,7 +288,7 @@ def test_coverage_report_command_writes_all_artifacts(tmp_path):
     assert (output / "coverage_strata.csv").is_file()
 
 
-def test_plan_v2_command_reports_deficits_and_capability_gaps(tmp_path):
+def test_plan_v2_command_reports_deficits_and_no_capability_gaps(tmp_path):
     case = write_synthetic_case(tmp_path)
     output = tmp_path / "reports" / "plan"
 
@@ -309,7 +309,13 @@ def test_plan_v2_command_reports_deficits_and_capability_gaps(tmp_path):
     assert result.exit_code == 0, result.stdout
     assert "projected total v2 structural hypotheses" in result.stdout
     assert "reference-only (x_Mo=1.00 pure Mo)" in result.stdout
-    assert "generator capabilities that do not exist yet" in result.stdout
+    # Every generator multiplicity dimension the policy asks for exists,
+    # so the command has no missing-capability section to print.
+    assert "generator capabilities that do not exist yet" not in result.stdout
+    assert (
+        "deficit truly blocked on a generator that does not exist yet: 0"
+        in result.stdout
+    )
 
     payload = json.loads((output / "ensemble_v2_plan.json").read_text())
     assert payload["invariants"]["her_performance_labels_used"] is False
