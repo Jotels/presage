@@ -224,6 +224,15 @@ composition, carry no ASE constraints, and use recorded deterministic
 seeds. They are deliberately off-equilibrium starting structures; **none
 corresponds to a particular experimentally measured strain state.**
 
+The SQS parent set is configurable without changing the modes.
+`distortions.parent_sqs_replicate_indices` (optional) lists the SQS
+replicate indices the same frozen modes are applied to, so several
+INDEPENDENT disordered parents per lattice/composition can carry the
+distortion descriptors. Omitted -- as in the frozen PR3 config -- it
+resolves to exactly `[parent_sqs_replicate_index]`, the single-parent v1
+behaviour. Ordered anchors are crystallographically unique and are
+distorted once each, never once per SQS parent.
+
 **Melt-quench precursors.** PR3 generates `melt_quench_precursor`
 structures: 60-atom cubic cells (every 5 at.% increment exactly
 representable) at `x_Mo` = 0.10 ... 0.40, two seeds each, built by

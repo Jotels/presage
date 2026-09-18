@@ -261,3 +261,95 @@ def test_refuses_to_write_into_the_legacy_data_tree(tmp_path):
             config=config,
             force=True,
         )
+
+
+# --- Multiple SQS parents for distortions (v2 capability) ------------------
+
+
+def _multi_parent_ensemble(tmp_path, indices, *, name="multi"):
+    """A tiny bulk ensemble whose distortions use several SQS parents."""
+    config = small_config(
+        tmp_path,
+        sqs={"fcc_x_Mo": [0.25], "bcc_x_Mo": [0.25], "replicates": 3},
+        distortions={"parent_sqs_replicate_indices": indices},
+    )
+    experiments = write_experiments_csv(tmp_path, ["exp_1"])
+    result = generate_bulk_ensemble(
+        experiments_path=experiments,
+        output_root=tmp_path / name,
+        config=config,
+        force=True,
+    )
+    return result
+
+
+def _distorted_parents(result):
+    """parent structure ID -> the set of distortion modes applied to it."""
+    parents: dict[str, set[str]] = {}
+    for record in result.structures:
+        if record.family == "distorted":
+            parents.setdefault(record.parent_structure_id, set()).add(record.subtype)
+    return parents
+
+
+def test_distortions_run_on_every_requested_sqs_parent_end_to_end(tmp_path):
+    result = _multi_parent_ensemble(tmp_path, [0, 1, 2])
+    by_id = {r.structure_id: r for r in result.structures}
+    parents = _distorted_parents(result)
+
+    sqs_parents = {pid: by_id[pid] for pid in parents if by_id[pid].family == "sqs"}
+    # Exactly the SQS realizations the generator actually accepted at the
+    # requested replicate indices -- no more (a replicate that collapsed
+    # into an exact duplicate of another is dropped upstream and is not
+    # resurrected here) and no fewer.
+    expected = {
+        r.structure_id
+        for r in result.structures
+        if r.family == "sqs" and r.sqs_replicate in {0, 1, 2}
+    }
+    assert set(sqs_parents) == expected
+    assert len(sqs_parents) > 2, "several independent SQS parents must be distorted"
+    assert {r.sqs_replicate for r in sqs_parents.values()} == {0, 1, 2}
+
+    # Each of them received the SAME frozen mode set.
+    mode_sets = {frozenset(modes) for modes in parents.values()}
+    assert len(mode_sets) == 1
+    assert mode_sets.pop() == {
+        "volume_compressed",
+        "volume_expanded",
+        "rattled",
+        "strained_rattled",
+    }
+
+
+def test_ordered_anchors_are_distorted_once_not_once_per_sqs_parent(tmp_path):
+    result = _multi_parent_ensemble(tmp_path, [0, 1, 2])
+    by_id = {r.structure_id: r for r in result.structures}
+    ordered_parents = [
+        pid for pid in _distorted_parents(result) if by_id[pid].family == "ordered"
+    ]
+    assert ordered_parents, "the small ensemble must recover an ordered anchor"
+    # One distorted family per ordered anchor, never one per SQS replicate.
+    assert len(ordered_parents) == len(set(ordered_parents))
+    for pid in ordered_parents:
+        distorted = [r for r in result.structures if r.parent_structure_id == pid]
+        assert len(distorted) == 4
+
+
+def test_a_single_parent_index_still_distorts_exactly_one_sqs_parent(tmp_path):
+    """Legacy accounting, exercised through the whole generator."""
+    result = _multi_parent_ensemble(tmp_path, [0], name="single")
+    by_id = {r.structure_id: r for r in result.structures}
+    sqs_parents = [
+        pid for pid in _distorted_parents(result) if by_id[pid].family == "sqs"
+    ]
+    assert len(sqs_parents) == 2  # one per lattice
+    assert {by_id[pid].sqs_replicate for pid in sqs_parents} == {0}
+
+
+def test_multi_parent_generation_is_deterministic(tmp_path):
+    first = _multi_parent_ensemble(tmp_path, [0, 1, 2], name="a")
+    second = _multi_parent_ensemble(tmp_path, [0, 1, 2], name="b")
+    assert [
+        (r.structure_id, r.parent_structure_id, r.seed) for r in first.structures
+    ] == [(r.structure_id, r.parent_structure_id, r.seed) for r in second.structures]

@@ -192,6 +192,30 @@ close-packed facet of each lattice, where layer identity is least
 ambiguous -- for the nonzero, non-pure compositions where segregation is
 meaningful.
 
+Two independent axes decide how many segregation variants exist.
+`disordered_*.replicates` is how many independent CLEAN substitutional
+layouts are built per facet/composition stratum;
+`disordered_*.segregation_parent_replicate_indices` is which of those
+clean layouts segregation is then built FROM. The second field is optional
+and resolves to `[0]` when absent, which is exactly the frozen v1
+behaviour: v1 built segregation variants from parent replicate 0 only,
+even though `replicates` was already 2. Raising the clean-surface
+replicate count therefore never silently multiplies the segregation
+output; a config that wants more segregation parents has to say so. The
+requested indices are validated against `replicates`: the list must be
+non-empty, non-negative, duplicate-free, and every index must name a clean
+layout the config actually generates.
+
+Each SELECTED clean parent replicate is an independent starting layout and
+is attempted separately: a state that admits no suitable swap pair on one
+layout is not thereby impossible on another. A realization that would
+require no swap at all is omitted with a
+`segregation_state_not_realizable` warning -- the unchanged clean slab is
+never re-emitted under a segregation label to reach a count. A selected
+parent replicate that the clean-slab stage did not produce is reported as
+`segregation_parent_layout_unavailable`; no other layout is substituted
+for it.
+
 Three properties are enforced and re-verified by the audit:
 
 1. **Total composition is exactly preserved.** A segregation variant is a
@@ -290,7 +314,12 @@ undercoordinated-site hypothesis for HER activity, and (211) is the
 standard minimal stepped fcc model. ASE's `fcc211` requires the first size
 component to be a multiple of three and returns untagged atoms whose z
 levels are finer than the crystallographic layers, so PR4 coalesces them
-explicitly rather than trusting a naive layer count.
+explicitly rather than trusting a naive layer count. `stepped.replicates`
+(default 1, so the frozen PR4 config is unchanged) adds independent
+LATERAL layouts using the same seed separation the flat slabs use: the
+vertical Mo-per-layer profile is replicate-independent, only the
+within-layer arrangement varies, and a layout that collides with an
+earlier one is deterministically re-seeded rather than counted twice.
 
 **Surface vacancies.** Single top-layer vacancies of each species, on six
 disordered and four ordered parents. Removing an atom changes the

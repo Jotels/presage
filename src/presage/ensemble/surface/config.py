@@ -47,6 +47,23 @@ class ProductionConfig(_Base):
 
 
 class DisorderedSurfaceConfig(_Base):
+    """Flat disordered slabs on one lattice family.
+
+    Two INDEPENDENT axes live here and must not be conflated:
+
+    - `replicates` is how many independent clean substitutional layouts are
+      built per (facet, composition) stratum;
+    - `segregation_parent_replicate_indices` is which of those clean
+      layouts segregation variants are then built from.
+
+    They are separate policy decisions: v2 wants more clean-surface
+    coverage than segregation-parent coverage. Absent the second field it
+    resolves to `[0]`, which is exactly the frozen v1 behaviour -- v1
+    generated segregation only from parent replicate 0 even though
+    `replicates` was already 2 -- so raising `replicates` alone never
+    silently multiplies the segregation output.
+    """
+
     x_Mo: list[float]
     facets: list[MillerIndex]
     size: tuple[int, int, int]
@@ -57,6 +74,18 @@ class DisorderedSurfaceConfig(_Base):
     segregation_states: list[str]
     segregation_min_x_Mo: float | None = None
     segregation_max_x_Mo: float | None = None
+    segregation_parent_replicate_indices: list[int] | None = None
+
+    @property
+    def resolved_segregation_parent_replicate_indices(self) -> list[int]:
+        """The clean parent layouts segregation variants are built from.
+
+        Absent the optional field this is `[0]` -- exactly the v1 parent
+        set, independently of `replicates`.
+        """
+        if self.segregation_parent_replicate_indices is None:
+            return [0]
+        return list(self.segregation_parent_replicate_indices)
 
     @model_validator(mode="after")
     def _check(self) -> DisorderedSurfaceConfig:
@@ -64,10 +93,45 @@ class DisorderedSurfaceConfig(_Base):
             raise ValueError("segregation_facet must be one of the configured facets")
         if self.replicates <= 0:
             raise ValueError("replicates must be positive")
+        explicit = self.segregation_parent_replicate_indices
+        if explicit is not None:
+            if not explicit:
+                raise ValueError(
+                    "segregation_parent_replicate_indices must not be empty; "
+                    "omit the field to fall back to the frozen v1 parent [0]"
+                )
+            if any(index < 0 for index in explicit):
+                raise ValueError(
+                    "segregation_parent_replicate_indices must be non-negative"
+                )
+            if len(set(explicit)) != len(explicit):
+                raise ValueError(
+                    "segregation_parent_replicate_indices must not contain "
+                    "duplicates: segregating one clean layout twice would be an "
+                    "exact duplicate, not an independent parent layout"
+                )
+        requested = self.resolved_segregation_parent_replicate_indices
+        out_of_range = [index for index in requested if index >= self.replicates]
+        if out_of_range:
+            raise ValueError(
+                "segregation_parent_replicate_indices requests clean parent "
+                f"replicate indices {out_of_range} but replicates="
+                f"{self.replicates} generates only indices "
+                f"0..{self.replicates - 1}"
+            )
         return self
 
 
 class SteppedConfig(_Base):
+    """Stepped fcc(211) surfaces.
+
+    `replicates` is an INDEPENDENT-LAYOUT axis, exactly like the flat
+    disordered slabs': every replicate shares one vertical Mo-per-layer
+    profile and differs only in the lateral substitutional arrangement. It
+    defaults to 1 so a frozen v1 config, which has no `replicates` key,
+    still produces exactly one stepped layout per composition/state.
+    """
+
     facet: MillerIndex
     lattice_family: LatticeFamily
     x_Mo: list[float]
@@ -75,12 +139,15 @@ class SteppedConfig(_Base):
     vacuum_A: float
     expected_metal_atoms: int
     states: list[str]
+    replicates: int = 1
 
     @model_validator(mode="after")
     def _check(self) -> SteppedConfig:
         # ASE fcc211 requires the first size dimension divisible by 3.
         if self.size[0] % 3 != 0:
             raise ValueError("stepped.size[0] must be divisible by 3 for fcc211")
+        if self.replicates <= 0:
+            raise ValueError("stepped.replicates must be positive")
         return self
 
 

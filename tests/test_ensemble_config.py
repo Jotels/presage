@@ -154,3 +154,60 @@ def test_real_experiments_with_different_bath_ratios_get_identical_support():
     values = list(support.values())
     assert values[0] == values[1]
     assert len(values[0]) == 11
+
+
+# --- Multi-parent distortion axis (v2 capability) --------------------------
+
+
+def test_frozen_config_resolves_to_exactly_one_sqs_distortion_parent():
+    """The frozen v1 YAML has no `parent_sqs_replicate_indices` key, so the
+    resolved parent set must be exactly `[parent_sqs_replicate_index]`."""
+    distortions = production_config().distortions
+    assert distortions.parent_sqs_replicate_indices is None
+    assert distortions.resolved_parent_sqs_replicate_indices == [0]
+
+
+def test_explicit_parent_indices_replace_the_single_index():
+    raw = _raw()
+    raw["sqs"]["replicates"] = 3
+    raw["distortions"]["parent_sqs_replicate_indices"] = [0, 1, 2]
+    config = BulkEnsembleConfig.model_validate(raw)
+    assert config.distortions.resolved_parent_sqs_replicate_indices == [0, 1, 2]
+    # The legacy field keeps its own value and its own meaning.
+    assert config.distortions.parent_sqs_replicate_index == 0
+
+
+def test_duplicate_distortion_parent_indices_are_rejected():
+    raw = _raw()
+    raw["sqs"]["replicates"] = 3
+    raw["distortions"]["parent_sqs_replicate_indices"] = [0, 1, 1]
+    with pytest.raises(ValidationError, match="duplicates"):
+        BulkEnsembleConfig.model_validate(raw)
+
+
+def test_negative_distortion_parent_indices_are_rejected():
+    raw = _raw()
+    raw["distortions"]["parent_sqs_replicate_indices"] = [0, -1]
+    with pytest.raises(ValidationError, match="non-negative"):
+        BulkEnsembleConfig.model_validate(raw)
+
+    raw = _raw()
+    raw["distortions"]["parent_sqs_replicate_index"] = -1
+    with pytest.raises(ValidationError, match="non-negative"):
+        BulkEnsembleConfig.model_validate(raw)
+
+
+def test_empty_distortion_parent_index_list_is_rejected():
+    raw = _raw()
+    raw["distortions"]["parent_sqs_replicate_indices"] = []
+    with pytest.raises(ValidationError, match="must not be empty"):
+        BulkEnsembleConfig.model_validate(raw)
+
+
+def test_distortion_parent_index_beyond_the_sqs_replicate_count_is_rejected():
+    """An index no SQS stage ever emits would silently distort nothing."""
+    raw = _raw()
+    assert raw["sqs"]["replicates"] == 2
+    raw["distortions"]["parent_sqs_replicate_indices"] = [0, 1, 2]
+    with pytest.raises(ValidationError, match="sqs.replicates=2"):
+        BulkEnsembleConfig.model_validate(raw)
