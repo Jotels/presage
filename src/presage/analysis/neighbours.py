@@ -22,6 +22,14 @@ radius that happened to be needed, which
 The expansion is bounded. If the requested order cannot be established
 within `search_radii()`, the caller is told so (`requirement_met=False`)
 and must record an issue rather than report a truncated statistic.
+
+ORDERING INVARIANCE. Neighbours are ordered by distance, and equidistant
+neighbours are a real physical situation, not an edge case: every one of an
+ideal fcc centre's twelve first-shell neighbours sits at the same distance.
+Any statistic that CUTS such a shell must therefore not depend on how the
+tied atoms happen to be stored. Distance statistics are safe by
+construction; `tie_averaged_k_fraction` handles the chemical ones
+explicitly. See its docstring.
 """
 
 from __future__ import annotations
@@ -44,6 +52,21 @@ NEIGHBOUR_MAX_EXPANSIONS = 4
 
 # The neighbour orders every k-nearest statistic in this package uses.
 NEIGHBOUR_ORDER_K = 12
+
+# Distances closer together than this are treated as NUMERICALLY EQUAL when
+# deciding which neighbours share a degenerate shell. This is a float
+# comparison tolerance and nothing else: it is NOT a neighbour cutoff, not a
+# bond criterion, and it never decides whether an atom counts as a
+# neighbour -- only whether two already-collected neighbours are at the same
+# distance.
+#
+# Sized against the data, not chosen for convenience. Positions round-trip
+# through `PortableStructure` at `STRUCTURE_ID_PRECISION_A` = 1e-8 A, so two
+# genuinely equidistant neighbours can disagree in the 8th decimal; 1e-6 A
+# clears that by two orders of magnitude. Distinct shells in these materials
+# are separated by ~0.4 A or more (fcc Ni: 2.49 -> 3.52 A), so no real shell
+# is ever merged into its neighbour.
+NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A = 1e-6
 
 
 def search_radii() -> tuple[float, ...]:
@@ -89,24 +112,68 @@ class NeighbourShells:
         return np.array([d[k - 1] for d in self.distances_A], dtype=float)
 
     def first_k_means(self, k: int) -> np.ndarray | None:
-        """Mean of each centre's k nearest neighbour distances."""
+        """Mean of each centre's k nearest neighbour distances.
+
+        Unlike a chemical fraction, this needs no tie handling: members of
+        a degenerate shell have (numerically) the same distance, so which
+        of them lands inside the first k cannot move the mean.
+        """
         if not self.centres or any(len(d) < k for d in self.distances_A):
             return None
         return np.array([float(np.mean(d[:k])) for d in self.distances_A], dtype=float)
 
-    def first_k_fraction(self, k: int, member: np.ndarray) -> np.ndarray | None:
-        """Fraction of each centre's k nearest neighbours satisfying `member`.
+    def tie_averaged_k_fraction(
+        self, k: int, member: np.ndarray
+    ) -> np.ndarray | None:
+        """Tie-averaged fraction of the k nearest neighbours in `member`.
 
-        `member` is a boolean array over ALL atoms of the parent
-        structure, so the caller states the chemistry and this module
-        only counts.
+        WHY THIS IS NOT JUST `mean(member[first k])`. In an ideal fcc
+        crystal all TWELVE first-shell neighbours are exactly equidistant,
+        so "the nearest six" is not a physically defined set: which six you
+        get depends on how the atoms happen to be ordered in storage. The
+        distance statistics are unaffected -- tied neighbours have equal
+        distances -- but a CHEMICAL fraction is not: reordering the same
+        physical structure could hand a centre six Mo neighbours instead of
+        three. An identical structure must never acquire a different
+        chemical-environment descriptor because its atoms were stored in a
+        different order.
+
+        So the boundary shell is averaged rather than cut arbitrarily. With
+        `d_k` the k-th nearest distance and the "boundary group" every
+        neighbour within `NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A` of it:
+
+            m = neighbours strictly closer than the boundary group
+            r = k - m                      (slots the boundary group fills)
+            x = (member among the m strictly closer
+                 + r * member fraction of the WHOLE boundary group) / k
+
+        The effective weight is exactly k, and the result depends only on
+        the geometry and chemistry, never on atom order. With no degeneracy
+        the boundary group is a single neighbour and this reduces exactly to
+        the plain nearest-k fraction.
+
+        `member` is a boolean array over ALL atoms of the parent structure,
+        so the caller states the chemistry and this module only counts.
         """
         if not self.centres or any(len(d) < k for d in self.distances_A):
             return None
-        return np.array(
-            [float(np.mean(member[j[:k]])) for j in self.neighbour_indices],
-            dtype=float,
-        )
+        values: list[float] = []
+        for distances, indices in zip(
+            self.distances_A, self.neighbour_indices, strict=True
+        ):
+            flags = member[indices]
+            boundary = distances[k - 1]
+            closer = distances < boundary - NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A
+            tied = np.abs(distances - boundary) <= NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A
+            m = int(np.count_nonzero(closer))
+            remaining = k - m
+            tied_count = int(np.count_nonzero(tied))
+            # `tied` always contains at least the k-th neighbour itself, and
+            # `closer` excludes it, so remaining >= 1 and tied_count >= 1.
+            tied_fraction = float(np.count_nonzero(flags & tied)) / tied_count
+            total = float(np.count_nonzero(flags & closer)) + remaining * tied_fraction
+            values.append(total / k)
+        return np.array(values, dtype=float)
 
     def nearest_of(self, member: np.ndarray) -> np.ndarray | None:
         """Each centre's nearest neighbour that satisfies `member`.

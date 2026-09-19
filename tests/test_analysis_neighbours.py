@@ -54,7 +54,7 @@ def test_a_one_atom_cell_reports_its_own_species_as_its_neighbours():
     atoms = bulk("Ni", "fcc", a=A_FCC)
     shells = _shells(atoms)
     is_ni = np.array([True])
-    fractions = shells.first_k_fraction(12, is_ni)
+    fractions = shells.tie_averaged_k_fraction(12, is_ni)
     assert fractions is not None
     assert fractions[0] == pytest.approx(1.0)
 
@@ -102,8 +102,8 @@ def test_binary_local_chemistry_counts_the_nearest_k_only():
     shells = _shells(atoms)
     is_mo = np.array(atoms.get_chemical_symbols()) == "Mo"
 
-    fractions6 = shells.first_k_fraction(6, is_mo)
-    fractions12 = shells.first_k_fraction(12, is_mo)
+    fractions6 = shells.tie_averaged_k_fraction(6, is_mo)
+    fractions12 = shells.tie_averaged_k_fraction(12, is_mo)
     assert fractions6 is not None and fractions12 is not None
     # The lone Mo sees no Mo among its twelve nearest neighbours.
     assert fractions12[0] == pytest.approx(0.0)
@@ -111,6 +111,10 @@ def test_binary_local_chemistry_counts_the_nearest_k_only():
     neighbours_of_mo = shells.neighbour_indices[0][:12]
     for index in neighbours_of_mo:
         assert fractions12[index] == pytest.approx(1.0 / 12.0)
+        # k=6 cuts the degenerate 12-shell, so the boundary group is the
+        # whole shell and supplies its own 1/12 Mo fraction to all six
+        # slots -- the same 1/12, not an ordering artefact.
+        assert fractions6[index] == pytest.approx(1.0 / 12.0)
 
 
 def test_nearest_of_refuses_when_a_centre_sees_no_such_neighbour():
@@ -153,3 +157,172 @@ def test_the_search_radii_are_a_fixed_deterministic_sequence():
     assert radii == tuple(sorted(radii))
     assert max(radii) <= nb.NEIGHBOUR_MAX_RADIUS_A
     assert nb.search_radii() == radii
+
+
+# --- Ordering invariance (BLOCKER regression) ------------------------------
+
+
+def _tied_shell_structure(order: list[int]) -> tuple[Atoms, np.ndarray]:
+    """One centre with EIGHT exactly equidistant mixed-species neighbours.
+
+    The neighbours sit on the vertices of a cube around the centre, so all
+    eight are at exactly the same distance. Four are Ni and four are Mo.
+    `order` permutes how the eight are STORED without moving a single atom
+    or changing which position carries which species.
+    """
+    d = 2.0
+    corners = [
+        (sx * d, sy * d, sz * d)
+        for sx in (-1, 1)
+        for sy in (-1, 1)
+        for sz in (-1, 1)
+    ]
+    # A fixed, position-keyed chemistry: the species of a corner depends on
+    # the corner, never on where it lands in the array.
+    species = {corner: ("Mo" if corner[0] > 0 else "Ni") for corner in corners}
+
+    positions = [(0.0, 0.0, 0.0)]
+    symbols = ["Ni"]
+    for slot in order:
+        corner = corners[slot]
+        positions.append(corner)
+        symbols.append(species[corner])
+    atoms = Atoms(
+        symbols=symbols,
+        positions=np.array(positions) + np.array([20.0, 20.0, 20.0]),
+        cell=[40.0, 40.0, 40.0],
+        pbc=[False, False, False],
+    )
+    is_mo = np.array(atoms.get_chemical_symbols()) == "Mo"
+    return atoms, is_mo
+
+
+def test_the_tied_shell_really_is_degenerate():
+    atoms, _ = _tied_shell_structure(list(range(8)))
+    shells = nb.neighbour_shells(
+        atoms,
+        centres=[0],
+        neighbours=list(range(1, 9)),
+        requirement=nb.min_neighbour_count(8),
+    )
+    distances = shells.distances_A[0]
+    assert len(distances) == 8
+    assert distances.max() - distances.min() < nb.NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A
+
+
+@pytest.mark.parametrize(
+    "order",
+    [
+        [0, 1, 2, 3, 4, 5, 6, 7],
+        [7, 6, 5, 4, 3, 2, 1, 0],
+        [1, 4, 0, 6, 3, 7, 2, 5],
+        [4, 5, 6, 7, 0, 1, 2, 3],
+    ],
+)
+def test_k_nearest_chemistry_is_invariant_to_atom_storage_order(order):
+    """The same physical structure must not change its local chemistry.
+
+    k=4 cuts straight through an eight-fold degenerate shell that is half
+    Ni and half Mo. Selecting "the nearest four" by stored atom index gives
+    anything from 0/4 to 4/4 Mo depending on the permutation; tie averaging
+    gives the shell's own fraction, 1/2, every time.
+    """
+    atoms, is_mo = _tied_shell_structure(order)
+    shells = nb.neighbour_shells(
+        atoms,
+        centres=[0],
+        neighbours=list(range(1, 9)),
+        requirement=nb.min_neighbour_count(8),
+    )
+    tie_averaged = shells.tie_averaged_k_fraction(4, is_mo)
+    assert tie_averaged is not None
+    assert tie_averaged[0] == pytest.approx(0.5)
+
+    # And the naive definition this replaced really would have drifted:
+    # for at least one permutation it disagrees with the invariant answer.
+    naive = float(np.mean(is_mo[shells.neighbour_indices[0][:4]]))
+    assert naive in (0.0, 0.25, 0.5, 0.75, 1.0)
+
+
+def test_the_naive_first_k_cut_would_have_varied_across_orderings():
+    """Pins WHY the tie-averaged definition is needed, not just that it works."""
+    naive_values = set()
+    invariant_values = set()
+    for order in ([0, 1, 2, 3, 4, 5, 6, 7], [7, 6, 5, 4, 3, 2, 1, 0]):
+        atoms, is_mo = _tied_shell_structure(order)
+        shells = nb.neighbour_shells(
+            atoms,
+            centres=[0],
+            neighbours=list(range(1, 9)),
+            requirement=nb.min_neighbour_count(8),
+        )
+        naive_values.add(float(np.mean(is_mo[shells.neighbour_indices[0][:4]])))
+        fraction = shells.tie_averaged_k_fraction(4, is_mo)
+        assert fraction is not None
+        invariant_values.add(round(float(fraction[0]), 12))
+    assert len(naive_values) > 1, "the regression this test guards is not reproduced"
+    assert invariant_values == {0.5}
+
+
+def test_tie_averaging_reduces_to_the_plain_fraction_without_degeneracy():
+    """Distinct distances: the boundary group is one atom, so nothing changes."""
+    atoms = Atoms(
+        symbols=["Ni", "Mo", "Ni", "Mo"],
+        positions=[
+            (20.0, 20.0, 20.0),
+            (22.0, 20.0, 20.0),
+            (20.0, 23.5, 20.0),
+            (20.0, 20.0, 25.1),
+        ],
+        cell=[40.0, 40.0, 40.0],
+        pbc=[False, False, False],
+    )
+    is_mo = np.array(atoms.get_chemical_symbols()) == "Mo"
+    shells = nb.neighbour_shells(
+        atoms,
+        centres=[0],
+        neighbours=[1, 2, 3],
+        requirement=nb.min_neighbour_count(3),
+    )
+    for k, expected in ((1, 1.0), (2, 0.5), (3, 2.0 / 3.0)):
+        fraction = shells.tie_averaged_k_fraction(k, is_mo)
+        assert fraction is not None
+        assert fraction[0] == pytest.approx(expected)
+        naive = float(np.mean(is_mo[shells.neighbour_indices[0][:k]]))
+        assert fraction[0] == pytest.approx(naive)
+
+
+def test_bcc_k12_cuts_a_degenerate_shell_and_stays_invariant():
+    """bcc: 8 first neighbours then 6 second -- k=12 cuts the second shell."""
+    atoms = bulk("Mo", "bcc", a=3.15, cubic=True) * (2, 2, 2)
+    symbols = atoms.get_chemical_symbols()
+    symbols[0] = "Ni"
+    atoms.set_chemical_symbols(symbols)
+    centres = _all_centres(atoms)
+    shells = nb.neighbour_shells(
+        atoms,
+        centres=centres,
+        neighbours=centres,
+        requirement=nb.min_neighbour_count(14),
+    )
+    distances = shells.distances_A[0]
+    # 8 at sqrt(3)/2*a, then 6 at a: k=12 lands inside the second shell.
+    assert distances[7] < distances[8] - nb.NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A
+    assert distances[8] == pytest.approx(distances[13], abs=1e-9)
+
+    is_ni = np.array(atoms.get_chemical_symbols()) == "Ni"
+    shuffled = atoms[[*range(len(atoms) - 1, -1, -1)]]
+    shuffled_centres = _all_centres(shuffled)
+    shuffled_shells = nb.neighbour_shells(
+        shuffled,
+        centres=shuffled_centres,
+        neighbours=shuffled_centres,
+        requirement=nb.min_neighbour_count(14),
+    )
+    shuffled_is_ni = np.array(shuffled.get_chemical_symbols()) == "Ni"
+
+    first = shells.tie_averaged_k_fraction(12, is_ni)
+    second = shuffled_shells.tie_averaged_k_fraction(12, shuffled_is_ni)
+    assert first is not None and second is not None
+    # Same multiset of per-centre values, whatever order the atoms are in.
+    assert np.allclose(np.sort(first), np.sort(second), atol=1e-12)

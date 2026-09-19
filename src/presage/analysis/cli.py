@@ -3,8 +3,8 @@
     extract-geometry   measure the relaxed production structures
     geometry-contract  print what each geometry feature actually measures
 
-Both are CPU-only. Neither loads the UMA checkpoint, reads a campaign
-energy, touches a synthesis recipe variable, or opens the curated
+Both are CPU-only. Neither loads the UMA checkpoint, uses a campaign
+energy value, touches a synthesis recipe variable, or opens the curated
 experiment table.
 """
 
@@ -72,7 +72,7 @@ def extract_geometry(
 
     Reads the plan, every `node_result.json` and the produced production
     structures, and writes a wide one-row-per-relaxed-hypothesis table. No
-    model is loaded, no GPU is used and no energy is read.
+    model is loaded, no GPU is used, and no energy value enters a feature.
     """
     from presage.analysis.geometry import (
         SurfaceConfigMismatchError,
@@ -113,6 +113,10 @@ def extract_geometry(
     typer.echo(f"nodes excluded:        {report['n_nodes_excluded']}")
     typer.echo(f"issues:                {report['n_issues']}")
     typer.echo(f"feature columns:       {report['n_feature_columns']}")
+    typer.echo(
+        f"diagnostic columns:    {len(report['diagnostic_columns'])} "
+        "(not part of the feature basis)"
+    )
     typer.echo(f"\noutput: {report['output_root']}")
 
 

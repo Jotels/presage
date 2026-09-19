@@ -40,7 +40,7 @@ of this.
 | | |
 | --- | --- |
 | UMA inference | **none** — no model is loaded, no GPU is used |
-| Energies | **none read** — so nothing here can drift into an adsorption energy or a CHE limiting potential |
+| Energies | **no energy value is used** — `node_result.json` is parsed with the ordinary `NodeResult` model, which carries an `energy_eV` field, but no code path reads it, it enters no feature, and the input fingerprint projects it away. So nothing here can drift into an adsorption energy or a CHE limiting potential |
 | Synthesis / recipe variables | **none** — they belong to the next stage |
 | Experimental outcomes, `eta_100`, BO rewards | **never opened** |
 | Cross-task OMat/OC25 operations | **none** — there are no energy operations at all |
@@ -48,8 +48,10 @@ of this.
 
 `geometry_manifest.json` asserts this as machine-readable flags:
 `experiment_table_read`, `her_performance_labels_used`,
-`recipe_variables_used`, `uma_calculations_performed`, `energies_read` —
-all `false` — and `label_blind: true`.
+`recipe_variables_used`, `uma_calculations_performed`,
+`energies_used_in_features`, `energies_used_in_input_fingerprint` — all
+`false` — and `label_blind: true`. The energy flags are deliberately about
+*use*, not about which bytes a JSON parser touched.
 
 ---
 
@@ -197,23 +199,58 @@ until the requested statistic is fully determined:
 Only the **order** of the collected distances is then used, never whether a
 distance falls inside or outside the window, so the reported statistics do
 not depend on which radius happened to be needed. A test asserts exactly
-that. `metal_neighbour_search_radius_A` records the radius as a diagnostic
-and `metal_neighbour_order_status` says whether the order was determined;
-if the expansion is exhausted, an issue is recorded and the affected
+that. `metal_neighbour_search_radius_A` records the radius and
+`metal_neighbour_order_status` says whether the order was determined; if
+the expansion is exhausted, an issue is recorded and the affected
 statistics stay null rather than being computed over a truncated shell.
+
+Both of those are **diagnostics, not features**. The radius is a property
+of the search — which window the expansion happened to need — not of the
+material, and the statistics it produces are provably independent of it.
+It is excluded from `all_features()` and from `n_feature_columns`, listed
+under `diagnostic_columns` in the manifest, and **must not be handed to the
+later descriptor search as candidate physics.**
 
 Slabs are handled correctly: periodic in-plane, non-periodic through the
 vacuum.
 
-### k-nearest-neighbour chemistry
+### k-nearest-neighbour chemistry, tie-averaged
 
 `local_x_Mo_nn6_mean/std` and `local_x_Mo_nn12_mean/std` are the Mo
 fraction among each metal centre's 6 or 12 nearest metal neighbours,
 summarized over centres (population standard deviation, `ddof=0`).
+`top_layer_local_x_Mo_nn6_mean` and `top_layer_local_x_Mo_nn12_mean` are
+the same statistic restricted to top-layer centres.
 
 These are **k-nearest-neighbour chemical environments, not coordination
 numbers.** No bond is established, nothing is counted within a cutoff, and
 no shell is identified. The names say `nn6` / `nn12` for that reason.
+
+**Degenerate shells are averaged, not cut.** In an ideal fcc crystal all
+*twelve* first-shell neighbours are exactly equidistant, so "the nearest
+six" is not a physically defined set — which six you get depends on how the
+atoms happen to be ordered in storage. Distances are unaffected (tied
+neighbours have equal distances), but a chemical fraction is not: the same
+structure could report a different local chemistry after a harmless
+reordering. So with `d_k` the k-th nearest distance and the *boundary
+group* every neighbour numerically equal to it:
+
+```
+m = neighbours strictly closer than the boundary group
+r = k - m
+x = (member among those m  +  r * member fraction of the whole boundary group) / k
+```
+
+The effective weight is exactly `k`, and the value depends only on geometry
+and chemistry. With no degeneracy the boundary group is a single neighbour
+and this reduces exactly to the plain nearest-k fraction.
+
+"Numerically equal" uses `NEIGHBOUR_DISTANCE_TIE_TOLERANCE_A = 1e-6 Å`.
+That is a float-comparison tolerance and nothing else — it never decides
+whether an atom *is* a neighbour. It is sized against the data: positions
+round-trip through `PortableStructure` at `1e-8 Å`, so genuinely
+equidistant neighbours can disagree in the 8th decimal, while distinct
+shells in these materials are ~0.4 Å apart (fcc Ni: 2.49 → 3.52 Å).
 
 Species-resolved nearest distances — `nearest_Ni_to_Ni_*`,
 `nearest_Ni_to_Mo_*`, `nearest_Mo_to_Ni_*`, `nearest_Mo_to_Mo_*` — are the
@@ -235,7 +272,10 @@ slabs — every one of them built on an already-relaxed parent.)
 
 The membership is therefore taken from the **pristine root slab** — the
 root materialization's own output, before any relaxation — and carried
-forward along the ancestry by a **verified** atom-index map:
+forward along the ancestry by a **verified** atom-index map. This is what
+`geometry_manifest.json` records under `surface_layer_policy`
+(`primary_membership_source`, `intended_layer_count_source`,
+`membership_propagation`, `fallback`):
 
 ```
 pristine root slab --(relaxation: same count, species, cell)--> relaxed root
@@ -372,6 +412,14 @@ Species outside Ni/Mo/H/O are counted in `n_other_species`, listed in
     geometry_manifest.json       # written last; pins the artifacts above
     geometry_issues.csv
 ```
+
+`geometry_manifest.json` is the directory's **completion marker**, so the
+writer removes any existing one *before* replacing the first artifact. A
+run that fails partway therefore leaves a directory with no marker — which
+is what "incomplete, safe to regenerate" has to look like — instead of a
+half-overwritten table still vouched for by a stale manifest. This is the
+same discipline PR2 uses for `result.json` and the campaign plan uses for
+`campaign_manifest.json`. A normal rerun simply overwrites.
 
 Rows are sorted by `hypothesis_key`, then `node_id`. The column order is
 the declared `GeometryRow` schema. Re-running against the same inputs

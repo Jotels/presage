@@ -3,8 +3,8 @@
 Deliberately separate from `presage.campaign`: the campaign package plans,
 executes and extracts the FROZEN descriptor contract, and none of that
 behaviour changes because a downstream analysis exists. Everything in this
-package is CPU-only, loads no model, reads no energy, uses no synthesis
-variable and never opens an experimental outcome.
+package is CPU-only, loads no model, uses no energy value, uses no
+synthesis variable and never opens an experimental outcome.
 """
 
 from __future__ import annotations

@@ -393,18 +393,22 @@ uv run presage analysis extract-geometry \
 
 One wide row per **successfully relaxed** hypothesis, plus a manifest and
 an issues table. It is CPU-only: no model is loaded, no GPU is used, and
-**no energy is read at all** -- so nothing here can drift into an
-adsorption energy or a CHE limiting potential. It uses no synthesis/recipe
-variable and never opens the experiment table; the manifest asserts all of
-that as machine-readable flags.
+**no energy value enters a feature or the input fingerprint** -- so nothing
+here can drift into an adsorption energy or a CHE limiting potential. It
+uses no synthesis/recipe variable and never opens the experiment table; the
+manifest asserts all of that as machine-readable flags.
 
 The features are direct structural measurements -- periodic
-nearest-neighbour ORDER statistics (never a bond cutoff), k-nearest
-chemical environments (never "coordination numbers"), surface layer
-composition and rumpling, minimum-image reconstruction displacement,
-adsorbate and explicit-water geometry. A feature that is undefined for a
-structure class is **null, never zero**: a pure-Ni slab has no Mo-specific
-distance, a vacuum slab has no material density.
+nearest-neighbour ORDER statistics (never a bond cutoff), tie-averaged
+k-nearest chemical environments (never "coordination numbers", and
+invariant to atom storage order), surface layer composition and rumpling
+tracked from the pristine root slab, minimum-image reconstruction
+displacement, adsorbate and explicit-water geometry. A feature that is
+undefined for a structure class is **null, never zero**: a pure-Ni slab has
+no Mo-specific distance, a vacuum slab has no material density. Columns
+that describe the algorithm rather than the material (the neighbour search
+radius, the provenance status strings) are labelled diagnostics and are
+deliberately outside the feature basis.
 
 `presage analysis geometry-contract` prints every feature with its units,
 what it measures, and where it applies. See

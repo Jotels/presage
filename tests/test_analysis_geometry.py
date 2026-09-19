@@ -659,6 +659,21 @@ def test_local_chemistry_is_between_zero_and_one_and_named_honestly(synthetic):
     assert not any("coordination" in c for c in frame.columns)
 
 
+def test_the_chemistry_features_declare_that_they_are_tie_averaged(synthetic):
+    from presage.analysis.features import all_features
+
+    by_name = {feature.name: feature for feature in all_features()}
+    for name in (
+        "local_x_Mo_nn6_mean",
+        "local_x_Mo_nn12_mean",
+        "top_layer_local_x_Mo_nn6_mean",
+        "top_layer_local_x_Mo_nn12_mean",
+    ):
+        assert "tie-averaged" in by_name[name].definition.lower(), name
+    for name in ("local_x_Mo_nn6_std", "local_x_Mo_nn12_std"):
+        assert "tie-averaged" in by_name[name].definition.lower(), name
+
+
 # --- Surface layers --------------------------------------------------------
 
 
@@ -928,8 +943,13 @@ def test_the_manifest_asserts_the_anti_leakage_flags(synthetic):
     assert manifest["her_performance_labels_used"] is False
     assert manifest["recipe_variables_used"] is False
     assert manifest["uma_calculations_performed"] is False
-    assert manifest["energies_read"] is False
     assert manifest["label_blind"] is True
+    # The energy claim is about USE, not about which bytes a JSON parser
+    # touched: `NodeResult` carries an `energy_eV` field and nothing here
+    # reads it.
+    assert manifest["energies_used_in_features"] is False
+    assert manifest["energies_used_in_input_fingerprint"] is False
+    assert "energies_read" not in manifest
 
 
 def test_the_manifest_records_provenance_counts_and_the_contract(synthetic):
@@ -953,6 +973,118 @@ def test_the_manifest_records_provenance_counts_and_the_contract(synthetic):
         "geometry_features.parquet",
         "geometry_issues.csv",
     }
+
+
+def test_the_search_radius_is_a_diagnostic_not_a_scientific_feature(synthetic):
+    """It describes the SEARCH, not the material, so it must never be
+    handed to the later descriptor stage as candidate physics."""
+    from presage.analysis.features import DIAGNOSTIC_COLUMNS, all_features
+
+    names = {feature.name for feature in all_features()}
+    assert "metal_neighbour_search_radius_A" not in names
+    # ...but it is still reported, as a diagnostic.
+    assert "metal_neighbour_search_radius_A" in GeometryRow.model_fields
+    assert "metal_neighbour_search_radius_A" in {n for n, _ in DIAGNOSTIC_COLUMNS}
+    assert synthetic["frame"]["metal_neighbour_search_radius_A"].notna().any()
+
+    manifest = json.loads(
+        (synthetic["output"] / "geometry_manifest.json").read_text()
+    )
+    assert manifest["n_feature_columns"] == len(names)
+    assert "metal_neighbour_search_radius_A" in manifest["diagnostic_columns"]
+    contract = manifest["feature_contract"]
+    assert "metal_neighbour_search_radius_A" not in {
+        feature["name"] for feature in contract["features"]
+    }
+    assert "metal_neighbour_search_radius_A" in {
+        entry["name"] for entry in contract["diagnostic_columns"]
+    }
+    # The real physical neighbour distances are untouched.
+    for kept in (
+        "metal_nn_d1_mean_A",
+        "metal_nn_d6_mean_A",
+        "metal_nn_d12_mean_A",
+        "metal_first6_mean_distance_A",
+        "metal_first12_mean_distance_A",
+    ):
+        assert kept in names, kept
+
+
+def test_the_manifest_layer_policy_describes_what_the_code_actually_does(synthetic):
+    """The policy text is the machine-readable claim a reviewer will trust."""
+    manifest = json.loads(
+        (synthetic["output"] / "geometry_manifest.json").read_text()
+    )
+    policy = manifest["surface_layer_policy"]
+    assert "PRISTINE ROOT SLAB" in policy["primary_membership_source"]
+    assert "before any relaxation" in policy["primary_membership_source"]
+    assert "size[2]" in policy["intended_layer_count_source"]
+    assert "ordered_root_slab" in policy["intended_layer_count_source"]
+    assert "VERIFIED" in policy["membership_propagation"]
+    assert "atom-index correspondence" in policy["membership_propagation"]
+    assert "ONLY when" in policy["fallback"]
+    assert "tracked_from_own_start_structure" in policy["fallback"]
+    assert policy["layer_tolerance_A"] > 0
+    # The superseded claim must be gone.
+    assert "MATERIALIZED STARTING structure" not in json.dumps(policy)
+    # ...and it has to match the route the rows actually took.
+    assert set(synthetic["frame"]["layer_provenance_status"]) <= {
+        "tracked_from_pristine_root_slab",
+        "tracked_from_own_start_structure",
+        "not_applicable_bulk",
+        "start_correspondence_unavailable",
+    }
+
+
+def test_a_failed_rewrite_leaves_no_stale_completion_marker(synthetic, tmp_path):
+    """The manifest is the completion marker, so a half-replaced directory
+    must not keep vouching for itself with the PREVIOUS run's manifest."""
+    import pandas as pandas_module
+    import pytest as pytest_module
+
+    campaign = synthetic["campaign"]
+    output = tmp_path / "marker"
+    extract_geometry_features(
+        plan_root=campaign.plan_root,
+        results_root=campaign.results_root,
+        output_root=output,
+        surface_config_path=synthetic["surface_config_path"],
+    )
+    manifest_path = output / "geometry_manifest.json"
+    assert manifest_path.is_file()
+    stale = json.loads(manifest_path.read_text())
+
+    original = pandas_module.DataFrame.to_parquet
+
+    def boom(self, *args, **kwargs):
+        raise OSError("disk went away mid-write")
+
+    pandas_module.DataFrame.to_parquet = boom
+    try:
+        with pytest_module.raises(OSError):
+            extract_geometry_features(
+                plan_root=campaign.plan_root,
+                results_root=campaign.results_root,
+                output_root=output,
+                surface_config_path=synthetic["surface_config_path"],
+            )
+    finally:
+        pandas_module.DataFrame.to_parquet = original
+
+    assert not manifest_path.exists(), (
+        "a partially overwritten directory still looks complete"
+    )
+
+    # A normal rerun still works and restores the marker.
+    extract_geometry_features(
+        plan_root=campaign.plan_root,
+        results_root=campaign.results_root,
+        output_root=output,
+        surface_config_path=synthetic["surface_config_path"],
+    )
+    assert manifest_path.is_file()
+    fresh = json.loads(manifest_path.read_text())
+    assert fresh["output_sha256"] == stale["output_sha256"]
 
 
 def test_a_different_surface_config_is_refused_not_absorbed(synthetic, tmp_path):

@@ -10,9 +10,12 @@ a LATER stage can combine them with synthesis physics.
 WHAT THIS IS NOT, and the code is arranged so it cannot become:
 
 * No UMA inference, no checkpoint, no GPU. Nothing here imports a model.
-* No energies. Not one campaign energy is read, so no descriptor here can
-  accidentally become an adsorption energy, a CHE limiting potential, or
-  any other quantity the descriptor contract deliberately leaves undefined.
+* No energies in the science. `node_result.json` is parsed with the
+  ordinary `NodeResult` model, which has an `energy_eV` field, but no code
+  path here reads that field: no energy contributes to any feature, and the
+  input fingerprint projects it away deliberately. So no descriptor here
+  can become an adsorption energy, a CHE limiting potential, or any other
+  quantity the descriptor contract leaves undefined.
 * No recipe variables. Bath composition, temperature, current, voltage,
   time and charge belong to the NEXT stage and are not read here.
 * No experimental outcomes. The curated experiment table, eta_100 and every
@@ -50,6 +53,7 @@ from pydantic import BaseModel, ConfigDict
 
 from presage.analysis import neighbours as nb
 from presage.analysis.features import (
+    DIAGNOSTIC_COLUMNS,
     GEOMETRY_CONTRACT_VERSION,
     all_features,
     feature_contract_payload,
@@ -172,11 +176,15 @@ class GeometryRow(BaseModel):
     materialization_node_id: str | None = None
     root_materialization_node_id: str | None = None
 
-    # --- Status columns (say WHY a block of cells is null) -----------
+    # --- Diagnostics (say WHY a block of cells is null, or HOW it was
+    # obtained). NOT part of the scientific feature basis: see
+    # `features.DIAGNOSTIC_COLUMNS`. The search radius in particular
+    # describes the algorithm, not the material.
     displacement_reference_status: str
     layer_provenance_status: str
     layer_count_source: str | None = None
     metal_neighbour_order_status: str
+    metal_neighbour_search_radius_A: float | None = None
     other_species_json: str | None = None
 
     # --- Cell / periodicity -----------------------------------------
@@ -207,7 +215,6 @@ class GeometryRow(BaseModel):
     metal_nn_d12_mean_A: float | None = None
     metal_first6_mean_distance_A: float | None = None
     metal_first12_mean_distance_A: float | None = None
-    metal_neighbour_search_radius_A: float | None = None
 
     # --- k-nearest-neighbour chemistry -------------------------------
     local_x_Mo_nn6_mean: float | None = None
@@ -728,7 +735,7 @@ def _metal_neighbour_features(
         }
     )
     for k in (6, 12):
-        fractions = shells.first_k_fraction(k, masks["Mo"])
+        fractions = shells.tie_averaged_k_fraction(k, masks["Mo"])
         builder.values[f"local_x_Mo_nn{k}_mean"] = _mean(fractions)
         builder.values[f"local_x_Mo_nn{k}_std"] = _std(fractions)
 
@@ -1072,10 +1079,10 @@ def _top_layer_environment(
             "top_layer_first6_mean_distance_A": _mean(top_shells.first_k_means(6)),
             "top_layer_first12_mean_distance_A": _mean(top_shells.first_k_means(12)),
             "top_layer_local_x_Mo_nn6_mean": _mean(
-                top_shells.first_k_fraction(6, masks["Mo"])
+                top_shells.tie_averaged_k_fraction(6, masks["Mo"])
             ),
             "top_layer_local_x_Mo_nn12_mean": _mean(
-                top_shells.first_k_fraction(12, masks["Mo"])
+                top_shells.tie_averaged_k_fraction(12, masks["Mo"])
             ),
         }
     )
@@ -1590,6 +1597,13 @@ def _write(
 ) -> dict[str, Any]:
     output_root.mkdir(parents=True, exist_ok=True)
 
+    # The manifest is this directory's completion marker, so an OLD one is
+    # removed before the first artifact is replaced. If anything below
+    # fails, the half-overwritten directory is left with no marker -- which
+    # is exactly what "incomplete, safe to regenerate" has to look like.
+    # Same discipline as PR2's `result.json` and the campaign plan manifest.
+    (output_root / MANIFEST_JSON).unlink(missing_ok=True)
+
     frame = _frame(rows, GeometryRow)
     if not frame.empty:
         frame = frame.sort_values(["hypothesis_key", "node_id"], kind="stable")
@@ -1614,14 +1628,19 @@ def _write(
         "her_performance_labels_used": False,
         "recipe_variables_used": False,
         "uma_calculations_performed": False,
-        "energies_read": False,
+        "energies_used_in_features": False,
+        "energies_used_in_input_fingerprint": False,
         "label_blind": True,
         "policy": (
             "Direct structural measurements on successfully relaxed "
-            "production geometries. No model is loaded, no energy is read, no "
-            "synthesis/recipe variable is used and no experimental HER "
-            "outcome is opened. A feature that is undefined for a structure "
-            "class is null, never zero, and is not an issue."
+            "production geometries. No model is loaded, no synthesis/recipe "
+            "variable is used and no experimental HER outcome is opened. "
+            "Energy fields are not accessed or used in feature computation "
+            "and are excluded from the geometry input fingerprint (the node "
+            "result JSON is parsed with the ordinary NodeResult model, which "
+            "carries an energy field; nothing here reads it). A feature that "
+            "is undefined for a structure class is null, never zero, and is "
+            "not an issue."
         ),
         # --- Provenance ---
         "campaign_name": plan_manifest.get("campaign_name"),
@@ -1699,11 +1718,33 @@ def _write(
         },
         "surface_layer_policy": {
             "layer_tolerance_A": surface_config.constraints.layer_tolerance_A,
-            "membership_source": (
-                "crystallographic metal layers are resolved on each slab's own "
-                "MATERIALIZED STARTING structure and the same atom indices are "
-                "then measured in the relaxed structure, so relaxation-induced "
-                "rumpling cannot reclassify a layer"
+            "primary_membership_source": (
+                "the PRISTINE ROOT SLAB: crystallographic metal layers are "
+                "resolved on the root materialization's own output, before any "
+                "relaxation, where the layers are still exact"
+            ),
+            "intended_layer_count_source": (
+                "the root slab materialization recipe's `size[2]` where it "
+                "declares one; an ordered_root_slab recipe declares none "
+                "(pymatgen sizes it by min_slab_size_A) and its rows are "
+                "labelled layer_count_source=detected_metal_z_levels and carry "
+                "a warning issue"
+            ),
+            "membership_propagation": (
+                "those root layer indices are tracked forward through the "
+                "ancestry by a VERIFIED metal atom-index correspondence -- each "
+                "derived materialization's metal positions must match its "
+                "relaxed parent's, atom for atom -- and the resulting indices "
+                "are then evaluated in the relaxed structure, so "
+                "relaxation-induced rumpling cannot reclassify a layer"
+            ),
+            "fallback": (
+                "own-start resolution (resolve_layers on this node's own "
+                "materialized starting structure) is used ONLY when the "
+                "verified trace fails; that structure was itself built on an "
+                "already-relaxed parent, so those rows are labelled "
+                "layer_provenance_status=tracked_from_own_start_structure and "
+                "carry a warning issue"
             ),
             "stepped_surfaces": (
                 "resolve_layers(..., n_expected=size[2]) coalesces the several "
@@ -1714,6 +1755,7 @@ def _write(
         "feature_contract": feature_contract_payload(),
         "columns": list(GeometryRow.model_fields),
         "n_feature_columns": len(all_features()),
+        "diagnostic_columns": [name for name, _note in DIAGNOSTIC_COLUMNS],
     }
     # The manifest is written LAST and pins the artifacts it describes.
     manifest["output_sha256"] = {

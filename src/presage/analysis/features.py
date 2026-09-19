@@ -13,6 +13,12 @@ separation is not an "O-H bond length" unless connectivity is known, and
 it is not. Every definition below says exactly which atoms entered it, so
 a reviewer can check the claim rather than trust the name.
 
+Only quantities that describe the MATERIAL live here. Columns that
+describe how the measurement was obtained -- the neighbour search radius
+the expansion happened to need, the provenance status strings -- are
+`DIAGNOSTIC_COLUMNS` instead: they are in the table for review, and must
+never be handed to the later descriptor search as candidate physics.
+
 `applies_to` is the APPLICABILITY RULE, not a filter that was applied
 afterwards: a cell that is null because the feature is undefined for that
 structure class (no Mo in a pure-Ni slab, no top layer in a bulk cell) is
@@ -185,20 +191,59 @@ NEIGHBOUR_FEATURES: tuple[GeometryFeature, ...] = (
         "metal-neighbour distances.",
         ALL_CLASSES, _METAL_RULE,
     ),
-    _f(
-        "metal_neighbour_search_radius_A", "metal_neighbour_order", "A",
-        "Numerical radius the deterministic expansion needed to determine "
-        "the 12-neighbour order (and the species coverage below). A "
-        "COLLECTION WINDOW, not a bond cutoff: the reported order statistics "
-        "do not depend on it.",
-        ALL_CLASSES, _METAL_RULE,
+)
+
+# --- Diagnostics, deliberately NOT part of the feature basis ---------------
+# These columns exist so a reviewer can see HOW a number was obtained. They
+# describe the algorithm, not the material, and must never be handed to the
+# later descriptor-search stage as candidate physics.
+DIAGNOSTIC_COLUMNS: tuple[tuple[str, str], ...] = (
+    (
+        "metal_neighbour_search_radius_A",
+        "Numerical radius the deterministic expansion happened to need "
+        "before the 12-neighbour order and the species coverage were fully "
+        "determined. A property of the SEARCH, not of the structure: the "
+        "order statistics it produces are provably independent of it. NOT a "
+        "candidate descriptor and NOT a bond cutoff.",
     ),
+    (
+        "metal_neighbour_order_status",
+        "Whether that expansion succeeded (`determined`) or hit its maximum "
+        "radius (`search_radius_exhausted`).",
+    ),
+    (
+        "displacement_reference_status",
+        "Why the reconstruction columns are populated or null.",
+    ),
+    (
+        "layer_provenance_status",
+        "Which route produced the crystallographic layer membership.",
+    ),
+    (
+        "layer_count_source",
+        "Where the intended layer count came from. Layer-dependent columns "
+        "must be stratified on this.",
+    ),
+)
+
+# Every nearest-k CHEMICAL fraction in this contract is tie-averaged. An
+# ideal fcc centre has twelve exactly equidistant first-shell neighbours, so
+# "the nearest six" is not a physically defined set; cutting it by stored
+# atom order would let the same structure report a different chemistry after
+# a harmless reordering. Neighbours strictly inside the boundary shell count
+# normally, and the boundary shell contributes its OWN species fraction to
+# whatever slots remain, for a total weight of exactly k.
+_TIE_AVERAGED = (
+    "Tie-averaged: neighbours sharing the k-th distance contribute the "
+    "species fraction of their whole degenerate shell, so the value is "
+    "invariant to atom storage order. "
 )
 
 LOCAL_CHEMISTRY_FEATURES: tuple[GeometryFeature, ...] = (
     _f(
         "local_x_Mo_nn6_mean", "local_chemistry", "fraction",
-        "Mean over metal centres of the Mo fraction among that centre's 6 "
+        _TIE_AVERAGED
+        + "Mean over metal centres of the Mo fraction among that centre's 6 "
         "nearest metal neighbours. A k-nearest-neighbour chemical "
         "environment, NOT a coordination number.",
         ALL_CLASSES, _METAL_RULE,
@@ -206,18 +251,20 @@ LOCAL_CHEMISTRY_FEATURES: tuple[GeometryFeature, ...] = (
     _f(
         "local_x_Mo_nn6_std", "local_chemistry", "fraction",
         "Population standard deviation across metal centres of the same "
-        "nearest-6 Mo fraction.",
+        "tie-averaged nearest-6 Mo fraction.",
         ALL_CLASSES, _METAL_RULE,
     ),
     _f(
         "local_x_Mo_nn12_mean", "local_chemistry", "fraction",
-        "Mean over metal centres of the Mo fraction among that centre's 12 "
+        _TIE_AVERAGED
+        + "Mean over metal centres of the Mo fraction among that centre's 12 "
         "nearest metal neighbours.",
         ALL_CLASSES, _METAL_RULE,
     ),
     _f(
         "local_x_Mo_nn12_std", "local_chemistry", "fraction",
-        "Population standard deviation of the nearest-12 Mo fraction.",
+        "Population standard deviation of the tie-averaged nearest-12 Mo "
+        "fraction.",
         ALL_CLASSES, _METAL_RULE,
     ),
 )
@@ -357,13 +404,15 @@ TOP_LAYER_ENVIRONMENT_FEATURES: tuple[GeometryFeature, ...] = (
     ),
     _f(
         "top_layer_local_x_Mo_nn6_mean", "top_layer_environment", "fraction",
-        "Mean over top-layer metal centres of the Mo fraction among their 6 "
+        _TIE_AVERAGED
+        + "Mean over top-layer metal centres of the Mo fraction among their 6 "
         "nearest metal neighbours (neighbours may lie in any layer).",
         SLAB_CLASSES, _LAYER_RULE,
     ),
     _f(
         "top_layer_local_x_Mo_nn12_mean", "top_layer_environment", "fraction",
-        "Mean over top-layer metal centres of the Mo fraction among their 12 "
+        _TIE_AVERAGED
+        + "Mean over top-layer metal centres of the Mo fraction among their 12 "
         "nearest metal neighbours.",
         SLAB_CLASSES, _LAYER_RULE,
     ),
@@ -524,10 +573,19 @@ def feature_contract_payload() -> dict[str, object]:
         "geometry_contract_version": GEOMETRY_CONTRACT_VERSION,
         "policy": (
             "Direct structural measurements on relaxed production geometries "
-            "only. No UMA inference, no energies, no synthesis/recipe "
+            "only. No UMA inference, no energy value used, no synthesis/recipe "
             "variables, no experimental outcome. Missing-because-undefined is "
             "null, never zero, and never an issue."
         ),
         "groups": sorted({feature.group for feature in all_features()}),
         "features": [feature.model_dump(mode="json") for feature in all_features()],
+        "diagnostic_columns": [
+            {"name": name, "note": note} for name, note in DIAGNOSTIC_COLUMNS
+        ],
+        "diagnostic_columns_policy": (
+            "Present in the table for review and debugging. They describe HOW "
+            "a value was obtained, not the material, and must never be "
+            "treated as candidate physics descriptors by the later "
+            "recipe-operator stage."
+        ),
     }
