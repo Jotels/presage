@@ -108,6 +108,8 @@ module = [
     "presage.campaign.neb",
     "presage.campaign.produce",
     "presage.campaign.runner",
+    "presage.analysis.geometry",
+    "presage.analysis.neighbours",
 ]
 disallow_untyped_calls = false
 
