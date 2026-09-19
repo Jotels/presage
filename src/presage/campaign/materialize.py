@@ -335,11 +335,52 @@ def materialize_ordered_root(
 # --- Dry derived surfaces --------------------------------------------------
 
 
+def parent_surface_layers(
+    atoms: Atoms,
+    config: SurfaceEnsembleConfig,
+    *,
+    layers: list[list[int]] | None,
+    n_layers: int | None,
+) -> list[list[int]]:
+    """The metal layer partition a parent-surface materializer must use.
+
+    EXPLICIT MEMBERSHIP WINS. `layers` is the as-built crystallographic
+    membership traced from the pristine root slab (see
+    `presage.campaign.layer_lineage`); when production supplies it, no
+    re-detection happens at all. Re-detecting on an already-relaxed parent
+    is exactly the defect that corrupted part of the production-v2 dry
+    derived branch: rumpling splits one crystallographic layer into several
+    seed-anchored z-levels.
+
+    `n_layers` remains for direct/legacy callers that have only a count
+    (PR4-style tests, and the audit replay of what production-v2 actually
+    ran). Supplying both is a caller bug: two competing definitions of the
+    same surface must never be in play at once.
+    """
+    if layers is not None:
+        if n_layers is not None:
+            raise MaterializationBlocked(
+                "both an explicit layer membership and a layer count were "
+                "supplied; one surface cannot have two competing layer "
+                "definitions"
+            )
+        expected = metal_indices(atoms)
+        tracked = sorted(index for layer in layers for index in layer)
+        if tracked != expected:
+            raise MaterializationBlocked(
+                "the supplied layer membership does not partition this "
+                f"structure's metal atoms ({len(tracked)} vs {len(expected)})"
+            )
+        return [list(layer) for layer in layers]
+    return resolve_layers(atoms, config, n_expected=n_layers)
+
+
 def materialize_segregation(
     *,
     recipe: dict[str, Any],
     relaxed_parent: Atoms,
     config: SurfaceEnsembleConfig,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> Atoms:
     """Reapply the PR4 segregation swap to the RELAXED production parent.
@@ -374,16 +415,16 @@ def materialize_segregation(
             )
         return cast(Atoms, swapped)
 
-    fixed_layer_count = len(
-        _layer_membership(relaxed_parent, config, n_layers, fixed_only=True)
+    membership = parent_surface_layers(
+        relaxed_parent, config, layers=layers, n_layers=n_layers
     )
-    layers = resolve_layers(relaxed_parent, config, n_expected=n_layers)
+    fixed_layer_count = len(_fixed_layers(relaxed_parent, membership))
     before = list(relaxed_parent.get_chemical_symbols())
 
     variant, swaps = apply_segregation(
         relaxed_parent,
         state=state,
-        layers=layers,
+        layers=membership,
         fixed_layer_count=fixed_layer_count,
     )
     if not swaps:
@@ -398,23 +439,17 @@ def materialize_segregation(
         raise MaterializationBlocked(
             "segregation changed the total composition; this must never happen"
         )
-    layers = resolve_layers(variant, config, n_expected=n_layers)
-    finalize_slab(variant, layers=layers, fixed_layer_count=fixed_layer_count)
+    # A symbol swap moves no atom, so the SAME layer index lists still
+    # describe the variant. Re-detecting here would reintroduce the bug on
+    # the very structure this function just built.
+    finalize_slab(variant, layers=membership, fixed_layer_count=fixed_layer_count)
     return variant
 
 
-def _layer_membership(
-    atoms: Atoms,
-    config: SurfaceEnsembleConfig,
-    n_layers: int | None,
-    *,
-    fixed_only: bool,
-) -> list[list[int]]:
-    layers = resolve_layers(atoms, config, n_expected=n_layers)
-    if not fixed_only:
-        return layers
+def _fixed_layers(atoms: Atoms, layers: list[list[int]]) -> list[list[int]]:
+    """The layers lying entirely inside the slab's frozen substrate."""
     fixed = set(fixed_indices_of(atoms))
-    return [layer for layer in layers if set(layer) <= fixed and layer]
+    return [layer for layer in layers if layer and set(layer) <= fixed]
 
 
 def materialize_vacancy(
@@ -422,6 +457,7 @@ def materialize_vacancy(
     recipe: dict[str, Any],
     relaxed_parent: Atoms,
     config: SurfaceEnsembleConfig,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> tuple[Atoms, int]:
     """Remove the requested species from the production top layer.
@@ -432,8 +468,10 @@ def materialize_vacancy(
     because that would answer a different scientific question.
     """
     species = str(recipe["removed_species"])
-    layers = resolve_layers(relaxed_parent, config, n_expected=n_layers)
-    top = top_layer_indices(layers)
+    membership = parent_surface_layers(
+        relaxed_parent, config, layers=layers, n_layers=n_layers
+    )
+    top = top_layer_indices(membership)
     symbols = relaxed_parent.get_chemical_symbols()
     fixed = set(fixed_indices_of(relaxed_parent))
 
@@ -468,14 +506,17 @@ def _site_catalog(
     parent_structure_id: str,
     miller: tuple[int, int, int],
     config: SurfaceEnsembleConfig,
-    n_layers: int | None,
+    layers: list[list[int]] | None = None,
+    n_layers: int | None = None,
 ) -> list[AdsorptionSiteRecord]:
-    layers = resolve_layers(atoms, config, n_expected=n_layers)
+    membership = parent_surface_layers(
+        atoms, config, layers=layers, n_layers=n_layers
+    )
     return build_site_catalog(
         atoms=atoms,
         parent_structure_id=parent_structure_id,
         miller=miller,
-        layers=layers,
+        layers=membership,
         config=config,
     )
 
@@ -529,6 +570,7 @@ def materialize_adsorbate(
     parent_structure_id: str,
     miller: tuple[int, int, int],
     config: SurfaceEnsembleConfig,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> tuple[Atoms, AdsorptionSiteRecord]:
     """Place one H / O / OH adsorbate on the relaxed production parent."""
@@ -539,6 +581,7 @@ def materialize_adsorbate(
         parent_structure_id=parent_structure_id,
         miller=miller,
         config=config,
+        layers=layers,
         n_layers=n_layers,
     )
     site = select_production_site(
@@ -559,6 +602,7 @@ def materialize_oxygen_coverage(
     parent_structure_id: str,
     miller: tuple[int, int, int],
     config: SurfaceEnsembleConfig,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> tuple[Atoms, list[AdsorptionSiteRecord]]:
     """Re-place the nominal oxygen coverage on the relaxed parent.
@@ -569,19 +613,25 @@ def materialize_oxygen_coverage(
     supposed to test, not an input.
     """
     oxygen = config.oxygen_coverage
-    layers = resolve_layers(relaxed_parent, config, n_expected=n_layers)
+    membership = parent_surface_layers(
+        relaxed_parent, config, layers=layers, n_layers=n_layers
+    )
     candidates = enumerate_site_candidates(
         atoms=relaxed_parent,
         parent_structure_id=parent_structure_id,
         miller=miller,
-        layers=layers,
+        layers=membership,
         config=config,
     )
     if not candidates:
         raise MaterializationBlocked(
             "no adsorption sites on the relaxed production parent for oxygen coverage"
         )
-    n_top = len(top_layer_indices(layers))
+    # The requested coverage is a fraction of the crystallographic top
+    # layer, so this population must be the as-built one -- a rumpled
+    # re-detection could report a 1-atom "top layer" and collapse the
+    # oxygen count.
+    n_top = len(top_layer_indices(membership))
     count = ads.oxygen_atom_count(
         float(recipe["target_coverage_ML"]), n_top, oxygen.min_oxygen_atoms
     )
@@ -621,6 +671,7 @@ def materialize_dry_volmer_pair(
     parent_structure_id: str,
     miller: tuple[int, int, int],
     config: SurfaceEnsembleConfig,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> dict[str, Atoms]:
     """Materialize BOTH Volmer endpoints from one relaxed parent, jointly.
@@ -637,6 +688,7 @@ def materialize_dry_volmer_pair(
         parent_structure_id=parent_structure_id,
         miller=miller,
         config=config,
+        layers=layers,
         n_layers=n_layers,
     )
     water_site, h_site = resolve_recorded_pair_sites(
@@ -716,6 +768,7 @@ def materialize_explicit_water(
     miller: tuple[int, int, int],
     config: SurfaceEnsembleConfig,
     solvent_seed: int,
+    layers: list[list[int]] | None = None,
     n_layers: int | None = None,
 ) -> dict[str, Atoms]:
     """Re-pack explicit water around the RELAXED production parent.
@@ -739,6 +792,7 @@ def materialize_explicit_water(
         parent_structure_id=parent_structure_id,
         miller=miller,
         config=config,
+        layers=layers,
         n_layers=n_layers,
     )
     pair_recipe = _recorded_pair_recipe(recipe)

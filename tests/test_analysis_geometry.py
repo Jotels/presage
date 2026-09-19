@@ -23,13 +23,13 @@ from presage.analysis.geometry import (
     GeometryRow,
     SurfaceConfigMismatchError,
     _Index,
-    _verified_metal_index_map,
     extract_geometry_features,
 )
 from presage.campaign import store
 from presage.campaign.lineage import (
     AmbiguousStructureSelection,
     select_labelled_structure,
+    verified_metal_index_map,
 )
 from presage.cli import app
 from tests.analysis_helpers import (
@@ -807,15 +807,15 @@ def test_the_verified_atom_map_refuses_a_reordered_child():
     positions = shuffled.get_positions()
     positions[[0, 1]] = positions[[1, 0]]
     shuffled.set_positions(positions)
-    assert _verified_metal_index_map(parent, parent) is not None
-    assert _verified_metal_index_map(parent, shuffled) is None
+    assert verified_metal_index_map(parent, parent) is not None
+    assert verified_metal_index_map(parent, shuffled) is None
 
 
 def test_the_verified_atom_map_handles_a_single_removed_atom():
     parent = fcc_like_slab(symbols_per_layer=_MIXED)
     child = parent.copy()
     del child[3]
-    mapping = _verified_metal_index_map(parent, child)
+    mapping = verified_metal_index_map(parent, child)
     assert mapping is not None
     assert mapping[3] is None
     assert sum(1 for value in mapping.values() if value is None) == 1

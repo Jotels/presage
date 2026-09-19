@@ -20,9 +20,11 @@ import json
 from dataclasses import dataclass
 from pathlib import Path
 
+import numpy as np
 from ase import Atoms
 
 from presage.campaign.status import NodeResult
+from presage.ensemble.surface.layers import metal_indices
 from presage.structures.model import PortableStructure, portable_to_ase
 
 STRUCTURES_DIRNAME = "structures"
@@ -132,3 +134,79 @@ def select_labelled_structure(
         f"of them is labelled {wanted!r}; refusing to guess which member "
         f"{consumer_hypothesis_key!r} was built from"
     )
+
+
+# --- Atom correspondence across the surface ancestry ------------------------
+
+# Derived materialization copies the relaxed parent's coordinates verbatim,
+# so a surviving metal atom must reappear at exactly the same place. The
+# tolerance is a float-comparison margin around the 1e-8 A structure-identity
+# rounding quantum, not a physical distance.
+METAL_POSITION_MATCH_TOL_A = 1e-6
+
+
+def relaxation_preserves_atom_identity(before: Atoms, after: Atoms) -> str | None:
+    """Do a relaxation's input and output describe the same atoms, in order?
+
+    A relaxation moves atoms; it never adds, removes, reorders or transmutes
+    them. Returns `None` when that holds, or a short reason when it does
+    not. The CELL is deliberately not compared: a cell relaxation would
+    still preserve atom identity by index, which is the only thing layer
+    membership is carried on.
+    """
+    if len(before) != len(after):
+        return f"atom count changed {len(before)} -> {len(after)}"
+    if not np.array_equal(before.get_atomic_numbers(), after.get_atomic_numbers()):
+        return "species order changed"
+    if not np.array_equal(before.get_pbc(), after.get_pbc()):
+        return "periodicity changed"
+    return None
+
+
+def verified_metal_index_map(
+    parent_relaxed: Atoms, child_start: Atoms
+) -> dict[int, int | None] | None:
+    """`parent metal index -> child metal index`, PROVEN by position.
+
+    Every derived materialization builds on a copy of the relaxed parent:
+    segregation swaps chemical symbols, a vacancy deletes exactly one metal
+    atom, and adsorbate/oxygen/water states append non-metals. In each case
+    the surviving metal COORDINATES are carried over untouched, so the
+    correspondence can be established by matching positions in order rather
+    than by trusting an undocumented ordering convention. A removed atom
+    maps to `None`.
+
+    Returns `None` when the match cannot be made -- an unexpected reordering,
+    more than one deletion, or a moved metal. The caller must then refuse to
+    carry layer membership across, never map the wrong atoms.
+    """
+    parent_metals = metal_indices(parent_relaxed)
+    child_metals = metal_indices(child_start)
+    parent_positions = parent_relaxed.get_positions()
+    child_positions = child_start.get_positions()
+    removed_budget = len(parent_metals) - len(child_metals)
+    if removed_budget not in (0, 1):
+        return None
+
+    mapping: dict[int, int | None] = {}
+    cursor = 0
+    for parent_index in parent_metals:
+        matched = cursor < len(child_metals) and bool(
+            np.allclose(
+                parent_positions[parent_index],
+                child_positions[child_metals[cursor]],
+                atol=METAL_POSITION_MATCH_TOL_A,
+                rtol=0.0,
+            )
+        )
+        if matched:
+            mapping[parent_index] = child_metals[cursor]
+            cursor += 1
+        elif removed_budget:
+            mapping[parent_index] = None
+            removed_budget -= 1
+        else:
+            return None
+    if cursor != len(child_metals) or removed_budget:
+        return None
+    return mapping

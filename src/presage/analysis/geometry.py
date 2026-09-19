@@ -66,6 +66,7 @@ from presage.campaign.lineage import (
     read_structure,
     select_labelled_structure,
     structure_path,
+    verified_metal_index_map,
 )
 from presage.campaign.nodes import WorkflowNodeSpec, canonical_json
 from presage.campaign.status import NodeResult, node_result_path, read_node_result
@@ -762,58 +763,6 @@ class _LayerTracking:
     second: list[int]
 
 
-# Materializers copy the relaxed parent and then only ADD non-metals or
-# REMOVE exactly one metal, so a parent metal position must reappear
-# unchanged in the child. This is verified rather than assumed.
-_POSITION_MATCH_TOL_A = 1e-6
-
-
-def _verified_metal_index_map(
-    parent_relaxed: Atoms, child_start: Atoms
-) -> dict[int, int | None] | None:
-    """`parent metal index -> child metal index`, PROVEN by position.
-
-    Every derived materialization builds on a copy of the relaxed parent:
-    segregation swaps chemical symbols, a vacancy deletes exactly one metal
-    atom, and adsorbate/oxygen/water states append non-metals. In each case
-    the surviving metal COORDINATES are carried over untouched, so the
-    correspondence can be established by matching positions in order rather
-    than by trusting an undocumented ordering convention. `None` when the
-    match cannot be made -- the caller then refuses to trace layers instead
-    of mapping the wrong atoms.
-    """
-    parent_metals = metal_indices(parent_relaxed)
-    child_metals = metal_indices(child_start)
-    parent_positions = parent_relaxed.get_positions()
-    child_positions = child_start.get_positions()
-    removed_budget = len(parent_metals) - len(child_metals)
-    if removed_budget not in (0, 1):
-        return None
-
-    mapping: dict[int, int | None] = {}
-    cursor = 0
-    for parent_index in parent_metals:
-        matched = cursor < len(child_metals) and bool(
-            np.allclose(
-                parent_positions[parent_index],
-                child_positions[child_metals[cursor]],
-                atol=_POSITION_MATCH_TOL_A,
-                rtol=0.0,
-            )
-        )
-        if matched:
-            mapping[parent_index] = child_metals[cursor]
-            cursor += 1
-        elif removed_budget:
-            mapping[parent_index] = None
-            removed_budget -= 1
-        else:
-            return None
-    if cursor != len(child_metals) or removed_budget:
-        return None
-    return mapping
-
-
 def _trace_layers_from_root(
     index: _Index,
     record: _Record,
@@ -860,7 +809,7 @@ def _trace_layers_from_root(
             return "ancestor_structure_unavailable"
         if _correspondence_status(parent_relaxed, previous_start) != "matched":
             return "ancestor_relaxation_correspondence_unavailable"
-        mapping = _verified_metal_index_map(parent_relaxed, child_start)
+        mapping = verified_metal_index_map(parent_relaxed, child_start)
         if mapping is None:
             return "unverified_materialization_atom_map"
         layers = [
