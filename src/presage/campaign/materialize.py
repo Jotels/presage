@@ -234,15 +234,33 @@ def materialize_stepped_root(
     atoms.info = {}
 
     layers = resolve_layers(atoms, config, n_expected=n_layers)
-    seed = derive_seed(
+    # The vertical Mo-per-layer profile is a property of
+    # (facet, x_Mo, state) alone and keeps the replicate-free seed, so a
+    # later layout never becomes a different vertical-composition
+    # hypothesis. Only the LATERAL layout seed advances per replicate and
+    # per layout attempt -- exactly the separation
+    # `disordered.build_stepped_candidate` uses at preview time, so
+    # production rebuilds the layout the preview recorded rather than
+    # always rebuilding layout 0.
+    #
+    # Both indices are absent from a frozen v1 recipe and default to 0,
+    # which reproduces the v1 seed and therefore the v1 geometry exactly.
+    profile_seed = derive_seed(
         config.project_seed,
         "stepped",
         facet_label(_miller_tuple(recipe["miller_index"])),
         x_Mo,
         state,
     )
+    seed = profile_seed
+    replicate = int(recipe.get("replicate", 0) or 0)
+    layout_attempt = int(recipe.get("layout_attempt", 0) or 0)
+    if replicate:
+        seed = derive_seed(seed, "replicate", replicate)
+    if layout_attempt:
+        seed = derive_seed(seed, "layout_attempt", layout_attempt)
     substituted = apply_substitution(
-        atoms, x_Mo=x_Mo, layers=layers, profile_seed=seed, layout_seed=seed
+        atoms, x_Mo=x_Mo, layers=layers, profile_seed=profile_seed, layout_seed=seed
     )
     layers = resolve_layers(substituted, config, n_expected=n_layers)
     fixed_layer_count = int(recipe["fixed_layer_count"])

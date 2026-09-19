@@ -114,9 +114,21 @@ def surface_root_key(row: dict[str, Any]) -> str:
     facet = str(row["facet_label"])
 
     if family == "stepped_surface":
+        # A stepped LAYOUT is an independent hypothesis, exactly as a
+        # disordered replicate is, so it has to reach the key -- otherwise
+        # two distinct layouts of one (x_Mo, state) collapse onto one
+        # campaign identity and one of them is silently dropped.
+        #
+        # The suffix is OMITTED for replicate 0 (and for a frozen v1
+        # payload, which carries no `replicate` key at all), so every v1
+        # stepped key stays byte-identical. The flat disordered key spells
+        # `/rep0` out because it always had it; this one cannot start now
+        # without rewriting frozen v1 identity.
+        replicate = _index(payload, "replicate")
+        tail = f"/rep{replicate}" if replicate else ""
         return (
             f"surface/root/{facet}/{format_x(float(payload['x_Mo']))}"
-            f"/{payload['state']}"
+            f"/{payload['state']}{tail}"
         )
     if str(row["lattice_family"]) == "ordered":
         return f"surface/root/{facet}/term{int(row['termination_index'])}"
@@ -214,6 +226,11 @@ def root_materialization_recipe(row: dict[str, Any]) -> dict[str, Any]:
     family = str(row["family"])
 
     if family == "stepped_surface":
+        # `replicate` / `layout_attempt` select the LATERAL layout and must
+        # be rebuildable, or production would materialize the same slab for
+        # two different stepped hypotheses. Both are omitted when zero, so a
+        # frozen v1 stepped recipe -- and therefore its node ID -- is
+        # unchanged.
         return {
             "kind": "stepped_root_slab",
             "lattice": payload["lattice"],
@@ -224,6 +241,10 @@ def root_materialization_recipe(row: dict[str, Any]) -> dict[str, Any]:
             "state": payload["state"],
             "fixed_layer_count": int(row["fixed_layer_count"]),
             "lattice_parameter_source": "production_relaxed_bulk",
+            **_axis_fields(
+                replicate=_index(payload, "replicate"),
+                layout_attempt=_index(payload, "layout_attempt"),
+            ),
         }
     if str(row["lattice_family"]) == "ordered":
         return {
