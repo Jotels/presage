@@ -68,6 +68,7 @@ module = [
     "yaml.*",
     "fairchem.*",
     "icet.*",
+    "scipy.*",
 ]
 ignore_missing_imports = true
 
@@ -103,11 +104,23 @@ module = [
     "presage.ensemble.surface.water",
     "presage.campaign.benchmark",
     "presage.campaign.extract",
+    "presage.campaign.lineage",
+    "presage.campaign.layer_lineage",
+    "presage.campaign.layer_repair",
     "presage.campaign.materialize",
     "presage.campaign.md",
     "presage.campaign.neb",
     "presage.campaign.produce",
     "presage.campaign.runner",
+    "presage.analysis.geometry",
+    "presage.analysis.neighbours",
+    "presage.ordering.geometry",
+    "presage.ordering.parents",
+    "presage.ordering.swaps",
+    "presage.ordering.doubles",
+    "presage.ordering.probes",
+    "presage.ordering.migration",
+    "presage.ordering.plan",
 ]
 disallow_untyped_calls = false
 

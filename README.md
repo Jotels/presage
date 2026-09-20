@@ -379,6 +379,46 @@ requirements-hpc.txt` for the locked dependencies, then `pip install
 dependency, so the example profile's offline telemetry works in the
 documented environment with no manual extra install.
 
+## Post-UMA geometry feature basis (Layer A)
+
+The campaign produces relaxed structures; this layer measures them.
+
+```bash
+uv run presage analysis extract-geometry \
+    --plan-root      data/campaigns/production_v2 \
+    --results-root   runtime/production_v2/results \
+    --surface-config configs/surface_ensemble_v2.yaml \
+    --output         runtime/production_v2/analysis/geometry
+```
+
+One wide row per **successfully relaxed** hypothesis, plus a manifest and
+an issues table. It is CPU-only: no model is loaded, no GPU is used, and
+**no energy value enters a feature or the input fingerprint** -- so nothing
+here can drift into an adsorption energy or a CHE limiting potential. It
+uses no synthesis/recipe variable and never opens the experiment table; the
+manifest asserts all of that as machine-readable flags.
+
+The features are direct structural measurements -- periodic
+nearest-neighbour ORDER statistics (never a bond cutoff), tie-averaged
+k-nearest chemical environments (never "coordination numbers", and
+invariant to atom storage order), surface layer composition and rumpling
+tracked from the pristine root slab, minimum-image reconstruction
+displacement, adsorbate and explicit-water geometry. A feature that is
+undefined for a structure class is **null, never zero**: a pure-Ni slab has
+no Mo-specific distance, a vacuum slab has no material density. Columns
+that describe the algorithm rather than the material (the neighbour search
+radius, the provenance status strings) are labelled diagnostics and are
+deliberately outside the feature basis.
+
+`presage analysis geometry-contract` prints every feature with its units,
+what it measures, and where it applies. See
+`docs/geometry_analysis_contract.md` for the full contract -- in
+particular the layer-provenance rules and the ordered-slab comparability
+caveat.
+
+A later stage combines this basis with synthesis physics; experimental HER
+outcomes stay sealed until after that.
+
 ## Ensemble coverage audit and v2 expansion planning
 
 `production_v1` is **frozen**. Nothing in this layer modifies it, its

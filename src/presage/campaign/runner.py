@@ -719,8 +719,24 @@ def uma_calculator_pool(
 # --- Node dispatch ---------------------------------------------------------
 
 
+def plan_node_index(plan_root: Path) -> dict[str, WorkflowNodeSpec]:
+    """`node_id -> WorkflowNodeSpec` for the frozen plan at `plan_root`.
+
+    Derived materialization needs the DAG to trace a parent surface's
+    as-built crystallographic layers back to its pristine root slab. Reading
+    ~2500 self-validating node rows once per BUNDLE rather than once per
+    node keeps that essentially free.
+    """
+    from presage.campaign import store
+
+    return {node.node_id: node for node in store.read_nodes(plan_root)}
+
+
 def run_materialize_node(
-    *, node: WorkflowNodeSpec, context: ExecutionContext
+    *,
+    node: WorkflowNodeSpec,
+    context: ExecutionContext,
+    plan_nodes: dict[str, WorkflowNodeSpec] | None = None,
 ) -> NodeResult:
     """Execute one CPU-side production materialization node.
 
@@ -766,6 +782,7 @@ def run_materialize_node(
             config=context.config,
             surface_config=context.surface_config,
             read_structure=read_produced_structure,
+            plan_nodes=plan_nodes,
         )
     except MaterializationBlocked as exc:
         # Scientifically impossible: blocked, never substituted, never
@@ -846,6 +863,7 @@ def dispatch_node(
     context: ExecutionContext,
     pool: CalculatorPool,
     plan_root: Path | None = None,
+    plan_nodes: dict[str, WorkflowNodeSpec] | None = None,
 ) -> NodeResult | None:
     """Execute ONE campaign node, whatever kind it is.
 
@@ -856,7 +874,11 @@ def dispatch_node(
         return None
 
     if node.workflow_kind == "materialize":
-        return run_materialize_node(node=node, context=context)
+        if plan_nodes is None and plan_root is not None:
+            plan_nodes = plan_node_index(plan_root)
+        return run_materialize_node(
+            node=node, context=context, plan_nodes=plan_nodes
+        )
     if node.workflow_kind == "descriptor":
         return run_descriptor_node(node=node, context=context, plan_root=plan_root)
 
@@ -949,12 +971,23 @@ def execute_bundle(
     by_state: dict[str, int] = {}
     stopped_early = False
 
+    # Read the frozen DAG ONCE for the whole bundle: every derived
+    # materialization in it needs the same node lookup to trace its parent
+    # surface's as-built layers.
+    plan_nodes: dict[str, WorkflowNodeSpec] | None = None
+    if plan_root is not None and any(n.workflow_kind == "materialize" for n in nodes):
+        plan_nodes = plan_node_index(plan_root)
+
     for node in nodes:
         if context.stop.requested:
             stopped_early = True
             break
         result = dispatch_node(
-            node=node, context=context, pool=pool, plan_root=plan_root
+            node=node,
+            context=context,
+            pool=pool,
+            plan_root=plan_root,
+            plan_nodes=plan_nodes,
         )
         if result is None:
             skipped.append(node.node_id)

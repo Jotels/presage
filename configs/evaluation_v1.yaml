@@ -1,0 +1,130 @@
+# PRESAGE retrospective evaluation -- PREREGISTERED, frozen before eta100
+# was opened.
+#
+# Every number here was fixed while the analysis was still outcome-blind.
+# Changing one after looking at outcomes invalidates the selection-aware
+# p-value this stage exists to produce, so they live in source control
+# rather than on a command line.
+
+schema_version: 1
+
+# --- The frozen descriptor inputs this evaluation is allowed to read -----
+# Produced on Sara from the repaired production-v2 runtime. `evaluation run`
+# verifies every hash BEFORE any outcome value is read; a mismatch aborts.
+frozen_inputs:
+  stage_f_descriptors_sha256: b6bcfd4b123bd648eaa0a3c33a83931bba7047713d686d048838939b89173b57
+  stage_f_manifest_sha256: 54a35ab46aadd43bf539416b25a7a974603b09cb49ea4106a0e233d04a4861d0
+  geometry_features_sha256: c27afeeb80eed1059f0b98483fced57cd81013e423f2fbbe3c18a299b525dfb7
+  geometry_manifest_sha256: 99300667319583b249560b769581320d03b1a43cb7c6dea58646f742d2bc9113
+  experiment_descriptors_sha256: ed809928c2bca58bbe55a33111d52bb13fe526d71cc9ee0ba691b4aa0ba7cea0
+  descriptor_registry_sha256: 669a687699feb292ae4e96d2e24efd943e0482e942ed1c40b585757dd92e4901
+  recipe_descriptor_manifest_sha256: 14d916b9f281143f2564bcc7c7e09ae09b04a4486c5d76417ddee6092e2a52bd
+  expected_n_experiments: 185
+  expected_n_descriptors: 5361
+  require_non_provisional: true
+  # The canonical experiment table `extract-outcomes` reads. This file
+  # contains NO HER outcome (see docs/catbot_legacy_semantics.md and
+  # src/presage/ingest/), so freezing its hash here, before eta100 was ever
+  # opened, does not touch outcome-blindness. `evaluation run` checks it
+  # against the outcome manifest's own `experiment_table_sha256` so eta100
+  # cannot be extracted from a different or edited copy of that table.
+  legacy_experiments_sha256: 11289ddf604921a4e9e2e074d47f2f262c348b849dfb1bb06a007f6edae108ce
+  # Must match `OUTCOME_SCHEMA_VERSION` in src/presage/evaluation/outcomes.py.
+  expected_outcome_schema_version: 2
+
+# --- Descriptor eligibility. Decided WITHOUT looking at outcome values. --
+eligibility:
+  min_finite_coverage: 0.80        # over the full frozen 185-row matrix
+  exclude_constant: true
+  exclude_all_null: true
+  # AMENDED 2026-09-20, BEFORE any descriptor/outcome association was
+  # computed -- see docs/evaluation_amendment_2026-09-20.md. The original
+  # min_paired_n=139 assumed all 185 experiments would have a valid eta100;
+  # the first real extraction found only 138. A floor set against the
+  # PLANNED sample size rather than the ACTUAL one would exclude every
+  # descriptor in the entire library, which is not a QC decision -- it is
+  # an artifact of how many experiments turned out to have a usable trace.
+  #
+  # The floor is therefore expressed as a fixed FRACTION of however many
+  # experiments actually have a finite eta100, resolved at evaluation time
+  # from the verified outcome artifact -- never hard-coded, and never a
+  # function of any outcome's VALUE, only of outcome AVAILABILITY:
+  #
+  #     resolved_min_paired_n = ceil(
+  #         min_paired_fraction_of_valid_outcomes * n_valid_eta100
+  #     )
+  #
+  # The 0.75 fraction itself is UNCHANGED from the original preregistration.
+  min_paired_fraction_of_valid_outcomes: 0.75
+  paired_n_rounding: ceil
+
+# --- The primary confirmatory test ---------------------------------------
+primary:
+  statistic: max_absolute_spearman
+  # Direction is NOT predeclared per descriptor, so the search statistic is
+  # the absolute rho; the signed rho of the winner is reported alongside.
+  tie_break: lexicographic_descriptor_id
+  permutation:
+    scheme: within_campaign
+    n_permutations: 10000
+    seed: 20260920
+    p_value_rule: "(1 + #{T_perm >= T_obs}) / (n_permutations + 1)"
+
+# --- Secondary / descriptive robustness. NOT confirmatory. ---------------
+secondary:
+  shortlist_top_n: 20
+  kendall: tau_b
+  bootstrap:
+    n_replicates: 2000
+    seed: 20260921
+    scheme: within_campaign_with_replacement
+    interval: percentile_95
+  top_tail:
+    fraction: 0.20               # lowest 20% of finite eta100 = best HER
+    statistic: roc_auc
+
+# --- Descriptor families summarized separately in the report -------------
+report_families:
+  - recipe_scalar
+  - composition_weighted_atomistic
+  - atomistic_recipe_interaction
+  - thermodynamic_accessibility
+  - joint_score
+  - composition_kernel_shape
+
+# --- eta100 extraction ----------------------------------------------------
+# ESTABLISHED from the CatBot Ni-Mo protocol and the canonical PRESAGE
+# provenance, and frozen here before any outcome value was read.
+#
+#   eta100 = iR-corrected HER overpotential at |j| = 100 mA/cm^2 on the
+#            AS-DEPOSITED catalyst.
+#
+#   I_target      = -0.100 A/cm^2 * 0.975 cm^2 = -0.0975 A (cathodic)
+#   E_RHE         = raw Working Electrode Voltage [V]
+#                   (recorded reference shift is explicitly 0.0 mV)
+#   E_corrected   = E_raw - I_target * Rs  =  E_raw + 0.0975 * Rs
+#   eta100_mV     = abs(E_corrected) * 1000
+#
+# The area is applied ONCE, to turn the target current density into the
+# target total current; the raw CSV already records total Current [A]. The
+# historical helper's extra area multiplication is a normalization
+# inconsistency and is deliberately not reproduced.
+#
+# `src/presage/evaluation/outcomes.py` refuses to run if these four values
+# differ from what it implements, so the config cannot silently request a
+# different definition.
+eta100_semantics:
+  established: true
+  electrode_area_cm2: 0.975
+  # The FIRST (pre-stability) Potential Linear Sweep: PRESAGE's descriptors
+  # describe the synthesized film, so initial HER activity is the primary
+  # outcome. The post-stability sweep is a separate quantity and is not part
+  # of this evaluation.
+  which_linear_sweep: first_pre_stability
+  # The source field must be PRESENT and 0.0; a missing one is refused, never
+  # defaulted.
+  rhe_reference_convention: explicit_recorded_shift_must_be_zero
+  # Rs from the FIRST Galvanostatic EIS group via the historical CatBot
+  # perpendicular-distance estimator. A failed estimate is refused, never
+  # silently replaced with Rs = 0.
+  ir_correction: catbot_historical_first_geis_rs

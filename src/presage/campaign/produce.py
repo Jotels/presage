@@ -16,11 +16,13 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
 from ase import Atoms
 
+from presage.campaign import layer_lineage
 from presage.campaign import materialize as mat
 from presage.campaign.config import ProductionCampaignConfig
 from presage.campaign.nodes import WorkflowNodeSpec
@@ -122,13 +124,22 @@ def _find_upstream_lattice(
 
 def _find_parent_surface(
     node: WorkflowNodeSpec, results_root: Path, read_structure: Any
-) -> tuple[Atoms, str]:
-    """The relaxed production parent surface this recipe builds on."""
+) -> tuple[Atoms, str, str]:
+    """The relaxed production parent surface this recipe builds on.
+
+    Returns `(atoms, structure_id, producing node id)`. The node ID is what
+    lets the layer lineage prove the tracked membership belongs to exactly
+    this parent.
+    """
     for upstream_id, result in _successful_upstream(node, results_root):
         if not result.produced_structure_ids:
             continue
         structure_id = result.produced_structure_ids[0]
-        return read_structure(results_root, upstream_id, structure_id), structure_id
+        return (
+            read_structure(results_root, upstream_id, structure_id),
+            structure_id,
+            upstream_id,
+        )
     raise mat.MaterializationBlocked(
         "no successful upstream relaxation supplies a relaxed production "
         "parent; derived hypotheses are never built on preview coordinates"
@@ -142,6 +153,71 @@ def _n_layers(recipe: dict[str, Any]) -> int | None:
     return None
 
 
+# How a derived materializer is told what the parent surface's layers are.
+#
+# ROOT_TRACKED is production: the as-built crystallographic membership,
+# resolved on the pristine root slab and carried forward by a verified atom
+# map (see `presage.campaign.layer_lineage`).
+#
+# LEGACY_DETECTED re-detects the layers on the already-relaxed parent. That
+# is the DEFECT that corrupted part of the production-v2 dry derived branch,
+# and it exists here for exactly one reason: the repair planner has to be
+# able to replay what production-v2 actually ran and prove its replay
+# reproduces the recorded structures before it classifies anything. Never
+# pass it from a production execution path.
+ROOT_TRACKED = "root_tracked"
+LEGACY_DETECTED = "legacy_detected_on_relaxed_parent"
+
+
+def _parent_layer_membership(
+    *,
+    node: WorkflowNodeSpec,
+    parent_node_id: str,
+    parent_structure_id: str,
+    plan_nodes: Mapping[str, WorkflowNodeSpec] | None,
+    results_root: Path,
+    surface_config: SurfaceEnsembleConfig,
+    layer_semantics: str,
+) -> layer_lineage.ParentLayerMembership:
+    """Which layer partition this derived materialization must build on."""
+    if layer_semantics == LEGACY_DETECTED:
+        return layer_lineage.ParentLayerMembership(
+            layers=None,
+            status=LEGACY_DETECTED,
+            root_materialization_node_id=None,
+            intended_layer_count=None,
+        )
+    if plan_nodes is None:
+        raise mat.MaterializationBlocked(
+            "a derived surface hypothesis cannot be materialized without the "
+            "frozen campaign plan: its crystallographic layer membership is "
+            "defined on the PRISTINE ROOT SLAB and has to be traced through "
+            "the DAG. Re-detecting layers on an already-relaxed parent is "
+            "the defect this refuses to repeat."
+        )
+    parent = plan_nodes.get(parent_node_id)
+    if parent is None:
+        raise mat.MaterializationBlocked(
+            f"the relaxed parent node {parent_node_id} is not in the frozen "
+            "campaign plan supplied to this worker"
+        )
+    try:
+        return layer_lineage.resolve_parent_layer_membership(
+            parent_relax=parent,
+            parent_structure_id=parent_structure_id,
+            nodes_by_id=plan_nodes,
+            results_root=results_root,
+            surface_config=surface_config,
+        )
+    except layer_lineage.LayerLineageUnavailable as exc:
+        raise mat.MaterializationBlocked(
+            f"the as-built crystallographic layer membership of "
+            f"{node.hypothesis_key!r} could not be verified: {exc}. Blocking "
+            "rather than falling back to re-detecting layers on a relaxed, "
+            "rumpled parent."
+        ) from exc
+
+
 def materialize_node(
     *,
     node: WorkflowNodeSpec,
@@ -149,12 +225,22 @@ def materialize_node(
     config: ProductionCampaignConfig,
     surface_config: SurfaceEnsembleConfig,
     read_structure: Any,
+    plan_nodes: Mapping[str, WorkflowNodeSpec] | None = None,
+    layer_semantics: str = ROOT_TRACKED,
 ) -> tuple[dict[str, Atoms], dict[str, Any]]:
     """Produce the structures for one materialization node.
 
     Returns (label -> atoms, diagnostics). Labels are hypothesis keys, so a
     jointly materialized Volmer pair or solvent packing hands each member
     to its own downstream relaxation unambiguously.
+
+    `plan_nodes` is the frozen DAG, needed by every DERIVED recipe: the
+    crystallographic layer membership of the relaxed parent is defined on
+    the pristine root slab and traced forward, never re-detected. Root slab
+    recipes build their own layers from `size` and need none of it.
+
+    `layer_semantics` exists only for the repair planner's fidelity replay;
+    production always uses the default.
     """
     recipe = node.materialization_recipe
     if recipe is None:
@@ -184,7 +270,7 @@ def materialize_node(
     if kind == "ordered_root_slab":
         from pymatgen.io.ase import AseAtomsAdaptor
 
-        parent_atoms, parent_structure_id = _find_parent_surface(
+        parent_atoms, parent_structure_id, _parent_node_id = _find_parent_surface(
             node, results_root, read_structure
         )
         diagnostics["relaxed_ordered_parent_structure_id"] = parent_structure_id
@@ -197,11 +283,27 @@ def materialize_node(
     if kind not in _PARENT_SURFACE_KINDS:
         raise mat.MaterializationBlocked(f"unsupported recipe kind {kind!r}")
 
-    parent, parent_structure_id = _find_parent_surface(
+    parent, parent_structure_id, parent_node_id = _find_parent_surface(
         node, results_root, read_structure
     )
     diagnostics["relaxed_parent_structure_id"] = parent_structure_id
-    layers = _n_layers(recipe)
+
+    membership = _parent_layer_membership(
+        node=node,
+        parent_node_id=parent_node_id,
+        parent_structure_id=parent_structure_id,
+        plan_nodes=plan_nodes,
+        results_root=results_root,
+        surface_config=surface_config,
+        layer_semantics=layer_semantics,
+    )
+    diagnostics.update(membership.diagnostics())
+    # Explicit as-built membership when the root declared one; otherwise the
+    # recipe's own count, which for a derived recipe is None -- exactly the
+    # pre-existing behaviour, preserved for ordered roots that never declared
+    # a crystallographic layer count.
+    tracked_layers = membership.layers
+    fallback_count = None if tracked_layers is not None else _n_layers(recipe)
     miller = parse_facet(node.facet_label)
 
     if kind == "segregation_variant":
@@ -209,7 +311,8 @@ def materialize_node(
             recipe=recipe,
             relaxed_parent=parent,
             config=surface_config,
-            n_layers=layers,
+            layers=tracked_layers,
+            n_layers=fallback_count,
         )
         return {own_key: atoms}, diagnostics
 
@@ -218,7 +321,8 @@ def materialize_node(
             recipe=recipe,
             relaxed_parent=parent,
             config=surface_config,
-            n_layers=layers,
+            layers=tracked_layers,
+            n_layers=fallback_count,
         )
         diagnostics["removed_parent_index"] = removed_index
         return {own_key: atoms}, diagnostics
@@ -230,7 +334,8 @@ def materialize_node(
             parent_structure_id=parent_structure_id,
             miller=miller,
             config=surface_config,
-            n_layers=layers,
+            layers=tracked_layers,
+            n_layers=fallback_count,
         )
         diagnostics["production_site_id"] = site.site_id
         diagnostics["production_site_class"] = site.local_chemistry_class
@@ -243,7 +348,8 @@ def materialize_node(
             parent_structure_id=parent_structure_id,
             miller=miller,
             config=surface_config,
-            n_layers=layers,
+            layers=tracked_layers,
+            n_layers=fallback_count,
         )
         diagnostics["production_site_ids"] = [s.site_id for s in sites]
         diagnostics["n_oxygen"] = len(sites)
@@ -259,7 +365,8 @@ def materialize_node(
             parent_structure_id=parent_structure_id,
             miller=miller,
             config=surface_config,
-            n_layers=layers,
+            layers=tracked_layers,
+            n_layers=fallback_count,
         )
         produced = _label_members(states, members, role_key="role")
         diagnostics["jointly_materialized"] = sorted(produced)
@@ -280,7 +387,8 @@ def materialize_node(
             hypothesis_key=own_key,
             packing_index=packing_index,
         ),
-        n_layers=layers,
+        layers=tracked_layers,
+        n_layers=fallback_count,
     )
     produced = _label_members(states, members, role_key="solvent_state")
     diagnostics["jointly_materialized"] = sorted(produced)

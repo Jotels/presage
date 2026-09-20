@@ -69,6 +69,13 @@ Stage = Literal[
 
 NodeKind = Literal[
     # --- Stage A ---
+    # v3 ordering landscape: an SQS cell generated at materialization time
+    # for a composition the frozen PR3 ensemble does not contain. Its bulk
+    # single point / relaxation are then DYNAMIC nodes, like every surface.
+    "bulk_sqs_materialize",
+    # v3 metastability arm: one frozen v2 distortion mode applied to a v3 SQS
+    # cell that does not exist until its parent is materialized.
+    "bulk_distort_materialize",
     "bulk_initial_single_point",
     "bulk_relax",
     "melt_pre_relax",
@@ -82,6 +89,10 @@ NodeKind = Literal[
     "surface_root_relax",
     # --- Stage D ---
     "surface_derived_materialize",
+    # v3 ordering landscape: OC25 single point on the UNRELAXED derived
+    # structure, the sibling of its positions-only relaxation, so an imposed
+    # vs relaxed ordering-energy difference is a same-cell same-task pair.
+    "surface_derived_single_point",
     "surface_derived_relax",
     # --- Stage E ---
     "interface_materialize",

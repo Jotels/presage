@@ -11,6 +11,7 @@
     materialize-stage  CPU-side production materialization for one stage
     run-bundle         the GPU worker: execute one array task's bundle
     extract-descriptors  apply the frozen descriptor contract to results
+    plan-layer-repair    which nodes the surface-layer fix invalidates
     build-neb-stage    gate and emit the dry-Volmer NEB follow-up
     preflight          verify a cluster environment (loads the real model)
 
@@ -51,6 +52,7 @@ from presage.campaign.status import (
     write_json,
 )
 from presage.errors import UnsafeOutputRootError
+from presage.ingest.hashing import sha256_file
 
 campaign_app = typer.Typer(
     name="campaign",
@@ -963,6 +965,112 @@ def materialize_stage(
         "that cannot be rebuilt is recorded as blocked, never substituted."
     )
     typer.echo(f"results root: {results_root}")
+
+
+@campaign_app.command("plan-layer-repair")
+def plan_layer_repair_command(
+    root: Annotated[Path, typer.Option("--root")] = Path(
+        "data/campaigns/production_v2"
+    ),
+    results_root: Annotated[Path, typer.Option("--results-root")] = Path(
+        "runtime/production_v2/results"
+    ),
+    surface_config: Annotated[
+        Path | None,
+        typer.Option(
+            "--surface-config",
+            help=(
+                "Surface ensemble config. Must be byte-identical to the one "
+                "the campaign was built with; defaults to the recorded path."
+            ),
+        ),
+    ] = None,
+    config: Annotated[Path | None, typer.Option("--config")] = None,
+    output: Annotated[Path | None, typer.Option("--output")] = None,
+) -> None:
+    """Identify exactly which nodes the surface-layer fix invalidates.
+
+    READ-ONLY. Replays every successfully materialized parent-surface node
+    twice -- once with the layer semantics production-v2 actually ran, once
+    with the corrected as-built membership traced from the pristine root
+    slab -- proves the legacy replay reproduces what is on disk, and then
+    reports the changed nodes plus their full transitive downstream closure.
+
+    It writes a plan and nothing else: no node result is deleted or
+    overwritten, no plan file is touched, and no model is ever loaded.
+    """
+    from presage.campaign.layer_repair import (
+        plan_layer_repair,
+        write_layer_repair_plan,
+    )
+
+    if not store.has_completed_plan(root):
+        raise _fail(f"no campaign_manifest.json under {root}")
+    if not (results_root / "nodes").is_dir():
+        raise _fail(f"no results tree at {results_root}")
+
+    manifest = store.read_manifest(root)
+    recorded_hash = manifest.get("surface_config_sha256")
+    surface_config_path = surface_config or (
+        Path(str(manifest["surface_config_path"]))
+        if manifest.get("surface_config_path")
+        else None
+    )
+    if surface_config_path is None or not surface_config_path.is_file():
+        raise _fail(
+            "the surface ensemble config could not be resolved; pass "
+            "--surface-config explicitly"
+        )
+    actual_hash = sha256_file(surface_config_path)
+    if recorded_hash and actual_hash != recorded_hash:
+        raise _fail(
+            f"the given surface ensemble config ({surface_config_path}) has "
+            f"sha256={actual_hash}, but this campaign was materialized with "
+            f"sha256={recorded_hash}. Layer membership depends on that "
+            "config's layer_tolerance_A; refusing to replay under different "
+            "settings than production ran."
+        )
+
+    destination = output or (results_root / "analysis" / "layer_repair_plan.json")
+    if results_root.resolve() in destination.resolve().parents and (
+        "analysis" not in destination.parts
+    ):
+        raise _fail(
+            "refusing to write the repair plan into the production results "
+            "tree; choose an analysis directory"
+        )
+
+    payload = plan_layer_repair(
+        plan_root=root,
+        results_root=results_root,
+        config=_config(config),
+        surface_config=_surface_config(surface_config_path),
+        surface_config_sha256=actual_hash,
+    )
+    written = write_layer_repair_plan(payload, destination)
+
+    typer.echo("PRESAGE surface-layer repair plan")
+    typer.echo("=================================")
+    typer.echo(f"materializations examined: {payload['n_examined_materializations']}")
+    typer.echo(f"fidelity errors:           {payload['n_fidelity_errors']}")
+    typer.echo(f"directly changed:          {payload['n_directly_changed']}")
+    for kind, count in payload["directly_changed_by_recipe_kind"].items():
+        typer.echo(f"    {kind:26s} {count}")
+    typer.echo(f"affected nodes (closure):  {payload['n_affected_nodes']}")
+    typer.echo(
+        f"  successful relaxed:      "
+        f"{payload['n_successful_relaxed_hypotheses_affected']}"
+    )
+    typer.echo(f"  descriptor nodes:        {payload['n_descriptor_nodes_affected']}")
+    typer.echo(f"  not-ready descendants:   {payload['n_not_ready_descendants']}")
+    typer.echo("")
+    typer.echo(f"plan:    {written['plan']}")
+    typer.echo(f"summary: {written['summary']}")
+    typer.echo("")
+    typer.echo(
+        "READ-ONLY: nothing was deleted, overwritten or recomputed. Execute "
+        "the repair separately, after review."
+    )
 
 
 @campaign_app.command("build-neb-stage")

@@ -1,0 +1,418 @@
+# PRESAGE v3 -- Surface Chemical-Ordering Landscape Contract
+
+This document explains the scientific and structural logic of the third
+PRESAGE campaign: a comprehensive interrogation of Ni-Mo surface chemical
+ordering, its thermal accessibility, its coupling to HER (dry Volmer)
+energetics, and whether HER-relevant environments change which Ni/Mo
+arrangements are preferred. The machine-readable companion is the plan
+written by `presage ordering build`; the scientific choices live in
+`configs/ordering_landscape_v3.yaml`.
+
+**This phase plans. It runs no UMA calculation, submits no Slurm job, and
+implements no launcher.** production_v2 and every v1/v2 scientific output
+are frozen and are only ever read (plan tables, never result energies).
+
+> **Scientific provenance, stated plainly.** v3's *emphasis* — which arms
+> exist and which descriptors are predeclared — was informed by
+> **retrospective analysis of the historical CatBot outcomes**. That is
+> hypothesis GENERATION, not validation. Fitting or selecting v3 descriptors
+> against those same historical outcomes would be **exploratory only**;
+> **prospective LOOM experiments are required** before any v3 descriptor may
+> be called validated. The planner, the execution layer and descriptor
+> generation remain structurally unable to read any outcome file. All six
+> statements are machine-readable in the config's `scientific_provenance`
+> block, copied into the plan manifest, and re-checked by the v3 audit.
+
+> **Anti-leakage is enforced in code, not asserted in prose.** The planner
+> reads every input through an `InputLedger` that refuses any path
+> containing a forbidden fragment (`outcomes`, `descriptor_associations`,
+> `evaluation_v1`, `posthoc`, `/results/`, ...) and records the SHA256 of
+> every file it did read. The written manifest carries
+> `experiment_outcomes_read=false`, `her_performance_labels_used=false`,
+> `targets_optimized_against_performance=false`,
+> `new_uma_results_read_during_planning=false`, `v2_results_read=false`,
+> and the v3 audit fails if any of them is not literally `false` or if any
+> recorded input matches a forbidden fragment.
+
+---
+
+## 1. What v3 inherits, and why that matters
+
+v3 does not redefine a single protocol. Checkpoint, tasks, every `fmax` and
+`max_steps`, the production-lattice policy, the NEB protocol, the resource
+classes and the work-unit model are loaded from
+`configs/production_campaign_v2.yaml`; slab geometry, constraints, the site
+catalog, Volmer, oxygen and explicit-water machinery from
+`configs/surface_ensemble_v2.yaml`; elemental lattice constants and SQS
+settings from `configs/bulk_ensemble_v2.yaml`.
+
+This is what makes **identity-level reuse** possible. A `WorkflowNodeSpec`
+node ID hashes hypothesis key, stage, node kind, workflow kind, sorted
+upstream node IDs, workflow parameters, checkpoint, task and materialization
+recipe. A v3 node reuses a v2 calculation **if and only if its node ID is
+byte-identical to a node ID in the frozen v2 plan**. Nothing weaker counts.
+A v3 node whose hypothesis *key* matches a v2 key but whose ID does not is
+recorded as `similar_not_identical`, warned about, and planned as new work.
+(The current plan has four such nodes: v2's second explicit-water packing
+also carried solvated Volmer endpoints, v3's carries only `solvated_clean`,
+so the joint materialization recipe differs and the group is not the same
+calculation.)
+
+Parents are built with the same frozen PR4 builders v2 used and keyed
+through the same frozen `presage.campaign.keys` code from synthetic
+PR4-shaped rows, so a v3 parent at a composition v2 already covered
+reproduces v2's root recipe **and** v2's preview structure ID exactly.
+
+## 1b. The mechanistic chain this campaign interrogates
+
+```
+recipe conditions (j, T, Q)
+  -> adatom mobility vs burial          (barrier-derived, section 7b)
+  -> metastability and chemical ordering (sections 1c, 3, 4)
+  -> clean and operating-state surface structure (sections 5, 6)
+  -> Volmer geometry and energetics      (sections 5, 8b)
+  -> activity / durability hypotheses    (PROSPECTIVE test required)
+```
+
+Each arrow is a planned, same-task, same-composition comparison. The last
+arrow is the one v3 cannot close on its own: it needs new experiments.
+
+## 1c. Dense OMat metastability / distortion arm
+
+The historical high-current degradation analysis implicated an OMat
+distortion penalty coupled to burial-to-mobility, so the dense v3
+composition support needs explicit metastability coverage.
+
+**Nothing new is invented.** The four modes are the complete frozen v2
+grammar (`volume_compressed`, `volume_expanded`, `rattled`,
+`strained_rattled`) and every amplitude — the 0.94/1.06 total-volume scales,
+the rattle sigmas, the symmetric strain tensor — is read at plan time from
+the inherited `configs/bulk_ensemble_v2.yaml`. Three SQS parent
+realizations per composition matches the v2 philosophy, so the penalty and
+recoverability descriptors carry layout spread rather than a single number.
+
+The distortion is applied to the **generated (unrelaxed)** SQS parent,
+exactly as the v2 stage does; applying it to a relaxed cell would make the
+penalty a different quantity. Each distorted cell gets an OMat single point
+and an OMat relaxation, and the crystalline relaxed parent is retained as
+the same-composition reference, so extraction can form
+
+```
+E_distortion_penalty = (E_distorted_relaxed - E_crystalline_relaxed) / N
+E_recoverability     = (E_distorted_SP      - E_distorted_relaxed)   / N
+```
+
+On a composition v2 **already** distorted, the nodes are emitted at their
+exact v2 identity and are therefore reused: identical old distortion work is
+never recomputed, while the arm still covers the whole dense grid uniformly.
+On a **new** composition the distorted cell does not exist yet, so it is
+materialized from its parent's SQS materialization by a
+`bulk_distort_materialize` node carrying the frozen mode and amplitude.
+
+## 2. Core and cross-facet grid
+
+| tier | facet | x_Mo | layouts |
+| --- | --- | --- | --- |
+| core | fcc(111) | 0.05, 0.075, ..., 0.50 (step 0.025), 0.55, 0.60, 0.70, 0.80 | 4 |
+| core | bcc(110) | 0.20, 0.225, ..., 0.50 (step 0.025), 0.55, 0.60, 0.70, 0.80 | 4 |
+| cross-facet | fcc(100), fcc(110), bcc(100), stepped fcc(211) | 0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80 | 2 |
+| ordered anchor | Ni3Mo(101), Ni3Mo(111), Ni4Mo(001), Ni4Mo(110), termination 0 | -- | 1 |
+
+Slabs are 4x4x5 (80 metal atoms; every 0.025 step is exactly two atoms),
+stepped slabs 3x4x5 (60 atoms). Layouts are independent lateral
+substitutional arrangements sharing one vertical Mo-per-layer profile,
+exactly as in v2; a layout that collides with an earlier one is re-seeded
+up to `MAX_LAYOUT_ATTEMPTS` and a shortfall is **recorded, never padded**.
+Pure endpoints are excluded by config validation: they have no
+substitutional ordering freedom.
+
+Compositions absent from the frozen PR3 ensemble get their own SQS cells
+(`bulk_sqs_materialize`, six replicates to match v2's lattice-parameter
+policy), OMat single point + relaxation, an OC25 bulk-reference proxy, and
+a `production_lattice_resolve` node. Compositions v2 already had reuse the
+v2 bulk chain by identity.
+
+## 3. Single-swap chemical-ordering landscape
+
+A swap exchanges the species of one Ni and one Mo atom in the mobile part
+of the slab. No atom moves, so indices and layer membership stay valid;
+composition is preserved by construction; the frozen substrate is never
+touched. Layer roles are counted over mobile layers from the surface:
+`top`, `second`, `deeper` (every mobile layer below the second).
+
+| class | swap | interpretation |
+| --- | --- | --- |
+| A | top Ni <-> second Mo | Mo enrichment of the top from the second layer |
+| B | top Ni <-> deeper Mo | Mo enrichment of the top from deeper |
+| C | top Mo <-> second Ni | Mo depletion of the top into the second layer |
+| D | top Mo <-> deeper Ni | Mo depletion of the top into deeper layers |
+| E | second Ni <-> deeper Mo | subsurface enrichment |
+| F | second Mo <-> deeper Ni | subsurface depletion |
+| G | top Ni <-> top Mo | lateral top-layer reordering (layer composition kept) |
+| H | second Ni <-> second Mo | lateral second-layer reordering (layer composition kept) |
+
+**Representative selection is energy-blind.** Every valid event of a class
+carries a structural signature: Mo coordination of the Ni site, Mo
+coordination of the Mo site (within 1.2x the shortest metal-metal
+distance), and the site separation. Representative 0 is the canonical
+event (lowest signature, then lowest indices). Representative 1 maximizes
+structural dissimilarity from it and must carry a *different* signature;
+a class with no second distinct signature yields one representative and a
+recorded omission. Core parents get up to two representatives per class,
+cross-facet and ordered anchors one.
+
+A class that cannot be constructed (no Mo in the deeper layer at x_Mo =
+0.05, no Mo in an ordered termination's top layer) is **omitted with a
+recorded reason, never substituted**.
+
+Every swap hypothesis plans BOTH an OC25 single point on the unrelaxed
+swapped structure and a positions-only OC25 relaxation under the
+production surface protocol, so a later extraction can form
+
+    dE_imposed          = E_swapped_unrelaxed - E_relaxed_parent
+    dE_relaxed          = E_swapped_relaxed   - E_relaxed_parent
+    relaxation_recovery = dE_imposed - dE_relaxed
+
+as same-task, same-composition, same-cell differences. The recipe records
+atom indices and required species; production materialization must fail
+closed if the relaxed parent does not carry those species at those indices.
+
+## 4. Controlled double swaps
+
+At x_Mo in {0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80} on both core facets
+(bcc(110) lacks 0.10 -- a visible omission) and layouts 0-1, a compact
+grammar composes two individually planned singles:
+
+| grammar | construction |
+| --- | --- |
+| `same_class_nearby` | class A (or C) representative 0 + the disjoint same-class event whose sites lie closest |
+| `same_class_separated` | ... + the disjoint same-class event whose sites lie farthest |
+| `mixed_vertical_lateral` | class A (or C) representative 0 + a disjoint class-G event (its representative 0 when disjoint) |
+
+Partners that are not class representatives are planned as extra
+component singles, so `dE_coop = dE_12 - (dE_1 + dE_2)` is always
+computable. Everything is chosen structurally before any energy exists.
+
+## 5. Dry HER / Volmer on ordering states
+
+For every core parent, four states are preselected by a configured
+structural preference order (Mo-enriching top: A then B; Mo-depleting top:
+C then D; top lateral: G; subsurface lateral: H), plus the unperturbed
+parent as the matched control. Each state receives up to two distinct dry
+Volmer pairs from the unchanged PR4 site catalog and pair selector. The
+plan records, per pair, the matched parent-control pair group so that
+
+    ddE_Volmer = dE_Volmer(ordered state) - dE_Volmer(parent)
+
+is a declared correspondence, not a later guess.
+
+## 6. Environment-conditioned ordering
+
+On the balanced subset (x_Mo in {0.10, ..., 0.80}, both core facets,
+layouts 0-1), for the parent, the Mo-enriched and the Mo-depleted state:
+clean (already planned), low and high O coverage (0.0625 / 0.25 ML, sites
+chosen deterministically at materialization on the relaxed state),
+explicit-water precursors with **two** deterministic independent packings,
+and a smaller solvated Volmer set (one pair, packing 0). The recipe for an
+environment state on an ordered state names its parent-control counterpart
+under the same environment, so
+
+    ddE_seg^O = dE_seg(O-covered) - dE_seg(clean)
+
+is formed only between same-environment references. Explicit water remains
+a **precursor** configuration: unequilibrated, no ions, no field, no
+electrolyte free energy is claimed.
+
+## 7. Vacancy-mediated migration kinetics
+
+A NEB between two species-swapped structures would require an atom to
+change identity along the path; PRESAGE does not plan that. The event is
+the elementary step of vacancy-mediated exchange: endpoint A is the parent
+with one atom removed; endpoint B is the **same atom list** with one
+neighbouring atom of the migrating species moved into the vacancy. Both
+share composition, cell, atom ordering, atom identities and the fixed
+index set by construction, which is exactly the run-time NEB gate.
+
+The vacancy species is the *opposite* of the migrating species, so the hop
+changes local chemical ordering. Two mechanisms (top-layer lateral hop;
+second-to-top hop), both migrating species, x_Mo in {0.10, ..., 0.80},
+both core facets, layout 0: 52 committed NEBs, capped at 64. Endpoints are
+`surface_derived_relax` nodes with `migration_initial`/`migration_final`
+roles; the Stage-G NEB uses the inherited NEB protocol under a distinct
+`path_family = vacancy_mediated_migration`.
+
+## 7b. Oxygen-conditioned migration, and barrier-derived mobility
+
+The remaining NEB budget (52 clean + 12 = the 64 hard cap) buys matched
+**oxygen-conditioned** counterparts of already-planned clean migration
+events. Each is paired to a clean event with the **identical atomic
+migration identity** — same parent, same vacancy atom, same migrating atom,
+same mechanism — so the quantity is a difference of two barriers:
+
+```
+dE_barrier_O = E_barrier(O-covered) - E_barrier(clean)
+```
+
+The oxygen layer is placed once, on the relaxed parent, **before** the
+vacancy, excluding sites that coordinate the vacancy or the migrating atom,
+and the identical placement is carried into both endpoints — so the only
+thing that differs between them remains the single migrating atom. Selection
+is a deterministic balanced round robin over (facet x mechanism x species)
+cells with the composition rotated by cell index; 12 events over 8 cells
+cannot balance all three binary axes, so mechanism is placed outermost and
+absorbs the residual (facet 6/6, species 6/6, mechanism 8/4). Every
+candidate the budget cannot fit is recorded as an omission. **Explicit-water
+NEBs are deliberately refused in this revision**: solvent rearrangement along
+the path would confound the migration coordinate.
+
+Because v3 now has *calculated* barriers, the contract predeclares mobility
+proxies built from them rather than from the historical fixed hypothesis
+barriers (0.25 eV, 0.5 eV, 1 eV):
+
+```
+M(T) = exp(-E_barrier / (k_B T))
+```
+
+with **no fitted prefactor**, no attempt frequency and no entropy. It is a
+dimensionless mobility/rate **proxy**, explicitly not a complete kinetic
+rate. Aggregations are robust (median, minimum, spread, rate-limiting
+barrier) over the planned migration axes only — facet, species, mechanism,
+composition. Three process couplings are declared once each, never as a
+Cartesian product with the recipe grammar: `j / M(T)` (burial-to-mobility),
+`t * M(T)` (mobility opportunity), and `|Q| * M(T)` (charge/dose-coupled
+mobility). The recipe scalars carry no UMA task, so no cross-task arithmetic
+occurs.
+
+## 8b. Matched HER-state local geometry
+
+Every applicable dry and solvated HER endpoint gets explicit geometry
+readouts: H and O nearest-Ni / nearest-Mo / nearest-metal distances, H and O
+heights above the top metal plane, the Volmer O-H distance, local Ni-Mo and
+Mo-Mo spacings and metal count in the active-site neighbourhood, top-layer
+areal density, top-layer rumpling (std and peak-to-peak), and active-site
+metal displacement against the matched parent geometry.
+
+These are **geometry only**: no energy enters, so no adsorption energy and no
+CHE quantity is invented, and no unlike stoichiometries are pooled. Two
+matched deltas are declared: `final - initial` **within one reaction pair**
+(which shares parent, cell, substrate ordering and, when solvated, spectator
+water and packing index, so stoichiometry is identical by construction), and
+`ordered state - matched parent control` at the same endpoint role, pair
+index and environment. Mostly extraction, not new calculations.
+
+## 8c. Environment-conditioned ordering energies and landscape statistics
+
+Within each environment (clean, low/high O, each water packing, HER states):
+
+```
+dE_order^env  = E_ordered^env - E_parent^env
+ddE_order^env = dE_order^env  - dE_order^clean
+```
+
+defined **only** when composition, cell, UMA task, environmental
+stoichiometry and — for solvated states — water packing index all match. An
+unmatched pair is left undefined, never approximated; unmatched water
+packings and unmatched adsorbate stoichiometries are never compared, and no
+cross-task OMat/OC25 arithmetic is ever performed. On top of those, the
+contract predeclares per-environment dispersion (std, MAD, IQR, range,
+extrema), the **change** in each dispersion measure relative to clean, the
+**count and fraction of ordering states whose energetic preference reverses**
+between clean and the environment, and the sampled accessibility metrics
+(`N_eff`, weighted expectation) computed separately for each environment.
+
+## 8. Predeclared descriptor contract
+
+`presage.ordering.contract` declares 98 descriptors across 15 families,
+before any result exists: ordering-energy distributions (mean, median, std, MAD, IQR,
+quantiles, min/max/range, favorable/unfavorable fractions), depth-resolved
+per-class costs, lateral vs vertical dispersion, unrelaxed-vs-relaxed
+recovery, within- vs between-layout variance, double-swap cooperativity,
+ordering-induced dry Volmer shifts, O- and water-conditioned ordering
+shifts, solvated-vs-dry Volmer shifts, vacancy-migration barriers, and
+**sampled thermal-accessibility proxies**
+
+    p_i(T) = exp(-(E_i - E_min) / k_B T) / Z     over the SAMPLED states
+
+including thermally weighted top-layer Mo enrichment, depth profile,
+`N_eff = exp(-sum p_i log p_i)` and the ordering-energy expectation. These
+are sampled accessibility proxies, not equilibrium probabilities, and the
+contract declares `v3_equilibrium_ordering_probability` as
+`undefined_without_reference`. No descriptor differences OMat and OC25
+energies; `validate_descriptor_contract` rejects any that tried.
+
+Added by this revision: `omat_metastability` (penalty, recoverability and
+their mode/layout aggregates), `barrier_derived_mobility`,
+`her_state_local_geometry`, and `environment_conditioned_ordering_landscape`.
+Every descriptor is single-task by construction — OMat-only for the bulk
+metastability arm, OC25-only for everything else — and
+`validate_descriptor_contract` rejects any that spanned both.
+
+## 9. Hard caps
+
+`caps.max_total_gpu_nodes = 15000`, `caps.max_neb_nodes = 64` (plus optional
+hypothesis and relaxation caps). The planner **refuses** and writes nothing
+when a cap is exceeded. It never truncates to fit.
+
+## 10. One-shot execution preparation
+
+Nothing is submitted in this phase. The DAG is designed so a later launcher
+can submit stage bundles with `afterany` rather than one global `afterok`
+chain: every node lists exactly its own prerequisites, unrelated branches
+continue when one calculation fails, and a downstream node can mark itself
+BLOCKED when its own prerequisite failed. `node_provenance.csv` marks every
+reused v2 node so a launcher can skip completed work and verify it against
+the v2 result tree at run time -- the planner itself never reads that tree.
+
+## 10b. Execution boundary -- NOT implemented in this phase
+
+**The static v3 plan is not yet executable by the existing generic
+production runner, and none of this changes that.** Stated explicitly so
+nobody infers execution support that does not exist:
+
+- **`presage campaign slurm-render`, `materialize-stage` and `run-bundle`
+  MUST NOT be used for a v3 plan.** They are the production_v1/v2 runner.
+  `presage.campaign.materialize` implements handlers for the v1/v2 recipe
+  kinds only (`disordered_root_slab`, `stepped_root_slab`,
+  `ordered_root_slab`, `segregation_variant`, `surface_vacancy`,
+  `oxygen_coverage`, `dry_volmer_pair`, `explicit_water_precursor`); it has
+  **no handler** for v3's new `materialization_recipe` kinds (`sqs_cell`,
+  `bulk_distortion`, `ordering_swap`, `ordering_double_swap`,
+  `vacancy_migration_pair`, `oxygen_conditioned_migration_pair`), and
+  `presage.campaign.nodes` has no v3-aware dispatch for the two new v3 node
+  kinds (`bulk_sqs_materialize`, `bulk_distort_materialize`). Pointing the
+  v1/v2 runner at a v3 plan would fail closed on the first v3-specific
+  recipe it met, at best -- and at worst would run production_v1/v2's
+  Stage-G semantics against v3 nodes that do not share them (see below).
+- **A forthcoming v3 execution/launcher layer must add, at minimum:**
+  materializers for every new recipe kind listed above; a v3-aware
+  descriptor extractor that reads `descriptor_contract_v3.json`'s
+  `matching_policy` (not the frozen v1/v2 `descriptor_contract.json`) and
+  the separate `presage.ordering.recipe_bridge` declarations; and
+  full-DAG dependency submission across every stage.
+- **Migration NEBs are MANDATORY v3 scientific work, not an optional
+  follow-up.** `presage.campaign.slurm._mandatory_submission_plan` covers
+  only Stages A-F and is explicitly "complete and self-contained... without
+  [Stage G]"; `_stage_g_submission_plan` labels the dry-Volmer NEB stage
+  "OPTIONAL, TERMINAL" and says a caller "may submit some, all, or none of
+  the jobs below." Both the 52 clean and the 12 oxygen-conditioned v3
+  migration NEBs are core v3 hypotheses (`presage.ordering.plan._Planner
+  .plan_migration` / `.plan_oxygen_conditioned_migration`), so a v3
+  launcher must submit Stage G as part of the ordinary dependency graph,
+  never behind an "optional, may be skipped" gate. Reusing the v1/v2
+  submission plan's mandatory/optional split for v3 would misrepresent
+  mandatory work as skippable.
+
+## 11. Regenerating and auditing the plan
+
+    uv run --frozen presage ordering build --config configs/ordering_landscape_v3.yaml \
+        --output .presage_runtime/ordering_landscape_v3/plan --force
+    uv run --frozen presage ordering summary --root .presage_runtime/ordering_landscape_v3/plan
+    uv run --frozen presage ordering audit   --root .presage_runtime/ordering_landscape_v3/plan
+
+`plan_summary.json` / `plan_summary.md` give exact counts (reused v2
+calculations, new OMat cells, new root OC25 relaxations, parents by tier,
+single/double swaps, single points, relaxations, Volmer pairs and
+endpoints, oxygen, water, solvated Volmer, migration NEBs, descriptor nodes,
+CPU/GPU totals, force-evaluation upper bounds by resource class) broken
+down by composition, facet, swap class and scientific purpose, together
+with every recorded omission.
