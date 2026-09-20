@@ -150,8 +150,30 @@ class _Builder:
         )
 
 
+# Public names for the accumulator and the protocol canonicalization, so a
+# sibling planner (the v3 ordering landscape) extends THIS machinery rather
+# than growing a parallel copy of it.
+PlanBuilder = _Builder
+
+
 def _relax_params(protocol: RelaxationProtocol) -> dict[str, Any]:
     return protocol.canonical_dict()
+
+
+def relax_params(protocol: RelaxationProtocol) -> dict[str, Any]:
+    return _relax_params(protocol)
+
+
+def spec_for(
+    *,
+    structure_id: str,
+    config: ProductionCampaignConfig,
+    task: str,
+    protocol: RelaxationProtocol | None,
+) -> CalculationSpec:
+    return _spec_for(
+        structure_id=structure_id, config=config, task=task, protocol=protocol
+    )
 
 
 def _spec_for(

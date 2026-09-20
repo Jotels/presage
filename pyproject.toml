@@ -114,6 +114,13 @@ module = [
     "presage.campaign.runner",
     "presage.analysis.geometry",
     "presage.analysis.neighbours",
+    "presage.ordering.geometry",
+    "presage.ordering.parents",
+    "presage.ordering.swaps",
+    "presage.ordering.doubles",
+    "presage.ordering.probes",
+    "presage.ordering.migration",
+    "presage.ordering.plan",
 ]
 disallow_untyped_calls = false
 

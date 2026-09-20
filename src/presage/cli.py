@@ -13,6 +13,7 @@ from presage.config import PresageConfig, load_config
 from presage.ensemble.cli import ensemble_app
 from presage.evaluation.cli import evaluation_app
 from presage.ingest.pipeline import run_legacy_ingest, write_manifest, write_outputs
+from presage.ordering.cli import ordering_app
 from presage.uma.cli import uma_app
 
 app = typer.Typer(
@@ -28,6 +29,7 @@ app.add_typer(ensemble_app, name="ensemble")
 app.add_typer(campaign_app, name="campaign")
 app.add_typer(analysis_app, name="analysis")
 app.add_typer(evaluation_app, name="evaluation")
+app.add_typer(ordering_app, name="ordering")
 
 
 @app.command("config-show")

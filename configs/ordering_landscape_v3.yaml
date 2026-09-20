@@ -1,0 +1,268 @@
+# PRESAGE v3 -- Ni-Mo surface CHEMICAL-ORDERING LANDSCAPE campaign.
+#
+# This file holds every v3 scientific decision so it is reviewable as data
+# BEFORE a single new UMA result exists: the composition/facet grid, the
+# single-swap class grammar, the double-swap grammar, which ordering states
+# receive HER probes, the environment subset, the migration grammar, the
+# hard caps and the thermal-accessibility proxy temperatures.
+#
+# MOTIVATION (documentation only; the planner never reads any outcome).
+# The frozen production_v2 evaluation found a strong label-blind descriptor
+# built from the bath-conditioned dispersion of OC25 segregation energies
+# multiplied by deposited charge. v3 interrogates the physical chain
+#
+#     surface chemical ordering -> thermal accessibility -> HER energetics
+#
+# on a dense composition grid, and separately asks whether HER-relevant
+# environments (adsorbed O, explicit water) change WHICH Ni/Mo surface
+# arrangements are energetically preferred. Nothing here was chosen by
+# looking at eta100, any experiment ranking, any descriptor association or
+# any post-hoc result; the anti-leakage block below is enforced in code.
+#
+# PROTOCOLS ARE INHERITED, NOT REDEFINED. Checkpoint, tasks, every fmax and
+# max_steps, the production-lattice policy, the NEB protocol, the resource
+# classes and the work-unit model come byte-for-byte from
+# configs/production_campaign_v2.yaml; slab geometry, constraints, the site
+# catalog, Volmer, oxygen and water machinery from
+# configs/surface_ensemble_v2.yaml; elemental lattice constants and SQS
+# settings from configs/bulk_ensemble_v2.yaml. That inheritance is what lets
+# a v3 node reuse a v2 calculation BY IDENTITY: a v3 node is reused if and
+# only if its node ID is byte-identical to a node ID in the frozen v2 plan.
+#
+# production_v2 is FROZEN. Nothing here modifies it or any v1/v2 output.
+
+schema_version: 1
+campaign_name: ordering_landscape_v3
+
+motivation: >-
+  Comprehensive interrogation of surface chemical ordering -> thermal
+  accessibility -> HER energetics on Ni-Mo, motivated by the frozen v2
+  finding that a label-blind OC25 segregation-energy dispersion descriptor
+  was strongly associated with performance. The planner itself reads no
+  performance data.
+
+# --- Anti-leakage: machine-readable promises, enforced in code ------------
+anti_leakage:
+  experiment_outcomes_read: false
+  her_performance_labels_used: false
+  targets_optimized_against_performance: false
+  new_uma_results_read_during_planning: false
+  # Any input path containing one of these fragments is refused outright.
+  forbidden_input_path_fragments:
+    - outcomes
+    - descriptor_associations
+    - evaluation_v1
+    - evaluation/
+    - legacy_experiments
+    - posthoc
+    - catbot_legacy_data
+    - /results/
+    - descriptors.csv
+    - experiment_descriptors
+
+# --- Frozen configs v3 inherits ----------------------------------------------
+inherits:
+  production_campaign_config: configs/production_campaign_v2.yaml
+  surface_ensemble_config: configs/surface_ensemble_v2.yaml
+  bulk_ensemble_config: configs/bulk_ensemble_v2.yaml
+
+# --- Identity-level reuse of production_v2 ----------------------------------
+reuse:
+  # Only PLAN tables are read here: workflow_nodes.csv and the manifest.
+  v2_plan_root: .presage_runtime/production_v2/campaign
+  # Only the bulk structures TABLE (structure IDs, compositions): no energy.
+  v2_bulk_ensemble_root: .presage_runtime/production_v2/ensembles/bulk
+  # PR3 ordered-parent structure files, identity-checked against the IDs
+  # the v2 bulk table names.
+  ordered_parent_structures_root: data/ensembles/bulk
+  identity_rule: exact_node_id_equality
+  require_v2_plan: true
+
+# --- 1. Core composition/facet grid ----------------------------------------------
+# 4x4x5 slabs (80 metal atoms): every 0.025 step is exactly 2 atoms.
+core_grid:
+  - lattice: fcc
+    miller: [1, 1, 1]
+    tier: core
+    layouts: 4
+    x_Mo: [0.05, 0.075, 0.10, 0.125, 0.15, 0.175, 0.20, 0.225, 0.25, 0.275,
+           0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50,
+           0.55, 0.60, 0.70, 0.80]
+  - lattice: bcc
+    miller: [1, 1, 0]
+    tier: core
+    layouts: 4
+    x_Mo: [0.20, 0.225, 0.25, 0.275, 0.30, 0.325, 0.35, 0.375, 0.40, 0.425,
+           0.45, 0.475, 0.50, 0.55, 0.60, 0.70, 0.80]
+
+# Cross-facet generalization: two layouts where substitutional freedom exists.
+cross_facet_grid:
+  - {lattice: fcc, miller: [1, 0, 0], tier: cross_facet, layouts: 2,
+     x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]}
+  - {lattice: fcc, miller: [1, 1, 0], tier: cross_facet, layouts: 2,
+     x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]}
+  - {lattice: bcc, miller: [1, 0, 0], tier: cross_facet, layouts: 2,
+     x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]}
+  # Stepped fcc(211): 3x4x5 = 60 atoms, every listed x_Mo is an integer count.
+  - {lattice: fcc, miller: [2, 1, 1], tier: cross_facet, layouts: 2, stepped: true,
+     x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]}
+
+# Ordered anchors: the four v2 swap-variant terminations, retained through the
+# unchanged ordered-surface machinery. No duplicate ordered realization is made.
+ordered_anchors:
+  - {phase: Ni3Mo, miller: [1, 0, 1], termination_index: 0}
+  - {phase: Ni3Mo, miller: [1, 1, 1], termination_index: 0}
+  - {phase: Ni4Mo, miller: [0, 0, 1], termination_index: 0}
+  - {phase: Ni4Mo, miller: [1, 1, 0], termination_index: 0}
+
+# --- New bulk compositions ---------------------------------------------------------
+# Compositions the frozen PR3 ensemble lacks need their own relaxed SQS cells
+# for the production lattice parameter; SIX replicates matches v2's policy so
+# lattice-parameter quality is uniform across the grid.
+new_bulk:
+  sqs_replicates: 6
+
+# --- 2. Single-swap chemical-ordering landscape --------------------------------
+single_swaps:
+  # A top Ni<->2nd Mo   B top Ni<->deeper Mo   C top Mo<->2nd Ni   D top Mo<->deeper Ni
+  # E 2nd Ni<->deeper Mo   F 2nd Mo<->deeper Ni   G lateral top   H lateral second
+  classes: [A, B, C, D, E, F, G, H]
+  core_representatives_per_class: 2
+  cross_facet_representatives_per_class: 1
+  ordered_anchor_representatives_per_class: 1
+  # Local Mo coordination is counted within 1.2 x the shortest metal-metal
+  # distance of the parent (first shell on fcc; first+second on bcc).
+  coordination_cutoff_factor: 1.2
+  representative_selection: structural_energy_blind_v3
+  plan_single_point_on_unrelaxed: true
+  plan_positions_only_relaxation: true
+
+# --- 3. Controlled double swaps -----------------------------------------------------
+double_swaps:
+  enabled: true
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]
+  layouts: [0, 1]
+  same_class_classes: [A, C]
+  mixed_pairs: [[A, G], [C, G]]
+  grammar: [same_class_nearby, same_class_separated, mixed_vertical_lateral]
+
+# --- 4. Dry HER / Volmer on ordering states -------------------------------------
+her_probes:
+  enabled: true
+  # Structural preference order; the first constructible class defines the state.
+  mo_enriching_preference: [A, B]
+  mo_depleting_preference: [C, D]
+  top_lateral_class: G
+  subsurface_lateral_class: H
+  volmer_pairs_per_state: 2
+  include_parent_control: true
+
+# --- 5. Environment-conditioned ordering -------------------------------------------
+environment:
+  enabled: true
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]
+  layouts: [0, 1]
+  ordering_states: [parent, mo_enriched, mo_depleted]
+  oxygen_states: [low, high]          # 0.0625 / 0.25 ML from the surface config
+  water_packings: 2                   # two deterministic independent packings
+  solvated_volmer_pairs_per_state: 1  # a smaller balanced solvated set
+  solvated_volmer_packings: [0]
+
+# --- 6. Vacancy-mediated migration kinetics ------------------------------------------
+migration:
+  enabled: true
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.80]
+  layouts: [0]
+  migrating_species: [Ni, Mo]
+  vacancy_species_rule: opposite_of_migrating
+  mechanisms: [surface_lateral, subsurface_to_surface]
+  max_committed_nebs: 64
+
+# --- 5b. Matched OXYGEN-CONDITIONED migration ----------------------------------------
+# Uses the remaining NEB budget (52 clean + up to 12 = the 64 hard cap). Every
+# event is PAIRED to a clean migration event with the identical atomic
+# migration identity, so the quantity is dE_barrier_O = E_O - E_clean.
+#
+# Selection is a deterministic balanced round robin over
+# (facet x mechanism x species) cells with the composition rotated by cell
+# index, so facet, species, mechanism and composition all spread inside the
+# budget. It is structural and label-blind: admissibility depends only on a
+# clean event having been planned, never on any energy or historical outcome.
+#
+# 12 events over 8 cells cannot balance all three binary axes. The cell order
+# puts MECHANISM outermost, so facet (6/6) and migrating species (6/6) come
+# out exactly balanced and the residual lands on surface vs subsurface (8/4).
+# Every candidate left unplanned by the budget is recorded as an omission.
+#
+# Explicit-water NEBs are deliberately refused here: solvent rearrangement
+# along the path would confound the migration coordinate.
+oxygen_conditioned_migration:
+  enabled: true
+  max_events: 12
+  x_Mo: [0.20, 0.40, 0.60]
+  facets: ["fcc(111)", "bcc(110)"]
+  mechanisms: [surface_lateral, subsurface_to_surface]
+  migrating_species: [Ni, Mo]
+  # Low coverage (0.0625 ML from the inherited surface config), placed
+  # deterministically BEFORE the vacancy and excluding sites coordinating the
+  # hop, so an adsorbate cannot sit on the migration coordinate itself.
+  oxygen_state: low
+  selection: balanced_round_robin_structural_v3
+  explicit_water_nebs_enabled: false
+
+# --- 1b. Dense OMat metastability / distortion arm -----------------------------------
+# The historical high-current degradation analysis implicated an OMat
+# distortion penalty coupled to burial-to-mobility, so the dense v3
+# composition support needs explicit metastability coverage.
+#
+# NOTHING NEW IS INVENTED. The four modes below are the complete frozen v2
+# grammar and every amplitude (volume scales 0.94/1.06, rattle sigmas, the
+# strain tensor) is read at plan time from the inherited
+# configs/bulk_ensemble_v2.yaml. Three SQS parent realizations per
+# composition matches the v2 philosophy, so the penalty and recoverability
+# descriptors carry layout spread.
+#
+# On a composition v2 ALREADY distorted, the v2 nodes are emitted at their
+# exact v2 identity and therefore REUSED: identical old distortion work is
+# never recomputed, and the arm still covers the whole dense grid uniformly.
+metastability:
+  enabled: true
+  sqs_parent_realizations: 3
+  include_v2_covered_compositions: true
+  modes: [volume_compressed, volume_expanded, rattled, strained_rattled]
+
+# --- 9. Hard caps: the planner REFUSES, never truncates --------------------------
+caps:
+  max_total_gpu_nodes: 15000
+  max_neb_nodes: 64
+  max_generated_hypotheses: null
+  max_relaxations: null
+
+# --- 7. Thermal-accessibility proxies (SAMPLED, not equilibrium) ---------------
+thermal_accessibility:
+  temperatures_K: [300.0, 350.0, 400.0, 500.0, 600.0]
+  label: sampled_accessibility_proxy
+  same_composition_only: true
+
+# --- 6. Scientific provenance: how these hypotheses came to be -----------------
+# v3's EMPHASIS was informed by retrospective analysis of the historical
+# CatBot outcomes. That is hypothesis GENERATION, not validation, and saying
+# so is the point of this block. The planner, the execution layer and
+# descriptor generation remain structurally unable to read any outcome file:
+# that is enforced by the forbidden-path ledger above and re-checked by the
+# audit, not merely promised here.
+scientific_provenance:
+  informed_by_retrospective_historical_observations: true
+  historical_outcome_files_readable_by_planner: false
+  historical_outcome_files_readable_by_execution: false
+  historical_outcome_files_readable_by_descriptor_generation: false
+  refitting_v3_descriptors_against_historical_outcomes_is_exploratory_only: true
+  prospective_loom_validation_required: true
+  # The mechanistic chain this campaign is built to interrogate end to end.
+  mechanistic_chain:
+    - "recipe conditions (j, T, Q)"
+    - "adatom mobility vs burial"
+    - "metastability and chemical ordering"
+    - "clean and operating-state surface structure"
+    - "Volmer geometry and energetics"
+    - "activity / durability hypotheses (PROSPECTIVE test required)"
