@@ -142,8 +142,24 @@ with **< 80 % finite coverage** across the full frozen 185-row matrix.
 Nothing is excluded because of how it relates to eta100. Exact duplicates
 were already collapsed by the factory.
 
-A hard QC floor then requires **n_pair ≥ 139** (0.75 × 185) paired finite
-observations. Descriptors below it are not part of the primary search.
+A hard QC floor then requires
+
+```
+n_pair >= ceil(min_paired_fraction_of_valid_outcomes * N_valid_eta100)
+```
+
+with `min_paired_fraction_of_valid_outcomes = 0.75`, resolved at evaluation
+time against however many experiments actually turned out to have a finite
+eta100 — **not** a row count fixed against the planned 185-experiment
+matrix. (It was originally fixed as `139 = ceil(0.75 * 185)`; the first real
+extraction produced only 138 valid outcomes, making that literal floor
+impossible for every descriptor. The 0.75 fraction is unchanged — only the
+row count it is measured against was corrected, before any association was
+computed. See `docs/evaluation_amendment_2026-09-20.md`.) Descriptors below
+the resolved floor are not part of the primary search. The resolution
+depends only on outcome **availability**, never on any outcome's value, and
+uses the exact same outcome-finite mask the permutation test fixes for
+every permutation.
 
 Proportional groups (exact scalar multiples, *including sign reversals*)
 remain in the search. Because the statistic is a maximum of **absolute**

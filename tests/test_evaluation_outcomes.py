@@ -710,6 +710,45 @@ def test_the_manifest_records_the_frozen_definition(synthetic):
     assert any("Rs = 0" in d for d in departures)
 
 
+# --- CLI ---------------------------------------------------------------------
+
+
+def test_extract_outcomes_cli_exits_zero_with_established_semantics(
+    synthetic, tmp_path
+):
+    """Regression: a successful, established-semantics extraction wrote all
+    three artifacts and then crashed post-write on a stale manifest key
+    (`eta100_semantics_undetermined`), which schema v2 no longer has. The
+    CLI must print its compact summary and exit 0."""
+    from typer.testing import CliRunner
+
+    from presage.cli import app
+
+    runner = CliRunner()
+    output = tmp_path / "cli_out"
+    result = runner.invoke(
+        app,
+        [
+            "evaluation",
+            "extract-outcomes",
+            "--experiments",
+            str(synthetic["experiments"]),
+            "--legacy-root",
+            str(synthetic["legacy"]),
+            "--config",
+            "configs/evaluation_v1.yaml",
+            "--output",
+            str(output),
+        ],
+    )
+    assert result.exit_code == 0, result.output
+    assert "PRESAGE outcome extraction" in result.output
+    assert "eta100 was NOT computed" not in result.output
+    assert (output / "outcome_manifest.json").is_file()
+    manifest = json.loads((output / "outcome_manifest.json").read_text())
+    assert manifest["eta100_semantics_established"] is True
+
+
 def test_the_outcome_layer_imports_no_descriptor_construction_module():
     """The freeze is a property of the import graph, not just of git order."""
     import subprocess

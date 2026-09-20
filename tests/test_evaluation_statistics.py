@@ -288,6 +288,68 @@ def test_bootstrap_is_deterministic_and_brackets_a_strong_association():
     assert 0.5 < low < high <= 1.0
 
 
+def test_bootstrap_pool_is_sized_by_valid_outcomes_not_total_rows(monkeypatch):
+    """The per-campaign resampling pool must be sized by the count of
+    FINITE-y rows in that campaign, not by its total row count."""
+    campaigns = np.array(["A"] * 15)
+    y = np.concatenate(
+        [np.full(5, np.nan), np.random.default_rng(0).normal(size=10)]
+    )
+    x = np.random.default_rng(1).normal(size=15)
+    seen: list[np.ndarray] = []
+    real_spearman = st.spearman
+
+    def spy(x_arg, y_arg):
+        seen.append(x_arg.copy())
+        return real_spearman(x_arg, y_arg)
+
+    monkeypatch.setattr(st, "spearman", spy)
+    st.stratified_bootstrap_ci(x=x, y=y, campaigns=campaigns, n_replicates=10, seed=1)
+    assert seen
+    # 10 of the 15 rows have a finite y; every replicate must draw exactly
+    # that many, never the full 15-row campaign.
+    assert all(sample.size == 10 for sample in seen)
+
+
+def test_bootstrap_ignores_appended_missing_outcome_experiments():
+    """Appending experiments with y=NaN must not change the CI or the
+    effective per-campaign sample sizes the bootstrap draws from -- a
+    missing-outcome experiment must never enter a replicate."""
+    rng = np.random.default_rng(50)
+    n_core = 40
+    campaigns_core = np.array(["A"] * 20 + ["B"] * 20)
+    y_core = rng.normal(size=n_core)
+    x_core = y_core + 0.05 * rng.normal(size=n_core)
+
+    baseline = st.stratified_bootstrap_ci(
+        x=x_core,
+        y=y_core,
+        campaigns=campaigns_core,
+        n_replicates=300,
+        seed=20260921,
+    )
+
+    # 15 more experiments with NO valid outcome and arbitrary (even
+    # extreme) x values, split across both campaigns.
+    rng_extra = np.random.default_rng(51)
+    x_extra = rng_extra.normal(size=15) * 100.0
+    y_extra = np.full(15, np.nan)
+    campaigns_extra = np.array(["A"] * 8 + ["B"] * 7)
+
+    x_full = np.concatenate([x_core, x_extra])
+    y_full = np.concatenate([y_core, y_extra])
+    campaigns_full = np.concatenate([campaigns_core, campaigns_extra])
+
+    extended = st.stratified_bootstrap_ci(
+        x=x_full,
+        y=y_full,
+        campaigns=campaigns_full,
+        n_replicates=300,
+        seed=20260921,
+    )
+    assert extended == baseline
+
+
 def test_the_top_tail_is_exactly_the_lowest_twenty_percent():
     y = np.arange(20, dtype=float)  # 20 finite values
     mask = st.top_tail_mask(y, 0.20)

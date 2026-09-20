@@ -76,11 +76,15 @@ def extract_outcomes_command(
         typer.echo(f"    {status:34s} {count}")
     typer.echo(f"issues:             {len(extraction.issues)}")
     typer.echo(f"\noutput: {output}")
-    if manifest["eta100_semantics_undetermined"]:
+    # Schema v2's manifest records `eta100_semantics_established`, not a
+    # stale `eta100_semantics_undetermined` list -- `semantics` (built from
+    # the same config just above) already knows exactly which decisions, if
+    # any, are unimplemented.
+    if not manifest["eta100_semantics_established"]:
         typer.echo("")
         typer.echo(
-            "eta100 was NOT computed. Undetermined semantics: "
-            + ", ".join(manifest["eta100_semantics_undetermined"])
+            "eta100 was NOT computed. Undetermined/mismatched semantics: "
+            + ", ".join(semantics.disagreements())
             + ". See docs/evaluation_contract.md."
         )
 

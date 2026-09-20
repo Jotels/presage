@@ -37,7 +37,26 @@ eligibility:
   min_finite_coverage: 0.80        # over the full frozen 185-row matrix
   exclude_constant: true
   exclude_all_null: true
-  min_paired_n: 139                # 0.75 * 185, a hard QC floor
+  # AMENDED 2026-09-20, BEFORE any descriptor/outcome association was
+  # computed -- see docs/evaluation_amendment_2026-09-20.md. The original
+  # min_paired_n=139 assumed all 185 experiments would have a valid eta100;
+  # the first real extraction found only 138. A floor set against the
+  # PLANNED sample size rather than the ACTUAL one would exclude every
+  # descriptor in the entire library, which is not a QC decision -- it is
+  # an artifact of how many experiments turned out to have a usable trace.
+  #
+  # The floor is therefore expressed as a fixed FRACTION of however many
+  # experiments actually have a finite eta100, resolved at evaluation time
+  # from the verified outcome artifact -- never hard-coded, and never a
+  # function of any outcome's VALUE, only of outcome AVAILABILITY:
+  #
+  #     resolved_min_paired_n = ceil(
+  #         min_paired_fraction_of_valid_outcomes * n_valid_eta100
+  #     )
+  #
+  # The 0.75 fraction itself is UNCHANGED from the original preregistration.
+  min_paired_fraction_of_valid_outcomes: 0.75
+  paired_n_rounding: ceil
 
 # --- The primary confirmatory test ---------------------------------------
 primary:

@@ -305,14 +305,26 @@ def stratified_bootstrap_ci(
 ) -> tuple[float, float, int]:
     """Percentile 95% CI for one descriptor's Spearman rho.
 
-    Resamples experiments with replacement INSIDE each campaign, so every
-    replicate keeps each campaign's sample size. Descriptive only: the
-    descriptor was chosen by the search, so this interval is not
-    selection-corrected and must not be read as one.
+    Resamples, WITH REPLACEMENT, only experiments with a FINITE eta100,
+    independently within each campaign -- so every replicate keeps each
+    campaign's number of VALID outcomes, never its total row count. An
+    experiment with no outcome must never enter a replicate at all: drawing
+    from the full campaign (including rows with no eta100) would let
+    missing outcomes dominate individual replicates, understating the
+    effective sample the interval is actually built on. Descriptor `x` may
+    still be missing within the resampled set and is handled pairwise
+    inside `spearman`, exactly as in the primary search.
+
+    Descriptive only: the descriptor was chosen by the search, so this
+    interval is not selection-corrected and must not be read as one.
     """
-    rng = np.random.default_rng(seed)
-    pool = [np.flatnonzero(campaigns == c) for c in sorted(set(campaigns.tolist()))]
+    finite_y = np.isfinite(y)
+    pool = [
+        np.flatnonzero((campaigns == c) & finite_y)
+        for c in sorted(set(campaigns.tolist()))
+    ]
     pool = [rows for rows in pool if rows.size]
+    rng = np.random.default_rng(seed)
     estimates = []
     for _ in range(n_replicates):
         rows = np.concatenate(

@@ -10,6 +10,7 @@ so the run aborts rather than producing a number with a caveat attached.
 from __future__ import annotations
 
 import json
+import math
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -297,6 +298,33 @@ def verify_outcome_provenance(
     return y, provenance
 
 
+# --- The paired-support floor: resolved from outcome AVAILABILITY only ----
+
+
+def resolve_min_paired_n(config: EvaluationConfig, n_valid_eta100: int) -> int:
+    """The paired-support QC floor, resolved from how many experiments
+    actually have a finite eta100 -- never a hard-coded row count, and
+    never a function of any outcome's VALUE.
+
+    AMENDED 2026-09-20, before any descriptor/outcome association was
+    computed: the original preregistration fixed `min_paired_n = 139`
+    against the PLANNED 185 experiments. The first real extraction found
+    only 138 valid eta100 values, which would have made that floor
+    impossible for every descriptor in the library. The fixed 0.75 fraction
+    itself is unchanged; only the row count it is fixed against was wrong.
+    See `docs/evaluation_amendment_2026-09-20.md`.
+    """
+    eligibility = config.eligibility
+    fraction = float(eligibility["min_paired_fraction_of_valid_outcomes"])
+    rounding = str(eligibility.get("paired_n_rounding", "ceil"))
+    if rounding != "ceil":
+        raise FrozenInputError(
+            f"unsupported paired_n_rounding {rounding!r}; only 'ceil' is "
+            "implemented"
+        )
+    return math.ceil(fraction * n_valid_eta100)
+
+
 # --- Eligibility, decided without outcome values ---------------------------
 
 
@@ -397,6 +425,10 @@ def run_evaluation(
             "If outcome extraction refused because the eta100 semantics are "
             "undetermined, that must be resolved first."
         )
+    # Resolved from outcome AVAILABILITY (n_valid), never from any outcome
+    # VALUE, and only after the outcome-finite mask above is fixed -- the
+    # SAME mask `run_primary_test` uses for every permutation below.
+    resolved_min_paired_n = resolve_min_paired_n(config, n_valid)
 
     values = matrix[eligibility.columns].to_numpy(dtype=float)
     primary = stat.run_primary_test(
@@ -404,7 +436,7 @@ def run_evaluation(
         descriptor_ids=eligibility.columns,
         y=y,
         campaigns=campaigns,
-        min_paired_n=int(config.eligibility["min_paired_n"]),
+        min_paired_n=resolved_min_paired_n,
         n_permutations=int(config.primary["permutation"]["n_permutations"]),
         seed=int(config.primary["permutation"]["seed"]),
     )
@@ -435,6 +467,7 @@ def run_evaluation(
         primary=primary,
         associations=associations,
         n_valid=n_valid,
+        resolved_min_paired_n=resolved_min_paired_n,
         matrix=matrix,
         y=y,
         campaigns=campaigns,
@@ -571,6 +604,7 @@ def _manifest(
     primary: stat.PrimaryResult,
     associations: pd.DataFrame,
     n_valid: int,
+    resolved_min_paired_n: int,
     matrix: pd.DataFrame,
     y: np.ndarray,
     campaigns: np.ndarray,
@@ -617,6 +651,28 @@ def _manifest(
         "n_experiments": int(len(matrix)),
         "n_valid_eta100": n_valid,
         "valid_eta100_by_campaign": by_campaign,
+        # AMENDED 2026-09-20, before any descriptor/outcome association was
+        # computed -- see docs/evaluation_amendment_2026-09-20.md. The floor
+        # is a fixed FRACTION of outcome AVAILABILITY, resolved here from
+        # n_valid_eta100; it never depends on any outcome's VALUE.
+        "paired_n_resolution": {
+            "min_paired_fraction_of_valid_outcomes": float(
+                config.eligibility["min_paired_fraction_of_valid_outcomes"]
+            ),
+            "paired_n_rounding": str(
+                config.eligibility.get("paired_n_rounding", "ceil")
+            ),
+            "n_valid_eta100": n_valid,
+            "resolved_min_paired_n": resolved_min_paired_n,
+            "amendment_note": (
+                "the 0.75 fraction was preregistered before any outcome was "
+                "read; n_valid_eta100 came only from the audited extractor's "
+                "own availability/QC counts, never from an outcome VALUE, "
+                "and this resolution happened before any descriptor/outcome "
+                "association was computed. See "
+                "docs/evaluation_amendment_2026-09-20.md."
+            ),
+        },
         "n_candidate_descriptors": int(len(eligibility.coverage)),
         "n_coverage_eligible": int(len(eligibility.columns)),
         "n_excluded_all_null": len(eligibility.excluded["all_null"]),
@@ -678,6 +734,15 @@ def _render_report(
         f"excluded constant:     {manifest['n_excluded_constant']}",
         f"excluded low coverage: {manifest['n_excluded_low_coverage']}",
         f"coverage-eligible:     {manifest['n_coverage_eligible']}",
+        "",
+        "### Paired-support floor (amended pre-association; see "
+        "docs/evaluation_amendment_2026-09-20.md)",
+        f"n_valid_eta100 (outcome AVAILABILITY only):  "
+        f"{manifest['paired_n_resolution']['n_valid_eta100']}",
+        f"min_paired_fraction_of_valid_outcomes:       "
+        f"{manifest['paired_n_resolution']['min_paired_fraction_of_valid_outcomes']}",
+        f"resolved min_paired_n (ceil):                "
+        f"{manifest['paired_n_resolution']['resolved_min_paired_n']}",
         f"primary-eligible (paired n floor): {manifest['n_primary_eligible']}",
         "",
         "## Primary confirmatory test",

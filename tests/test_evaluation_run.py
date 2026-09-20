@@ -125,7 +125,9 @@ def _config(tmp_path: Path, matrix_path: Path, registry_path: Path,
     }
     base["frozen_inputs"]["legacy_experiments_sha256"] = EXPERIMENT_TABLE_SHA256
     base["frozen_inputs"]["expected_outcome_schema_version"] = OUTCOME_SCHEMA_VERSION
-    base["eligibility"]["min_paired_n"] = int(0.75 * N)
+    # eligibility.min_paired_fraction_of_valid_outcomes / paired_n_rounding
+    # are inherited from the real config: the paired-n floor is resolved
+    # dynamically at evaluation time from N_valid_eta100, never hard-coded.
     base["primary"]["permutation"]["n_permutations"] = 200
     base["secondary"]["shortlist_top_n"] = 5
     base["secondary"]["bootstrap"]["n_replicates"] = 100
@@ -473,7 +475,15 @@ def test_the_cli_refuses_a_tampered_matrix(scenario, tmp_path):
 def test_the_shipped_config_freezes_the_preregistered_contract():
     config = load_evaluation_config(Path("configs/evaluation_v1.yaml"))
     assert config.eligibility["min_finite_coverage"] == 0.80
-    assert config.eligibility["min_paired_n"] == 139
+    assert config.eligibility["min_paired_fraction_of_valid_outcomes"] == 0.75
+    assert config.eligibility["paired_n_rounding"] == "ceil"
+    # The floor is resolved dynamically from outcome AVAILABILITY, never
+    # hard-coded; see docs/evaluation_amendment_2026-09-20.md. The first
+    # real extraction found N_valid_eta100=138, resolving to 104.
+    from presage.evaluation.report import resolve_min_paired_n
+
+    assert resolve_min_paired_n(config, 138) == 104
+    assert resolve_min_paired_n(config, 185) == 139  # the original literal
     assert config.primary["statistic"] == "max_absolute_spearman"
     assert config.primary["permutation"]["n_permutations"] == 10000
     assert config.primary["permutation"]["seed"] == 20260920
@@ -511,25 +521,26 @@ def test_the_shipped_config_freezes_the_preregistered_contract():
 
 def _matrix_with_ineligible_winner(tmp_path: Path) -> tuple[Path, pd.DataFrame, float]:
     """A matrix where the descriptor with the LARGEST |rho| is coverage-
-    eligible but fails the paired-n floor -- it must never be reported as
-    the primary winner, and it must never appear in the "Top descriptors"
-    report table.
+    eligible but fails the DYNAMICALLY RESOLVED paired-n floor -- it must
+    never be reported as the primary winner, and it must never appear in
+    the "Top descriptors" report table.
 
-    N=60, min_paired_n=45 (0.75*60). Only 10 experiments lack an outcome, so
-    the properly eligible descriptor's paired_n is 50 (comfortably >= 45).
-    The bogus descriptor is finite for exactly 48/60 = 0.80 experiments (so
-    it clears the COVERAGE floor) but overlaps only 38 of the 50 valid-outcome
-    experiments (so its paired_n is 38 < 45) -- and on exactly those 38 pairs
-    it tracks the outcome almost perfectly, giving it the largest |rho| in
-    the whole matrix despite being primary-ineligible.
+    N=60. 20 experiments lack an outcome, so N_valid_eta100=40 and the
+    floor resolves to ceil(0.75*40)=30 (see `resolve_min_paired_n`). The
+    properly eligible descriptor has full coverage, so its paired_n is 40
+    (comfortably >= 30). The bogus descriptor is finite for exactly
+    48/60 = 0.80 experiments (clears the COVERAGE floor) but overlaps only
+    28 of the 40 valid-outcome experiments (paired_n=28 < 30) -- and on
+    exactly those 28 pairs it tracks the outcome almost perfectly, giving it
+    the largest |rho| in the whole matrix despite being primary-ineligible.
     """
     rng = np.random.default_rng(17)
     y_full = 300.0 + 40.0 * rng.normal(size=N)
     y = y_full.copy()
     missing_outcome = np.zeros(N, dtype=bool)
-    missing_outcome[:10] = True  # 10 experiments with no outcome at all
+    missing_outcome[:20] = True  # 20 experiments with no outcome at all
     y[missing_outcome] = np.nan
-    valid_outcome = np.flatnonzero(~missing_outcome)  # 50 experiments
+    valid_outcome = np.flatnonzero(~missing_outcome)  # 40 experiments
 
     frame = pd.DataFrame(
         {
@@ -544,10 +555,10 @@ def _matrix_with_ineligible_winner(tmp_path: Path) -> tuple[Path, pd.DataFrame, 
     frame["recipe__deposition_time_s"] = rng.normal(size=N)
 
     # The ineligible descriptor: exactly 48/60 = 0.80 coverage (clears the
-    # coverage floor), but paired with y on only 38 < 45 experiments.
+    # coverage floor), but paired with y on only 28 < 30 experiments.
     bogus = np.full(N, np.nan)
-    bogus[missing_outcome] = rng.normal(size=int(missing_outcome.sum()))  # 10
-    overlap = valid_outcome[:38]
+    bogus[missing_outcome] = rng.normal(size=int(missing_outcome.sum()))  # 20
+    overlap = valid_outcome[:28]
     bogus[overlap] = y[overlap] + 1e-6 * rng.normal(size=overlap.size)
     assert np.isfinite(bogus).sum() == 48
     frame["atom__ineligible_but_huge__k_uniform"] = bogus
@@ -602,7 +613,10 @@ def test_the_ineligible_descriptor_really_does_have_the_largest_rho(
         result.associations["column_name"] == "atom__ineligible_but_huge__k_uniform"
     ].iloc[0]
     assert bogus["primary_eligible"] == False  # noqa: E712 - readability
-    assert bogus["paired_n"] < 139 * N / 185  # well below the floor
+    resolved = result.manifest["paired_n_resolution"]["resolved_min_paired_n"]
+    assert resolved == 30  # ceil(0.75 * 40), see the fixture's docstring
+    assert bogus["paired_n"] == 28
+    assert bogus["paired_n"] < resolved
     eligible = result.associations[result.associations["primary_eligible"]]
     assert bogus["abs_spearman_rho"] > eligible["abs_spearman_rho"].max()
 
