@@ -363,6 +363,45 @@ BLOCKED when its own prerequisite failed. `node_provenance.csv` marks every
 reused v2 node so a launcher can skip completed work and verify it against
 the v2 result tree at run time -- the planner itself never reads that tree.
 
+## 10b. Execution boundary -- NOT implemented in this phase
+
+**The static v3 plan is not yet executable by the existing generic
+production runner, and none of this changes that.** Stated explicitly so
+nobody infers execution support that does not exist:
+
+- **`presage campaign slurm-render`, `materialize-stage` and `run-bundle`
+  MUST NOT be used for a v3 plan.** They are the production_v1/v2 runner.
+  `presage.campaign.materialize` implements handlers for the v1/v2 recipe
+  kinds only (`disordered_root_slab`, `stepped_root_slab`,
+  `ordered_root_slab`, `segregation_variant`, `surface_vacancy`,
+  `oxygen_coverage`, `dry_volmer_pair`, `explicit_water_precursor`); it has
+  **no handler** for v3's new `materialization_recipe` kinds (`sqs_cell`,
+  `bulk_distortion`, `ordering_swap`, `ordering_double_swap`,
+  `vacancy_migration_pair`, `oxygen_conditioned_migration_pair`), and
+  `presage.campaign.nodes` has no v3-aware dispatch for the two new v3 node
+  kinds (`bulk_sqs_materialize`, `bulk_distort_materialize`). Pointing the
+  v1/v2 runner at a v3 plan would fail closed on the first v3-specific
+  recipe it met, at best -- and at worst would run production_v1/v2's
+  Stage-G semantics against v3 nodes that do not share them (see below).
+- **A forthcoming v3 execution/launcher layer must add, at minimum:**
+  materializers for every new recipe kind listed above; a v3-aware
+  descriptor extractor that reads `descriptor_contract_v3.json`'s
+  `matching_policy` (not the frozen v1/v2 `descriptor_contract.json`) and
+  the separate `presage.ordering.recipe_bridge` declarations; and
+  full-DAG dependency submission across every stage.
+- **Migration NEBs are MANDATORY v3 scientific work, not an optional
+  follow-up.** `presage.campaign.slurm._mandatory_submission_plan` covers
+  only Stages A-F and is explicitly "complete and self-contained... without
+  [Stage G]"; `_stage_g_submission_plan` labels the dry-Volmer NEB stage
+  "OPTIONAL, TERMINAL" and says a caller "may submit some, all, or none of
+  the jobs below." Both the 52 clean and the 12 oxygen-conditioned v3
+  migration NEBs are core v3 hypotheses (`presage.ordering.plan._Planner
+  .plan_migration` / `.plan_oxygen_conditioned_migration`), so a v3
+  launcher must submit Stage G as part of the ordinary dependency graph,
+  never behind an "optional, may be skipped" gate. Reusing the v1/v2
+  submission plan's mandatory/optional split for v3 would misrepresent
+  mandatory work as skippable.
+
 ## 11. Regenerating and auditing the plan
 
     uv run --frozen presage ordering build --config configs/ordering_landscape_v3.yaml \

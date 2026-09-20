@@ -6,18 +6,35 @@
 # receive HER probes, the environment subset, the migration grammar, the
 # hard caps and the thermal-accessibility proxy temperatures.
 #
-# MOTIVATION (documentation only; the planner never reads any outcome).
-# The frozen production_v2 evaluation found a strong label-blind descriptor
-# built from the bath-conditioned dispersion of OC25 segregation energies
-# multiplied by deposited charge. v3 interrogates the physical chain
+# MOTIVATION AND PROVENANCE (see `scientific_provenance:` below for the
+# machine-readable version this prose must never contradict).
+#
+# The original, broad ordering-landscape architecture -- the dense
+# composition/facet grid, the 8 swap classes, double-swap cooperativity, the
+# HER/Volmer probes, the environment arm (O, explicit water) and
+# atom-preserving vacancy migration -- was OUTCOME-BLIND: the frozen
+# production_v2 evaluation found a strong label-blind descriptor built from
+# the bath-conditioned dispersion of OC25 segregation energies multiplied by
+# deposited charge, and v3 was designed to interrogate the physical chain
 #
 #     surface chemical ordering -> thermal accessibility -> HER energetics
 #
-# on a dense composition grid, and separately asks whether HER-relevant
-# environments (adsorbed O, explicit water) change WHICH Ni/Mo surface
-# arrangements are energetically preferred. Nothing here was chosen by
-# looking at eta100, any experiment ranking, any descriptor association or
-# any post-hoc result; the anti-leakage block below is enforced in code.
+# without ever opening a CatBot outcome file.
+#
+# A LATER, TARGETED REVISION added the dense OMat metastability/distortion
+# arm, barrier-derived (directed) migration mobility, matched HER-state local
+# geometry, and environment-conditioned ordering-landscape statistics. That
+# emphasis -- WHICH additional arms and descriptors to predeclare -- WAS
+# informed by retrospective analysis of the historical CatBot outcomes. This
+# is hypothesis-GENERATING, not validating: it decided what new physics to
+# compute, never what value any computed quantity should take.
+#
+# The planner, the execution layer and descriptor construction remain
+# structurally unable to read any outcome, ranking, descriptor-association or
+# post-hoc file -- the anti-leakage block below enforces this in code, not
+# merely in prose. Fitting or selecting the resulting v3 descriptors against
+# those same historical outcomes would be EXPLORATORY ONLY; prospective LOOM
+# experiments are required before any v3 descriptor may be called validated.
 #
 # PROTOCOLS ARE INHERITED, NOT REDEFINED. Checkpoint, tasks, every fmax and
 # max_steps, the production-lattice policy, the NEB protocol, the resource

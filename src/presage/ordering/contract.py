@@ -124,6 +124,105 @@ def _oc25(
     )
 
 
+# --- Machine-readable environment/state MATCHING POLICY --------------------
+#
+# `_ENV_MATCHING`-style prose alone let a loophole through: a Volmer
+# `volmer_initial` and `volmer_final` share identical TOTAL stoichiometry (one
+# O, two H, just rearranged), so "environmental stoichiometry (identical
+# adsorbate counts)" alone does not stop an extractor from comparing an
+# ordered state's `volmer_final` against a parent's `volmer_initial`. Every
+# environment-conditioned comparison below therefore also registers an exact
+# per-axis policy in `MATCHING_POLICY`, keyed by descriptor name and written
+# into `v3_contract_payload()["matching_policy"]`, so a future extractor can
+# enforce it mechanically -- by comparing the plan's own recorded
+# `ordering_state_role`, `pair_index`, `packing_index` and `environment`
+# fields -- rather than merely inferring it from notes.
+MATCHING_POLICY: dict[str, dict[str, bool]] = {}
+
+
+def _matching_axes(
+    *,
+    ordering_state_control_relationship: bool = True,
+    environmental_stoichiometry: bool = True,
+    oxygen_coverage_realization: bool = False,
+    reaction_role: bool = False,
+    volmer_pair_index: bool = False,
+    water_packing_index: bool = False,
+) -> dict[str, bool]:
+    """The identity axes one environment-conditioned comparison requires.
+
+    `composition`, `cell` and `uma_task` are ALWAYS required and are not
+    parameters here: every descriptor built through `_env_matched` already
+    carries `requires_same_composition=True` / `requires_same_cell=True` /
+    a single `source_tasks` entry via `_oc25`, so the axis list below adds
+    only what `DescriptorDefinition` cannot itself express.
+    """
+    return {
+        "composition": True,
+        "cell": True,
+        "uma_task": True,
+        "ordering_state_control_relationship": ordering_state_control_relationship,
+        "environmental_stoichiometry": environmental_stoichiometry,
+        "oxygen_coverage_realization": oxygen_coverage_realization,
+        "reaction_role": reaction_role,
+        "volmer_pair_index": volmer_pair_index,
+        "water_packing_index": water_packing_index,
+    }
+
+
+_AXIS_LABELS: dict[str, str] = {
+    "composition": "composition",
+    "cell": "cell",
+    "uma_task": "UMA task",
+    "ordering_state_control_relationship": "ordering-state/control relationship",
+    "environmental_stoichiometry": "environmental stoichiometry",
+    "oxygen_coverage_realization": "oxygen coverage state/realization identity",
+    "reaction_role": "reaction role",
+    "volmer_pair_index": "Volmer pair/site realization index",
+    "water_packing_index": "water packing index",
+}
+
+
+def _matching_clause(axes: dict[str, bool]) -> str:
+    required = [_AXIS_LABELS[axis] for axis, needed in axes.items() if needed]
+    return (
+        "MATCHING POLICY (mechanically enforced by the future extractor via "
+        "`MATCHING_POLICY` / the contract payload's `matching_policy`, not "
+        "merely this prose): defined ONLY between states matched on {"
+        + ", ".join(required)
+        + "}. An unmatched pair -- including an ordered state's `volmer_final` "
+        "against a parent's `volmer_initial` at the same pair index -- is left "
+        "undefined, never approximated."
+    )
+
+
+def _env_matched(
+    name: str,
+    *,
+    family: str,
+    formula: str,
+    units: str,
+    kinds: list[str],
+    notes: str,
+    axes: dict[str, bool],
+    safety: str = "reference_safe",
+) -> DescriptorDefinition:
+    """An environment-conditioned `_oc25` descriptor with a registered,
+    mechanically enforceable matching policy."""
+    if name in MATCHING_POLICY:
+        raise ValueError(f"duplicate matching-policy registration: {name}")
+    MATCHING_POLICY[name] = axes
+    return _oc25(
+        name,
+        family=family,
+        formula=formula,
+        units=units,
+        kinds=kinds,
+        notes=f"{notes} {_matching_clause(axes)}",
+        safety=safety,
+    )
+
+
 ORDERING_ENERGY_DISTRIBUTION: tuple[DescriptorDefinition, ...] = tuple(
     _oc25(
         f"v3_ordering_dE_relaxed_{stat}_eV",
@@ -305,15 +404,23 @@ COOPERATIVITY: tuple[DescriptorDefinition, ...] = (
 )
 
 VOLMER_SHIFTS: tuple[DescriptorDefinition, ...] = (
-    _oc25(
+    _env_matched(
         "v3_dE_volmer_dry_eV",
         family="ordering_induced_dry_volmer_shift",
         formula="E_volmer_final - E_volmer_initial on one state",
         units="eV",
         kinds=_VOLMER_KINDS,
-        notes="Dry Volmer reaction energy proxy on one ordering state (or parent).",
+        notes=(
+            "Dry Volmer reaction energy proxy on one ordering state (or parent). "
+            "`reaction_role` differs BY DESIGN (final vs initial); the axis this "
+            "descriptor still enforces is that both roles come from the SAME "
+            "materialized reaction pair, never a different pair index."
+        ),
+        axes=_matching_axes(
+            ordering_state_control_relationship=False, volmer_pair_index=True
+        ),
     ),
-    _oc25(
+    _env_matched(
         "v3_ddE_volmer_ordering_eV",
         family="ordering_induced_dry_volmer_shift",
         formula="dE_volmer(ordered state) - dE_volmer(matched parent control)",
@@ -321,37 +428,42 @@ VOLMER_SHIFTS: tuple[DescriptorDefinition, ...] = (
         kinds=_VOLMER_KINDS,
         notes=(
             "Shift of the dry Volmer reaction energy caused by one preselected "
-            "ordering change, against the recorded matched parent control."
+            "ordering change, against the recorded matched parent control, at "
+            "the SAME Volmer pair index on both sides."
         ),
+        axes=_matching_axes(volmer_pair_index=True),
     ),
 )
 
 ENVIRONMENT_SHIFTS: tuple[DescriptorDefinition, ...] = (
-    _oc25(
+    _env_matched(
         "v3_dE_seg_clean_eV",
         family="environment_conditioned_ordering_shift",
         formula="E_state_clean - E_parent_clean",
         units="eV",
         kinds=_RELAXED_KINDS,
         notes="Clean-surface ordering energy of an environment-subset state.",
+        axes=_matching_axes(),
     ),
-    _oc25(
+    _env_matched(
         "v3_dE_seg_O_covered_eV",
         family="environment_conditioned_ordering_shift",
         formula="E_state_O(theta) - E_parent_O(theta), same oxygen state",
         units="eV",
         kinds=["interface_relax"],
         notes="Same-environment ordering energy under identical O coverage.",
+        axes=_matching_axes(oxygen_coverage_realization=True),
     ),
-    _oc25(
+    _env_matched(
         "v3_ddE_seg_O_eV",
         family="environment_conditioned_ordering_shift",
         formula="dE_seg(O-covered) - dE_seg(clean)",
         units="eV",
         kinds=["surface_root_relax", "surface_derived_relax", "interface_relax"],
         notes="Whether adsorbed oxygen changes the relative Ni/Mo ordering preference.",
+        axes=_matching_axes(oxygen_coverage_realization=True),
     ),
-    _oc25(
+    _env_matched(
         "v3_dE_seg_water_eV",
         family="environment_conditioned_ordering_shift",
         formula="E_state_solvated_clean(pack) - E_parent_solvated_clean(pack)",
@@ -361,16 +473,18 @@ ENVIRONMENT_SHIFTS: tuple[DescriptorDefinition, ...] = (
             "Ordering energy under one explicit-water PRECURSOR packing. Not an "
             "equilibrated electrolyte free energy; compared per packing index."
         ),
+        axes=_matching_axes(water_packing_index=True),
     ),
-    _oc25(
+    _env_matched(
         "v3_ddE_seg_water_eV",
         family="environment_conditioned_ordering_shift",
         formula="dE_seg(solvated_clean, pack) - dE_seg(clean)",
         units="eV",
         kinds=["surface_root_relax", "surface_derived_relax", "interface_relax"],
         notes="Water-precursor-conditioned ordering shift, per packing.",
+        axes=_matching_axes(water_packing_index=True),
     ),
-    _oc25(
+    _env_matched(
         "v3_ddE_volmer_solvated_minus_dry_eV",
         family="solvated_vs_dry_volmer_shift",
         formula="dE_volmer(solvated, pack, pair) - dE_volmer(dry, pair), same state",
@@ -380,6 +494,11 @@ ENVIRONMENT_SHIFTS: tuple[DescriptorDefinition, ...] = (
             "Safe only because both endpoints of each pair share their "
             "spectator water and the dry pair shares its substrate: the "
             "reactive triad has identical stoichiometry on both sides."
+        ),
+        axes=_matching_axes(
+            ordering_state_control_relationship=False,
+            water_packing_index=True,
+            volmer_pair_index=True,
         ),
     ),
 )
@@ -536,178 +655,182 @@ OMAT_METASTABILITY: tuple[DescriptorDefinition, ...] = (
 )
 
 
-# --- 2. Barrier-derived mobility -------------------------------------------
+# --- 2. Barrier-derived mobility (DIRECTION-EXPLICIT) -----------------------
+#
+# v3's migration NEBs compute a forward and a reverse barrier for every
+# event (`MIGRATION_BARRIERS` above: E_forward^double-dagger = max(E_path) -
+# E_initial, E_reverse^double-dagger = max(E_path) - E_final). "E_barrier"
+# alone is therefore ambiguous, and mobility is declared PER DIRECTION,
+# never on an unqualified barrier. Every aggregate below states exactly
+# which directed set it aggregates over.
+
+_MOBILITY_DIRECTIONS: tuple[str, ...] = ("forward", "reverse")
+
+
+def _mobility_proxy(direction: str) -> DescriptorDefinition:
+    return DescriptorDefinition(
+        name=f"v3_migration_mobility_{direction}_proxy_M_T",
+        stage="G",
+        formula=f"M_{direction}(T) = exp(-E_{direction}^double-dagger / (k_B T))",
+        units="dimensionless",
+        safety_class="task_consistent_proxy",
+        source_tasks=["oc25"],
+        source_node_kinds=_NEB_KINDS,
+        reference_class="same_composition_same_cell_same_task",
+        requires_same_composition=True,
+        requires_same_cell=True,
+        notes=(
+            f"[barrier_derived_mobility] Dimensionless mobility / rate PROXY built "
+            f"from the CALCULATED v3 {direction.upper()} vacancy-migration barrier "
+            f"(v3_vacancy_migration_{direction}_barrier_eV) -- never a fixed "
+            "hypothesis Arrhenius barrier and never the OTHER direction's barrier. "
+            "NO fitted prefactor, no attempt frequency, no entropy: this is "
+            "exp(-E/kT) and nothing more, and it is not a complete kinetic rate."
+        ),
+    )
+
+
+def _mobility_aggregate(
+    direction: str, *, name_suffix: str, formula: str, units: str, notes: str
+) -> DescriptorDefinition:
+    """`name_suffix` carries its own trailing token (`_T` for a
+    temperature-dependent mobility aggregate, `_eV` for a raw barrier that
+    does not depend on T) so a non-thermal quantity is never named as if it
+    were one."""
+    return DescriptorDefinition(
+        name=f"v3_migration_mobility_{direction}_{name_suffix}",
+        stage="G",
+        formula=formula,
+        units=units,
+        safety_class="task_consistent_proxy" if "eV" not in units else "reference_safe",
+        source_tasks=["oc25"],
+        source_node_kinds=_NEB_KINDS,
+        reference_class="same_composition_same_cell_same_task",
+        requires_same_composition=True,
+        requires_same_cell=True,
+        notes=f"[barrier_derived_mobility] {notes}",
+    )
+
 
 MOBILITY: tuple[DescriptorDefinition, ...] = (
-    DescriptorDefinition(
-        name="v3_migration_mobility_proxy_M_T",
-        stage="G",
-        formula="M(T) = exp(-E_barrier / (k_B T))",
-        units="dimensionless",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Dimensionless mobility / rate PROXY built "
-            "from a CALCULATED v3 vacancy-migration barrier -- never from a fixed "
-            "hypothesis Arrhenius barrier. NO fitted prefactor, no attempt "
-            "frequency, no entropy: this is exp(-E/kT) and nothing more, and it "
-            "is not a complete kinetic rate."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_migration_mobility_median_T",
-        stage="G",
-        formula="median over matched migration events of M(T)",
-        units="dimensionless",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Robust aggregate over one matched group. "
-            "Groups are the planned migration axes only -- facet, migrating "
-            "species, surface vs subsurface mechanism, composition -- and never a "
-            "Cartesian product with recipe scalars."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_migration_mobility_min_T",
-        stage="G",
-        formula="min over matched migration events of M(T)",
-        units="dimensionless",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] The slowest sampled event of a group: the "
-            "rate-limiting hop under this sample, not under the full path space."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_migration_mobility_spread_T",
-        stage="G",
-        formula="log10(max M(T)) - log10(min M(T)) over matched events",
-        units="decades",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes="[barrier_derived_mobility] Spread of the sampled mobility proxies.",
-    ),
-    DescriptorDefinition(
-        name="v3_migration_rate_limiting_barrier_eV",
-        stage="G",
-        formula="max over matched migration events of E_barrier",
-        units="eV",
-        safety_class="reference_safe",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] The largest sampled barrier of a group, "
-            "reported in eV alongside its mobility proxy so the raw physics stays "
-            "visible."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_burial_to_mobility_j_over_M_T",
-        stage="G",
-        formula="j / M(T), j = deposition current density",
-        units="mA/cm^2 (dimensionless denominator)",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Burial-to-mobility proxy: arrival/burial "
-            "rate against a BARRIER-DERIVED mobility, replacing the historical "
-            "fixed-Ea Arrhenius factor with a calculated one. The recipe scalar "
-            "carries no UMA task, so no cross-task arithmetic occurs."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_mobility_opportunity_t_times_M_T",
-        stage="G",
-        formula="t_deposition * M(T)",
-        units="s (dimensionless factor)",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Mobility opportunity accumulated over the "
-            "deposition time. Not a diffusion length: no prefactor and no hop "
-            "distance are asserted."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_charge_dose_coupled_mobility_Q_times_M_T",
-        stage="G",
-        formula="|Q| * M(T), Q = integrated deposition charge",
-        units="C (dimensionless factor)",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Charge/dose-coupled mobility, the "
-            "barrier-derived counterpart of the existing charge-scaled recipe "
-            "grammar. Declared once, not crossed with every recipe scalar."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_oxygen_conditioned_barrier_shift_eV",
-        stage="G",
-        formula="E_barrier(O-covered) - E_barrier(clean), matched event",
-        units="eV",
-        safety_class="reference_safe",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Defined ONLY between an O-covered NEB and "
-            "the clean NEB it names as its counterpart: same parent, same vacancy "
-            "atom, same migrating atom, same mechanism. Never between unmatched "
-            "events and never against an explicit-water path."
-        ),
-    ),
-    DescriptorDefinition(
-        name="v3_oxygen_conditioned_mobility_ratio_T",
-        stage="G",
-        formula="M_O(T) / M_clean(T) = exp(-(E_O - E_clean)/(k_B T))",
-        units="dimensionless",
-        safety_class="task_consistent_proxy",
-        source_tasks=["oc25"],
-        source_node_kinds=_NEB_KINDS,
-        reference_class="same_composition_same_cell_same_task",
-        requires_same_composition=True,
-        requires_same_cell=True,
-        notes=(
-            "[barrier_derived_mobility] Whether adsorbed oxygen speeds up or slows "
-            "down the SAME atomic migration event."
-        ),
-    ),
+    tuple(_mobility_proxy(direction) for direction in _MOBILITY_DIRECTIONS)
+    + tuple(
+        _mobility_aggregate(
+            direction,
+            name_suffix="median_T",
+            formula=(
+                f"median over matched {direction}-direction migration events "
+                f"of M_{direction}(T)"
+            ),
+            units="dimensionless",
+            notes=(
+                f"Robust aggregate over the {direction.upper()}-direction barriers of "
+                "one matched group. Groups are the planned migration axes only -- "
+                "facet, migrating species, surface vs subsurface mechanism, "
+                "composition -- and never a Cartesian product with recipe scalars."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
+    + tuple(
+        _mobility_aggregate(
+            direction,
+            name_suffix="min_T",
+            formula=(
+                f"min over matched {direction}-direction migration events of "
+                f"M_{direction}(T)"
+            ),
+            units="dimensionless",
+            notes=(
+                f"The slowest sampled {direction.upper()}-direction event of a "
+                "group: the rate-limiting hop under this sample, not under the "
+                "full path space."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
+    + tuple(
+        _mobility_aggregate(
+            direction,
+            name_suffix="spread_T",
+            formula=(
+                f"log10(max M_{direction}(T)) - log10(min M_{direction}(T)) over "
+                f"matched {direction}-direction events"
+            ),
+            units="decades",
+            notes=(
+                f"Spread of the sampled {direction.upper()}-direction mobility proxies."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
+    + tuple(
+        _mobility_aggregate(
+            direction,
+            name_suffix="rate_limiting_barrier_eV",
+            formula=(
+                f"max over matched {direction}-direction migration events of "
+                f"E_{direction}^double-dagger"
+            ),
+            units="eV",
+            notes=(
+                f"The largest sampled {direction.upper()}-direction barrier of a "
+                "group, reported in eV alongside its mobility proxy so the raw "
+                "physics stays visible."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
+    + tuple(
+        DescriptorDefinition(
+            name=f"v3_oxygen_conditioned_barrier_shift_{direction}_eV",
+            stage="G",
+            formula=(
+                f"E_{direction}^double-dagger(O-covered) - "
+                f"E_{direction}^double-dagger(clean), matched event, SAME direction"
+            ),
+            units="eV",
+            safety_class="reference_safe",
+            source_tasks=["oc25"],
+            source_node_kinds=_NEB_KINDS,
+            reference_class="same_composition_same_cell_same_task",
+            requires_same_composition=True,
+            requires_same_cell=True,
+            notes=(
+                f"[barrier_derived_mobility] Defined ONLY between an O-covered NEB "
+                f"and the clean NEB it names as its counterpart, comparing the "
+                f"{direction.upper()} barrier on BOTH sides: same parent, same "
+                "vacancy atom, same migrating atom, same mechanism, same direction. "
+                "Never between unmatched events, never across directions, and "
+                "never against an explicit-water path."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
+    + tuple(
+        DescriptorDefinition(
+            name=f"v3_oxygen_conditioned_mobility_ratio_{direction}_T",
+            stage="G",
+            formula=(
+                f"M_{direction}^O(T) / M_{direction}^clean(T) = "
+                f"exp(-(E_{direction}^O - E_{direction}^clean)/(k_B T))"
+            ),
+            units="dimensionless",
+            safety_class="task_consistent_proxy",
+            source_tasks=["oc25"],
+            source_node_kinds=_NEB_KINDS,
+            reference_class="same_composition_same_cell_same_task",
+            requires_same_composition=True,
+            requires_same_cell=True,
+            notes=(
+                f"[barrier_derived_mobility] Whether adsorbed oxygen speeds up or "
+                f"slows down the SAME atomic migration event, in the "
+                f"{direction.upper()} direction only. Never mixes forward and "
+                "reverse."
+            ),
+        )
+        for direction in _MOBILITY_DIRECTIONS
+    )
 )
 
 
@@ -814,6 +937,33 @@ _HER_GEOMETRY_SPEC: tuple[tuple[str, str, str, str], ...] = (
     ),
 )
 
+
+def _geometry_matched(
+    name: str,
+    *,
+    family: str,
+    formula: str,
+    units: str,
+    kinds: list[str],
+    notes: str,
+    axes: dict[str, bool],
+) -> DescriptorDefinition:
+    """A `_geometry` descriptor with a registered matching policy -- same
+    mechanism as `_env_matched`, for the no-energy geometry deltas that are
+    exactly as exposed to initial/final or pair-0/pair-1 cross-comparison."""
+    if name in MATCHING_POLICY:
+        raise ValueError(f"duplicate matching-policy registration: {name}")
+    MATCHING_POLICY[name] = axes
+    return _geometry(
+        name,
+        family=family,
+        formula=formula,
+        units=units,
+        kinds=kinds,
+        notes=f"{notes} {_matching_clause(axes)}",
+    )
+
+
 HER_GEOMETRY: tuple[DescriptorDefinition, ...] = tuple(
     _geometry(
         name,
@@ -829,7 +979,7 @@ HER_GEOMETRY: tuple[DescriptorDefinition, ...] = tuple(
     )
     for name, formula, units, notes in _HER_GEOMETRY_SPEC
 ) + (
-    _geometry(
+    _geometry_matched(
         "v3_her_geometry_final_minus_initial_delta",
         family="her_state_local_geometry",
         formula="g(volmer_final) - g(volmer_initial), same reaction pair",
@@ -837,13 +987,18 @@ HER_GEOMETRY: tuple[DescriptorDefinition, ...] = tuple(
         kinds=_HER_KINDS,
         notes=(
             "Applied to the H/O nearest-Ni, nearest-Mo, nearest-metal, height and "
-            "O-H quantities above. Defined ONLY within one reaction pair, which "
-            "shares its parent, cell, substrate ordering and (when solvated) its "
-            "spectator water and packing index -- so the two endpoints have "
-            "identical stoichiometry by construction."
+            "O-H quantities above. `reaction_role` differs BY DESIGN (final vs "
+            "initial); shares its parent, cell, substrate ordering and (when "
+            "solvated) its spectator water and packing index -- so the two "
+            "endpoints have identical stoichiometry by construction."
+        ),
+        axes=_matching_axes(
+            ordering_state_control_relationship=False,
+            volmer_pair_index=True,
+            water_packing_index=True,
         ),
     ),
-    _geometry(
+    _geometry_matched(
         "v3_her_geometry_ordered_minus_parent_delta",
         family="her_state_local_geometry",
         formula=(
@@ -852,9 +1007,13 @@ HER_GEOMETRY: tuple[DescriptorDefinition, ...] = tuple(
         units="A (per underlying quantity)",
         kinds=_SURFACE_GEOMETRY_KINDS,
         notes=(
-            "Applied to the same geometry set. Defined ONLY against the parent "
-            "control the plan already records for that ordering state, at the same "
-            "endpoint role, the same pair index and the same environment."
+            "Applied to the same geometry set. An ordered state's `volmer_final` "
+            "may only be compared to the matched parent's `volmer_final` at the "
+            "SAME pair index -- never the parent's `volmer_initial`, and never a "
+            "different pair index or packing."
+        ),
+        axes=_matching_axes(
+            reaction_role=True, volmer_pair_index=True, water_packing_index=True
         ),
     ),
 )
@@ -862,82 +1021,90 @@ HER_GEOMETRY: tuple[DescriptorDefinition, ...] = tuple(
 
 # --- 4. Environment-conditioned ordering landscape -------------------------
 
-_ENV_MATCHING = (
-    "Defined ONLY between states matched in composition, cell, UMA task, "
-    "environmental stoichiometry (identical adsorbate counts) and -- for "
-    "solvated states -- identical water packing index. An unmatched pair is "
-    "left undefined, never approximated."
+# `_env_matched` registers each descriptor's exact matching axes into
+# `MATCHING_POLICY`. Oxygen- and water-conditioned environments both apply
+# to this family (an "environment" ranges over clean, O-covered and
+# explicit-water states), so both realization axes are marked applicable;
+# a future extractor checks whichever one the environment in question
+# actually is via the plan's own recorded `environment` field.
+_LANDSCAPE_ENV_AXES = _matching_axes(
+    oxygen_coverage_realization=True, water_packing_index=True
 )
 
 ENVIRONMENT_ORDERING_LANDSCAPE: tuple[DescriptorDefinition, ...] = (
-    _oc25(
+    _env_matched(
         "v3_dE_order_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="E_ordered^env - E_parent^env",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
-        notes="Ordering energy INSIDE one environment. " + _ENV_MATCHING,
+        notes="Ordering energy INSIDE one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ddE_order_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="dE_order^env - dE_order^clean",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
-        notes=(
-            "Whether H/O/OH/H2O changes WHICH Ni/Mo arrangement is preferred. "
-            + _ENV_MATCHING
-        ),
+        notes="Whether H/O/OH/H2O changes WHICH Ni/Mo arrangement is preferred.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_dispersion_std_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="std over matched ordering states of dE_order^env",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Spread of the ordering landscape under one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_dispersion_mad_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="median(|dE_order^env - median(dE_order^env)|)",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Robust dispersion of the ordering landscape under one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_dispersion_iqr_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="q75(dE_order^env) - q25(dE_order^env)",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Interquartile dispersion under one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_range_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="max(dE_order^env) - min(dE_order^env)",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Full range under one environment; the extrema are reported too.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_min_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="min over matched ordering states of dE_order^env",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Most favourable sampled reordering under one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_max_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="max over matched ordering states of dE_order^env",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Least favourable sampled reordering under one environment.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_dispersion_shift_env_eV",
         family="environment_conditioned_ordering_landscape",
         formula="dispersion(env) - dispersion(clean), same dispersion measure",
@@ -945,10 +1112,11 @@ ENVIRONMENT_ORDERING_LANDSCAPE: tuple[DescriptorDefinition, ...] = (
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes=(
             "Change in std / MAD / IQR / range relative to clean, over the SAME "
-            "set of matched ordering states. " + _ENV_MATCHING
+            "set of matched ordering states."
         ),
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_preference_reversal_count_env",
         family="environment_conditioned_ordering_landscape",
         formula="#{states : sign(dE_order^env) != sign(dE_order^clean)}",
@@ -956,18 +1124,20 @@ ENVIRONMENT_ORDERING_LANDSCAPE: tuple[DescriptorDefinition, ...] = (
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes=(
             "How many sampled ordering states flip from favourable to "
-            "unfavourable (or back) when the environment is applied. " + _ENV_MATCHING
+            "unfavourable (or back) when the environment is applied."
         ),
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_ordering_preference_reversal_fraction_env",
         family="environment_conditioned_ordering_landscape",
         formula="reversal count / number of matched states",
         units="dimensionless",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Fraction counterpart of the reversal count.",
+        axes=_LANDSCAPE_ENV_AXES,
     ),
-    _oc25(
+    _env_matched(
         "v3_sampled_N_eff_env_T",
         family="environment_conditioned_ordering_landscape",
         formula="exp(-sum_i p_i^env(T) log p_i^env(T)), p over states IN that env",
@@ -978,15 +1148,122 @@ ENVIRONMENT_ORDERING_LANDSCAPE: tuple[DescriptorDefinition, ...] = (
             "environment, never pooled across environments. A sampled proxy, not "
             "an equilibrium probability."
         ),
+        axes=_LANDSCAPE_ENV_AXES,
         safety="task_consistent_proxy",
     ),
-    _oc25(
+    _env_matched(
         "v3_sampled_ordering_expectation_env_T_eV",
         family="environment_conditioned_ordering_landscape",
         formula="sum_i p_i^env(T) * (E_i^env - E_min^env)",
         units="eV",
         kinds=_RELAXED_KINDS + ["interface_relax"],
         notes="Per-environment thermally weighted ordering-energy expectation.",
+        axes=_LANDSCAPE_ENV_AXES,
+        safety="task_consistent_proxy",
+    ),
+)
+
+
+# --- 5. Area-normalized ordering landscape ----------------------------------
+#
+# The historical AST-degradation analysis implicated the SPREAD of
+# `oc25_elemental_reference_excess_eV_per_A2` (`(E_slab - n_Ni*e_Ni_oc25_ref
+# - n_Mo*e_Mo_oc25_ref) / (2*A)`, `presage.campaign.descriptors`). For two
+# states at the SAME composition and the SAME cell -- exactly what every
+# swap in this campaign is -- the two elemental-reference terms are
+# IDENTICAL on both sides of an ordered-minus-parent difference, so they
+# cancel exactly:
+#
+#     dE_order_per_area = (E_ordered - E_parent) / (2*A)
+#                        = [(E_ordered - n_Ni*e_Ni - n_Mo*e_Mo)
+#                           - (E_parent - n_Ni*e_Ni - n_Mo*e_Mo)] / (2*A)
+#
+# is mathematically the SAME quantity as differencing the historical
+# reference-excess metric between the two states. This is therefore the
+# REFERENCE-CANCELLED, AREA-NORMALIZED ANALOGUE of that historical
+# dispersion signal -- NOT a new absolute surface energy, and NOT itself an
+# elemental-reference excess (no e_Ni_oc25_ref / e_Mo_oc25_ref term is ever
+# read or introduced here). `A` is the in-plane cell area
+# (`presage.ensemble.surface.layers.surface_area_A2`); a swap changes no
+# position and no cell, so A_ordered == A_parent exactly and "/(2A)" needs
+# only one value.
+#
+# For an adsorbate/water state this is safe ONLY between states of IDENTICAL
+# environmental stoichiometry (an ordered state vs its OWN matched parent
+# control under the SAME environment) -- never an absolute O/H/H2O surface
+# energy, which would need an adsorbate reference this campaign does not
+# have and does not invent.
+AREA_NORMALIZED_ORDERING_LANDSCAPE: tuple[DescriptorDefinition, ...] = (
+    _oc25(
+        "v3_dE_order_per_area_eV_per_A2",
+        family="area_normalized_ordering_landscape",
+        formula="(E_ordered - E_parent) / (2 * A), clean surface",
+        units="eV/A^2",
+        kinds=_RELAXED_KINDS,
+        notes=(
+            "Reference-cancelled, area-normalized analogue of the historical "
+            "oc25_elemental_reference_excess_eV_per_A2 dispersion signal, for one "
+            "clean ordering state against its matched parent. Not an absolute "
+            "surface energy: no elemental reference term is read."
+        ),
+        safety="task_consistent_proxy",
+    ),
+    _oc25(
+        "v3_ordering_landscape_area_normalized_std_eV_per_A2",
+        family="area_normalized_ordering_landscape",
+        formula=(
+            "std over one parent's sampled CLEAN ordering states of dE_order_per_area"
+        ),
+        units="eV/A^2",
+        kinds=_RELAXED_KINDS,
+        notes=(
+            "Spread of the area-normalized clean ordering landscape -- the "
+            "compact readout preserving the historical AST-implicated dispersion "
+            "signal in reference-cancelled form."
+        ),
+        safety="task_consistent_proxy",
+    ),
+    _oc25(
+        "v3_ordering_landscape_area_normalized_range_eV_per_A2",
+        family="area_normalized_ordering_landscape",
+        formula=(
+            "max - min over one parent's sampled CLEAN ordering states of "
+            "dE_order_per_area"
+        ),
+        units="eV/A^2",
+        kinds=_RELAXED_KINDS,
+        notes="Range counterpart of the area-normalized dispersion.",
+        safety="task_consistent_proxy",
+    ),
+    _env_matched(
+        "v3_dE_order_per_area_env_eV_per_A2",
+        family="area_normalized_ordering_landscape",
+        formula=(
+            "(E_ordered^env - E_parent^env) / (2 * A), SAME environmental stoichiometry"
+        ),
+        units="eV/A^2",
+        kinds=_RELAXED_KINDS + ["interface_relax"],
+        notes=(
+            "Environment-matched counterpart of v3_dE_order_per_area_eV_per_A2. "
+            "Uses ONLY same-stoichiometry matched ordering differences, so every "
+            "unknown adsorbate reference term cancels exactly as the elemental "
+            "references do on the clean surface; never an absolute O/H/H2O "
+            "surface energy."
+        ),
+        axes=_LANDSCAPE_ENV_AXES,
+        safety="task_consistent_proxy",
+    ),
+    _env_matched(
+        "v3_ordering_landscape_area_normalized_dispersion_shift_env_eV_per_A2",
+        family="area_normalized_ordering_landscape",
+        formula="std_env(dE_order_per_area) - std_clean(dE_order_per_area)",
+        units="eV/A^2",
+        kinds=_RELAXED_KINDS + ["interface_relax"],
+        notes=(
+            "Change in the area-normalized dispersion relative to clean, over "
+            "the SAME set of matched ordering states."
+        ),
+        axes=_LANDSCAPE_ENV_AXES,
         safety="task_consistent_proxy",
     ),
 )
@@ -1045,6 +1322,7 @@ def v3_descriptors() -> tuple[DescriptorDefinition, ...]:
         *MOBILITY,
         *HER_GEOMETRY,
         *ENVIRONMENT_ORDERING_LANDSCAPE,
+        *AREA_NORMALIZED_ORDERING_LANDSCAPE,
         *UNDEFINED,
     )
 
@@ -1065,11 +1343,20 @@ DESCRIPTOR_FAMILIES: tuple[str, ...] = (
     "barrier_derived_mobility",
     "her_state_local_geometry",
     "environment_conditioned_ordering_landscape",
+    "area_normalized_ordering_landscape",
 )
 
 
 def validate_v3_contract() -> list[str]:
-    return validate_descriptor_contract(v3_descriptors())
+    problems = validate_descriptor_contract(v3_descriptors())
+    known = {d.name for d in v3_descriptors()}
+    for name in MATCHING_POLICY:
+        if name not in known:
+            problems.append(
+                f"MATCHING_POLICY registers {name!r}, which is not a declared "
+                "v3 descriptor"
+            )
+    return problems
 
 
 def v3_contract_payload(temperatures_K: list[float]) -> dict[str, Any]:
@@ -1084,11 +1371,20 @@ def v3_contract_payload(temperatures_K: list[float]) -> dict[str, Any]:
             "same_composition_only": True,
             "equilibrium_probability_claimed": False,
         },
+        # Machine-readable per-descriptor identity-matching requirements for
+        # environment-conditioned comparisons (see `MATCHING_POLICY`'s
+        # docstring): every key names a real descriptor above, and every
+        # value lists exactly which axes a future extractor must check
+        # before forming that difference.
+        "matching_policy": {name: dict(axes) for name, axes in MATCHING_POLICY.items()},
         "policy": (
             "Every energy difference is a same-task, same-composition, same-cell "
             "OC25 difference. No OMat energy is ever differenced against an OC25 "
             "energy. No descriptor here is evaluated against any HER outcome by "
-            "this package."
+            "this package. Recipe-bridge descriptors (coupling j/t/Q to a v3 "
+            "mobility basis) are declared separately in "
+            "`presage.ordering.recipe_bridge` and are never assigned to a v3 "
+            "workflow node."
         ),
         "descriptors": [d.model_dump(mode="json") for d in v3_descriptors()],
     }

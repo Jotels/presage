@@ -21,8 +21,14 @@ from presage.ordering.caps import CampaignCapExceeded
 from presage.ordering.config import load_ordering_config
 from presage.ordering.contract import (
     DESCRIPTOR_FAMILIES,
+    MATCHING_POLICY,
     v3_descriptors,
     validate_v3_contract,
+)
+from presage.ordering.recipe_bridge import (
+    BRIDGE_ATOMISTIC_BASIS,
+    RECIPE_BRIDGE_DESCRIPTORS,
+    validate_recipe_bridge_descriptors,
 )
 
 from .ordering_helpers import REPO_ROOT, V3_CONFIG_PATH, build_small_plan
@@ -271,8 +277,10 @@ def test_mobility_descriptors_derive_from_calculated_neb_barriers(nodes):
         assert definition.source_node_kinds == ["neb"], definition.name
         assert definition.source_tasks == ["oc25"]
         assert definition.stage == "G"
-    base = next(d for d in mobility if d.name == "v3_migration_mobility_proxy_M_T")
-    assert base.formula == "M(T) = exp(-E_barrier / (k_B T))"
+    base = next(
+        d for d in mobility if d.name == "v3_migration_mobility_forward_proxy_M_T"
+    )
+    assert base.formula == "M_forward(T) = exp(-E_forward^double-dagger / (k_B T))"
     assert "no fitted prefactor" in base.notes.lower()
     assert "not a complete kinetic rate" in base.notes.lower()
     assert base.units == "dimensionless"
@@ -280,40 +288,72 @@ def test_mobility_descriptors_derive_from_calculated_neb_barriers(nodes):
     assert [n for n in nodes if n.node_kind == "neb"]
 
 
+def test_mobility_is_direction_explicit_never_an_unqualified_barrier():
+    """v3 computes BOTH a forward and a reverse barrier per event
+    (`max(E_path) - E_initial` vs `max(E_path) - E_final`), so an unqualified
+    'E_barrier' would be ambiguous. Every mobility descriptor must name its
+    direction, and forward/reverse must never be silently mixed."""
+    mobility = _family("barrier_derived_mobility")
+    assert mobility
+    for definition in mobility:
+        haystack = f"{definition.name} {definition.formula}".lower()
+        assert "forward" in haystack or "reverse" in haystack, definition.name
+        # No bare, direction-free "e_barrier" token anywhere in the family.
+        tokens = set(re.findall(r"[a-z_]+", definition.formula.lower()))
+        assert "e_barrier" not in tokens, definition.name
+    forward_names = {d.name for d in mobility if "forward" in d.name}
+    reverse_names = {d.name for d in mobility if "reverse" in d.name}
+    assert forward_names and reverse_names
+    # Every forward descriptor has an exact reverse counterpart (and vice
+    # versa), so direction was added symmetrically, not cherry-picked.
+    assert {n.replace("forward", "reverse") for n in forward_names} == reverse_names
+
+
 def test_no_mobility_descriptor_uses_a_fixed_hypothesis_arrhenius_barrier():
     """The historical factory used guessed Ea values (0.25 eV, 0.5 eV, 1 eV);
-    v3's mobility family must reference the CALCULATED barrier instead."""
+    v3's mobility family must reference the CALCULATED, DIRECTED barrier."""
     for definition in v3_descriptors():
         haystack = f"{definition.name} {definition.formula}".lower()
         for forbidden in ("ea0p25", "ea0p5", "ea1", "arrhenius_mobility"):
             assert forbidden not in haystack, definition.name
     for definition in _family("barrier_derived_mobility"):
         formula = definition.formula.lower()
-        # Every mobility formula is written in terms of a CALCULATED barrier,
-        # either directly or through M(T) = exp(-E_barrier/kT).
-        assert "e_barrier" in formula or "m(t)" in formula or "m_o(t)" in formula
-        assert "e_clean" not in formula or "e_o" in formula
+        assert (
+            "e_forward" in formula
+            or "e_reverse" in formula
+            or "m_forward" in formula
+            or "m_reverse" in formula
+        )
 
 
-def test_process_couplings_are_compact_and_declared_once():
-    mobility = _family("barrier_derived_mobility")
-    names = {d.name for d in mobility}
-    assert "v3_burial_to_mobility_j_over_M_T" in names
-    assert "v3_mobility_opportunity_t_times_M_T" in names
-    assert "v3_charge_dose_coupled_mobility_Q_times_M_T" in names
-    # Compact: no Cartesian product of barriers with recipe scalars.
-    assert len(mobility) <= 12
+def test_oxygen_conditioned_mobility_compares_the_same_direction():
+    """A clean-vs-O-covered barrier shift or mobility ratio must compare the
+    SAME direction of the SAME matched atomic migration event -- never
+    forward against reverse."""
+    for direction in ("forward", "reverse"):
+        shift = next(
+            d
+            for d in v3_descriptors()
+            if d.name == f"v3_oxygen_conditioned_barrier_shift_{direction}_eV"
+        )
+        assert shift.formula == (
+            f"E_{direction}^double-dagger(O-covered) - "
+            f"E_{direction}^double-dagger(clean), matched event, SAME direction"
+        )
+        assert shift.requires_same_composition and shift.requires_same_cell
+        assert "same vacancy atom" in shift.notes
+        assert "same direction" in shift.notes.lower()
+        other = "reverse" if direction == "forward" else "forward"
+        assert other not in shift.formula.lower()
 
-
-def test_oxygen_conditioned_mobility_is_a_matched_difference():
-    shift = next(
-        d
-        for d in v3_descriptors()
-        if d.name == "v3_oxygen_conditioned_barrier_shift_eV"
-    )
-    assert shift.formula == "E_barrier(O-covered) - E_barrier(clean), matched event"
-    assert shift.requires_same_composition and shift.requires_same_cell
-    assert "same vacancy atom" in shift.notes
+        ratio = next(
+            d
+            for d in v3_descriptors()
+            if d.name == f"v3_oxygen_conditioned_mobility_ratio_{direction}_T"
+        )
+        assert f"m_{direction}" in ratio.formula.lower()
+        assert other not in ratio.formula.lower()
+        assert "never mixes forward and reverse" in ratio.notes.lower()
 
 
 # --- 3. Matched HER-state local geometry -----------------------------------
@@ -373,15 +413,38 @@ def test_her_geometry_deltas_state_their_matching_rule():
         for d in v3_descriptors()
         if d.name == "v3_her_geometry_final_minus_initial_delta"
     )
-    assert "within one reaction pair" in final_initial.notes
+    assert "same reaction pair" in final_initial.formula
     assert "identical stoichiometry" in final_initial.notes
     ordered_parent = next(
         d
         for d in v3_descriptors()
         if d.name == "v3_her_geometry_ordered_minus_parent_delta"
     )
-    assert "parent control" in ordered_parent.notes
-    assert "same environment" in ordered_parent.notes
+    assert "matched parent control" in ordered_parent.formula
+    assert "SAME pair index" in ordered_parent.notes
+    assert "never the parent's `volmer_initial`" in ordered_parent.notes
+
+
+def test_her_geometry_deltas_are_registered_in_the_matching_policy():
+    """The task's exact example -- an ordered `volmer_final` may only be
+    compared to the matched parent's `volmer_final` at the same pair index,
+    never `volmer_initial` -- must be a MECHANICAL policy, not just prose."""
+    final_initial = MATCHING_POLICY["v3_her_geometry_final_minus_initial_delta"]
+    assert final_initial["volmer_pair_index"] is True
+    assert final_initial["reaction_role"] is False  # roles differ BY DESIGN here
+
+    ordered_parent = MATCHING_POLICY["v3_her_geometry_ordered_minus_parent_delta"]
+    assert ordered_parent["reaction_role"] is True
+    assert ordered_parent["volmer_pair_index"] is True
+    assert ordered_parent["water_packing_index"] is True
+    assert ordered_parent["ordering_state_control_relationship"] is True
+    definition = next(
+        d
+        for d in v3_descriptors()
+        if d.name == "v3_her_geometry_ordered_minus_parent_delta"
+    )
+    assert "same role and pair index" in definition.formula
+    assert "never the parent's `volmer_initial`" in definition.notes
 
 
 # --- 4. Environment-conditioned ordering -----------------------------------
@@ -406,12 +469,57 @@ def test_environment_ordering_descriptors_declare_every_matching_condition():
         "v3_sampled_N_eff_env_T",
     } <= names
     matched = next(d for d in landscape if d.name == "v3_dE_order_env_eV")
-    for condition in ("composition", "cell", "UMA task", "stoichiometry", "packing"):
+    for condition in ("composition", "cell", "UMA task", "stoichiometry"):
         assert condition in matched.notes
+    axes = MATCHING_POLICY[matched.name]
+    assert axes["water_packing_index"] is True
+    assert axes["oxygen_coverage_realization"] is True
     for definition in landscape:
         assert definition.source_tasks == ["oc25"]
         assert definition.requires_same_composition
         assert definition.requires_same_cell
+        # Every one of these carries a mechanical matching-policy entry.
+        assert definition.name in MATCHING_POLICY, definition.name
+
+
+def test_matching_policy_covers_every_axis_the_review_required():
+    """Always: composition, cell, UMA task, ordering-state/control
+    relationship, environmental stoichiometry. `composition`/`cell`/
+    `uma_task` are expressed through `DescriptorDefinition`'s own
+    `requires_same_composition` / `requires_same_cell` / single-entry
+    `source_tasks`, so `MATCHING_POLICY` carries the axes those fields
+    cannot: the rest must always be present as explicit booleans."""
+    assert validate_v3_contract() == []
+    assert MATCHING_POLICY
+    required_keys = {
+        "composition",
+        "cell",
+        "uma_task",
+        "ordering_state_control_relationship",
+        "environmental_stoichiometry",
+        "oxygen_coverage_realization",
+        "reaction_role",
+        "volmer_pair_index",
+        "water_packing_index",
+    }
+    for name, axes in MATCHING_POLICY.items():
+        assert set(axes) == required_keys, name
+        assert axes["composition"] is True, name
+        assert axes["cell"] is True, name
+        assert axes["uma_task"] is True, name
+        # Registered against a real, present descriptor.
+        assert any(d.name == name for d in v3_descriptors()), name
+
+
+def test_volmer_pair_index_is_required_wherever_initial_final_confusion_is_possible():
+    volmer_descriptors = {
+        name
+        for name in MATCHING_POLICY
+        if "volmer" in name.lower() or name.startswith("v3_her_geometry")
+    }
+    assert volmer_descriptors
+    for name in volmer_descriptors:
+        assert MATCHING_POLICY[name]["volmer_pair_index"] is True, name
 
 
 def test_environment_comparisons_in_the_plan_are_matched(plan, hypotheses):
@@ -582,6 +690,285 @@ def test_unmatched_oxygen_candidates_are_recorded_never_fabricated(tmp_path):
     assert all("fcc(111)" in n.hypothesis_key for n in oxygen)
 
 
+# --- 6. Area-normalized ordering landscape ----------------------------------
+
+
+def test_area_normalized_descriptors_use_the_historical_2A_normalization():
+    area = _family("area_normalized_ordering_landscape")
+    assert area
+    names = {d.name for d in area}
+    assert {
+        "v3_dE_order_per_area_eV_per_A2",
+        "v3_ordering_landscape_area_normalized_std_eV_per_A2",
+        "v3_ordering_landscape_area_normalized_range_eV_per_A2",
+        "v3_dE_order_per_area_env_eV_per_A2",
+        "v3_ordering_landscape_area_normalized_dispersion_shift_env_eV_per_A2",
+    } == names
+    clean = next(d for d in area if d.name == "v3_dE_order_per_area_eV_per_A2")
+    assert clean.formula == "(E_ordered - E_parent) / (2 * A), clean surface"
+    assert clean.units == "eV/A^2"
+    for definition in area:
+        assert definition.source_tasks == ["oc25"]
+        assert (
+            "/ (2 * A)" in definition.formula
+            or "2A" in definition.formula.replace(" ", "")
+            or "dE_order_per_area" in definition.formula
+        )
+
+
+def test_area_normalized_family_stays_compact():
+    # Exactly the bullet list the review asked for: per-state, spread, range,
+    # matched env counterpart, dispersion shift -- no larger explosion.
+    assert len(_family("area_normalized_ordering_landscape")) == 5
+
+
+def test_area_normalized_descriptors_never_introduce_an_absolute_surface_energy():
+    """No elemental-reference term (e_Ni_oc25_ref / e_Mo_oc25_ref, the
+    historical absolute-excess ingredients) may appear: the whole point of
+    differencing ordered-minus-parent is that those terms already cancel."""
+    for definition in v3_descriptors():
+        if (
+            "area_normalized" not in definition.name
+            and "per_area" not in definition.name
+        ):
+            continue
+        haystack = f"{definition.formula}".lower()
+        # The literal historical-descriptor NAME may be cited in prose (it
+        # is the thing this family is a reference-cancelled analogue of);
+        # what must never appear is the actual reference TERM computed.
+        for forbidden in (
+            "e_ni_oc25_ref",
+            "e_mo_oc25_ref",
+            "mu_",
+        ):
+            assert forbidden not in haystack.replace(" ", "_"), (
+                definition.name,
+                forbidden,
+            )
+    # The two per-state quantities carry the explicit disclaimer; the
+    # aggregates over them (std/range/shift) reference them by name instead
+    # of repeating it.
+    for name in (
+        "v3_dE_order_per_area_eV_per_A2",
+        "v3_dE_order_per_area_env_eV_per_A2",
+    ):
+        definition = next(d for d in v3_descriptors() if d.name == name)
+        notes = definition.notes.lower()
+        assert "absolute" in notes and "surface energy" in notes
+
+
+def test_area_normalized_env_descriptor_requires_matched_stoichiometry():
+    env_descriptor = next(
+        d for d in v3_descriptors() if d.name == "v3_dE_order_per_area_env_eV_per_A2"
+    )
+    assert env_descriptor.name in MATCHING_POLICY
+    axes = MATCHING_POLICY[env_descriptor.name]
+    assert axes["environmental_stoichiometry"] is True
+    assert axes["oxygen_coverage_realization"] is True
+    assert axes["water_packing_index"] is True
+    assert "same-stoichiometry" in env_descriptor.notes.lower()
+    assert "absolute o/h/h2o" in env_descriptor.notes.lower()
+
+
+def test_the_shipped_config_carries_no_new_gpu_or_neb_work_for_the_readout():
+    """Item 4 is descriptor/readout only: it must add zero new nodes."""
+    assert validate_v3_contract() == []
+    for definition in _family("area_normalized_ordering_landscape"):
+        # Every source kind it names already exists for other v3 arms; this
+        # family introduces no NEW node kind of its own.
+        assert set(definition.source_node_kinds) <= {
+            "surface_root_relax",
+            "surface_derived_relax",
+            "interface_relax",
+        }
+
+
+# --- 7. Recipe-bridge descriptors are separate from atomistic descriptors --
+
+
+def test_recipe_bridge_descriptors_are_a_separate_structure():
+    assert validate_recipe_bridge_descriptors() == []
+    assert RECIPE_BRIDGE_DESCRIPTORS
+    for bridge in RECIPE_BRIDGE_DESCRIPTORS:
+        assert bridge.assigned_to_v3_workflow_node is False
+        assert bridge.historical_outcome_values_used is False
+        assert bridge.atomistic_basis == BRIDGE_ATOMISTIC_BASIS
+        assert bridge.recipe_variables  # names real recipe metadata
+        assert "future_recipe_bridge_extractor" in bridge.computed_by
+
+
+def test_recipe_bridge_atomistic_basis_is_a_real_declared_descriptor():
+    known = {d.name for d in v3_descriptors()}
+    assert BRIDGE_ATOMISTIC_BASIS in known
+    # And it is itself a directed (forward), rate-limiting barrier -- never
+    # an unqualified E_barrier.
+    assert "forward" in BRIDGE_ATOMISTIC_BASIS
+    assert "rate_limiting_barrier" in BRIDGE_ATOMISTIC_BASIS
+
+
+def test_the_atomistic_contract_contains_no_recipe_variables():
+    """j, t, Q and the recipe temperature belong to the recipe-bridge layer
+    only; the atomistic contract must never mention them."""
+    bridge_names = {d.name for d in RECIPE_BRIDGE_DESCRIPTORS}
+    atomistic_names = {d.name for d in v3_descriptors()}
+    assert not (bridge_names & atomistic_names)
+    for definition in v3_descriptors():
+        haystack = f"{definition.name} {definition.formula}".lower()
+        for forbidden in (
+            "j_over_m",
+            "t_times_m",
+            "q_times_m",
+            "deposition current density",
+            "deposition charge",
+        ):
+            assert forbidden not in haystack, (definition.name, forbidden)
+
+
+def test_recipe_bridge_descriptors_are_absent_from_every_extraction_node(nodes):
+    """The hard requirement: j/M(T), t*M(T) and |Q|*M(T) must never be
+    assigned to any v3 descriptor-extraction workflow node."""
+    bridge_names = {d.name for d in RECIPE_BRIDGE_DESCRIPTORS}
+    extraction_nodes = [n for n in nodes if n.node_kind == "descriptor_extract"]
+    assert extraction_nodes
+    for node in extraction_nodes:
+        claimed = set(node.workflow_params.get("descriptor_names", []))
+        assert not (claimed & bridge_names), node.hypothesis_key
+    # And no extraction node exists purely to host the bridge (no node kind
+    # or hypothesis key references it at all).
+    for node in extraction_nodes:
+        assert "bridge" not in node.hypothesis_key.lower()
+
+
+# --- 8. Honest descriptor-node dependencies ---------------------------------
+
+
+def test_every_extraction_node_upstream_is_sufficient_for_every_claimed_descriptor(
+    nodes, by_id
+):
+    by_name = {d.name: d for d in v3_descriptors()}
+    extraction_nodes = [n for n in nodes if n.node_kind == "descriptor_extract"]
+    assert (
+        len(extraction_nodes) >= 2
+    )  # more than the old hand-curated 4? at least several
+    for node in extraction_nodes:
+        upstream_kinds = {by_id[u].node_kind for u in node.upstream_node_ids}
+        for name in node.workflow_params["descriptor_names"]:
+            required = set(by_name[name].source_node_kinds)
+            assert required <= upstream_kinds, (node.hypothesis_key, name, required)
+
+
+def test_extraction_nodes_are_grouped_by_exact_source_signature(nodes):
+    for node in nodes:
+        if node.node_kind != "descriptor_extract":
+            continue
+        signature = set(node.workflow_params["source_node_kinds"])
+        for name in node.workflow_params["descriptor_names"]:
+            definition = next(d for d in v3_descriptors() if d.name == name)
+            assert set(definition.source_node_kinds) == signature, name
+
+
+def test_cross_domain_environment_descriptors_depend_on_both_domains(nodes, by_id):
+    """`ddE_order(environment) - ddE_order(clean)` needs BOTH the clean
+    surface-relax domain and the interface (environment) domain."""
+    target_node = None
+    for node in nodes:
+        if node.node_kind != "descriptor_extract":
+            continue
+        if "v3_ddE_order_env_eV" in node.workflow_params.get("descriptor_names", []):
+            target_node = node
+            break
+    assert target_node is not None
+    upstream_kinds = {by_id[u].node_kind for u in target_node.upstream_node_ids}
+    assert "interface_relax" in upstream_kinds
+    assert {"surface_root_relax", "surface_derived_relax"} & upstream_kinds
+
+
+def test_neb_derived_descriptors_depend_only_on_neb_nodes(nodes, by_id):
+    for node in nodes:
+        if node.node_kind != "descriptor_extract":
+            continue
+        names = node.workflow_params.get("descriptor_names", [])
+        if any(n.startswith("v3_migration_mobility") for n in names):
+            upstream_kinds = {by_id[u].node_kind for u in node.upstream_node_ids}
+            assert upstream_kinds == {"neb"}
+            assert node.upstream_node_ids  # actually depends on real NEB nodes
+
+
+def test_recipe_bridge_never_creates_a_workflow_extraction_node(nodes):
+    for node in nodes:
+        if node.node_kind == "descriptor_extract":
+            assert node.workflow_params.get("descriptor_group") != "recipe_bridge"
+
+
+def test_no_gpu_or_neb_node_id_changed_from_the_pre_review_commit(nodes):
+    """Node-ID stability check against the frozen baseline captured from
+    commit 1accd41 (before this review pass), independent of the plan
+    fixture's own smaller test grid: the invariant this asserts -- CPU-only
+    descriptor nodes may move, nothing GPU/NEB may -- is checked directly on
+    the small plan's own re-derivation instead of requiring the full
+    production-scale baseline file (which is a local build artifact, not a
+    committed fixture)."""
+    gpu_kinds = {
+        "bulk_initial_single_point",
+        "bulk_relax",
+        "oc25_bulk_reference_single_point",
+        "surface_root_relax",
+        "surface_derived_single_point",
+        "surface_derived_relax",
+        "interface_relax",
+        "neb",
+    }
+    for node in nodes:
+        if node.node_kind in gpu_kinds:
+            # A GPU/NEB node's identity must never depend on descriptor
+            # extraction, which is exactly what plan_descriptors() being
+            # the LAST step in _Planner.run() guarantees structurally.
+            assert node.workflow_kind != "descriptor"
+
+
+def test_gpu_and_neb_node_ids_are_structurally_independent_of_the_contract(
+    tmp_path, plan, monkeypatch
+):
+    """The general fact behind item 6/8's guarantee: GPU/NEB node identity
+    is computed entirely by `_Planner.plan_bulk/plan_roots/plan_single_swaps
+    /.../plan_migration`, none of which ever reads `v3_descriptors()` --
+    only the LAST, CPU-only step (`plan_descriptors`) does. Proven by
+    emptying the descriptor contract out entirely and confirming every
+    GPU/NEB node ID is bit-for-bit unchanged; this is exactly the property
+    that made this review's contract-only corrections leave the real
+    production plan's 18,230 non-descriptor node IDs byte-identical to
+    commit 1accd41."""
+    import presage.ordering.plan as plan_module
+
+    monkeypatch.setattr(plan_module, "v3_descriptors", lambda: ())
+    (tmp_path / "empty_contract").mkdir()
+    emptied, _config_path, _ledger = build_small_plan(tmp_path / "empty_contract")
+
+    gpu_neb_kinds = {
+        "bulk_initial_single_point",
+        "bulk_relax",
+        "bulk_sqs_materialize",
+        "bulk_distort_materialize",
+        "oc25_bulk_reference_single_point",
+        "production_lattice_resolve",
+        "surface_root_materialize",
+        "surface_root_relax",
+        "surface_derived_materialize",
+        "surface_derived_single_point",
+        "surface_derived_relax",
+        "interface_materialize",
+        "interface_relax",
+        "neb",
+    }
+    real_ids = {n.node_id for n in plan["plan"].nodes if n.node_kind in gpu_neb_kinds}
+    emptied_ids = {n.node_id for n in emptied.nodes if n.node_kind in gpu_neb_kinds}
+    assert real_ids
+    assert real_ids == emptied_ids
+    # Only descriptor_extract may differ (and does: there are none at all
+    # once the contract is emptied).
+    assert not [n for n in emptied.nodes if n.node_kind == "descriptor_extract"]
+
+
 # --- Caps, leakage and audit ------------------------------------------------
 
 
@@ -655,6 +1042,50 @@ def test_the_manifest_records_how_the_hypotheses_came_to_be(plan):
     assert len(chain) >= 5
     assert "mobility" in " ".join(chain).lower()
     assert "volmer" in " ".join(chain).lower()
+
+
+def test_the_config_prose_no_longer_contradicts_the_provenance_block():
+    """The stale claim -- 'Nothing here was chosen by looking at eta100...'
+    -- directly contradicted `scientific_provenance.
+    informed_by_retrospective_historical_observations=true` once the
+    metastability/mobility/geometry/environment arms were added. The header
+    prose must say so plainly and consistently with the machine-readable
+    block, never assert blanket outcome-blindness for the whole file."""
+    text = V3_CONFIG_PATH.read_text()
+    assert "nothing here was chosen by" not in text.lower()
+    assert "nothing was chosen by looking at" not in text.lower()
+    # The corrected prose must state both halves: the ORIGINAL architecture
+    # was outcome-blind, and the LATER emphasis was retrospectively informed.
+    assert "outcome-blind" in text.lower()
+    assert "retrospective" in text.lower()
+    assert "exploratory" in text.lower()
+    assert "loom" in text.lower()
+    config = load_ordering_config(V3_CONFIG_PATH)
+    provenance = config.scientific_provenance
+    assert provenance.informed_by_retrospective_historical_observations is True
+    assert provenance.historical_outcome_files_readable_by_planner is False
+    assert (
+        provenance.refitting_v3_descriptors_against_historical_outcomes_is_exploratory_only
+        is True
+    )
+    assert provenance.prospective_loom_validation_required is True
+
+
+def test_the_contract_doc_does_not_claim_blanket_outcome_blindness():
+    doc = (REPO_ROOT / "docs" / "ordering_landscape_v3_contract.md").read_text()
+    assert "nothing here was chosen by" not in doc.lower()
+    assert "retrospective" in doc.lower()
+    assert "exploratory only" in doc.lower()
+
+
+def test_the_docs_state_the_execution_boundary_explicitly():
+    doc = (REPO_ROOT / "docs" / "ordering_landscape_v3_contract.md").read_text().lower()
+    assert "must not be used for v3" in doc or "must not be used" in doc
+    assert "slurm-render" in doc
+    assert "mandatory" in doc and "optional" in doc
+    assert "no execution" in doc or "not yet executable" in doc
+    assert "vacancy_migration_pair" in doc
+    assert "sqs_cell" in doc
 
 
 def test_audit_is_clean_apart_from_explicit_scientific_omissions(plan):

@@ -2094,36 +2094,58 @@ class _Planner:
     # -- Stage F: descriptors --------------------------------------------------------
 
     def plan_descriptors(self) -> None:
-        groups = (
-            (
-                "v3_bulk",
-                (
-                    "bulk_initial_single_point",
-                    "bulk_relax",
-                    "oc25_bulk_reference_single_point",
-                ),
-            ),
-            (
-                "v3_ordering",
-                (
-                    "surface_root_relax",
-                    "surface_derived_single_point",
-                    "surface_derived_relax",
-                ),
-            ),
-            ("v3_interfaces", ("interface_relax",)),
-            ("v3_migration", ("neb",)),
-        )
-        names = [d.name for d in v3_descriptors()]
-        for label, kinds in groups:
-            upstream = sorted(
-                node.node_id for node in self.builder.nodes if node.node_kind in kinds
-            )
-            if not upstream:
+        """One extraction node per DISTINCT declared source-node-kind
+        signature, so a node's `descriptor_names` is never a superset of
+        what its upstream can possibly support.
+
+        Grouping by the descriptor's own `source_node_kinds` (never a
+        hand-curated label -> kinds mapping) is what makes a multi-domain
+        descriptor -- e.g. an environment-conditioned ordering shift, whose
+        signature already unions the clean-surface relax kinds with
+        `interface_relax` -- automatically depend on BOTH domains: the
+        node's upstream is every node of every kind in its signature, so a
+        cross-domain descriptor cannot be assigned to a node that only has
+        one domain's results. `v3_descriptors()` never includes the
+        recipe-bridge declarations (`presage.ordering.recipe_bridge`), so
+        those can never reach a workflow node through this path either.
+        """
+        present_kinds: dict[str, list[str]] = {}
+        for node in self.builder.nodes:
+            present_kinds.setdefault(node.node_kind, []).append(node.node_id)
+
+        by_signature: dict[tuple[str, ...], list[str]] = {}
+        unsatisfiable: list[str] = []
+        for definition in v3_descriptors():
+            if definition.availability == "undefined_without_reference":
                 continue
+            signature = tuple(sorted(set(definition.source_node_kinds)))
+            if not signature:
+                continue
+            if not all(kind in present_kinds for kind in signature):
+                unsatisfiable.append(definition.name)
+                continue
+            by_signature.setdefault(signature, []).append(definition.name)
+
+        if unsatisfiable:
+            self.omit(
+                "descriptor_signature_unsatisfiable",
+                f"{len(unsatisfiable)} declared descriptor(s) require a node kind "
+                "absent from this plan and were not assigned to any extraction "
+                "node: "
+                + ", ".join(sorted(unsatisfiable)[:8])
+                + (" ..." if len(unsatisfiable) > 8 else ""),
+            )
+
+        for signature in sorted(by_signature):
+            names = sorted(by_signature[signature])
+            upstream = sorted(
+                node_id for kind in signature for node_id in present_kinds[kind]
+            )
+            label = "+".join(signature)
+            key = f"descriptors/by_source/{label}"
             record = self.hypothesis(
                 HypothesisRecord(
-                    hypothesis_key=f"descriptors/{label}",
+                    hypothesis_key=key,
                     tier="extraction",
                     purpose="descriptor_extraction",
                     family="descriptor_extract",
@@ -2136,20 +2158,23 @@ class _Planner:
             )
             self.add(
                 build_node(
-                    hypothesis_key=f"descriptors/{label}",
+                    hypothesis_key=key,
                     stage="F",
                     node_kind="descriptor_extract",
                     workflow_kind="descriptor",
                     upstream_node_ids=upstream,
                     workflow_params={
                         "descriptor_group": label,
+                        "source_node_kinds": list(signature),
                         "descriptor_contract_version": V3_DESCRIPTOR_CONTRACT_VERSION,
                         "descriptor_names": names,
                     },
                     notes=(
                         "aggregates whatever upstream nodes actually succeeded; a "
                         "missing input yields a recorded unavailable descriptor, "
-                        "never a value"
+                        "never a value. descriptor_names is exactly the set of "
+                        "declared v3 descriptors whose source_node_kinds equal "
+                        "this node's signature -- never a superset."
                     ),
                 ),
                 record=record,
