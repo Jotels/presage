@@ -297,6 +297,93 @@ def test_a_node_whose_replay_disagrees_is_reported_not_classified(
     assert _plan(repairable_campaign)["n_fidelity_errors"] == 0
 
 
+def _tamper_recorded_diagnostics(campaign, node, **overrides):
+    """Rewrite one node's recorded diagnostics fields, returning the original.
+
+    Mimics production having recorded different values for the given
+    decision keys while everything else -- structures, other decisions --
+    stays exactly as the fixture produced it.
+    """
+    original = read_node_result(campaign.results_root, node.node_id)
+    assert original is not None
+    diagnostics = json.loads(original.diagnostics_json or "{}")
+    diagnostics.update(overrides)
+    tampered = original.model_copy(deep=True)
+    tampered.diagnostics_json = json.dumps(diagnostics, sort_keys=True)
+    write_node_result(campaign.results_root, tampered)
+    return original
+
+
+def test_a_site_id_only_mismatch_passes_fidelity_and_is_recorded(
+    repairable_campaign,
+):
+    """A rounding-boundary site hash must not fail the fidelity gate.
+
+    `production_site_id` is a hash of the parent ID, site class, and
+    coordinates rounded to 6 decimals (sites.py::_site_id). Same geometry,
+    same site class, different hash: this is exactly the situation the
+    historical production platform produces, not a fidelity failure.
+    """
+    campaign = repairable_campaign["campaign"]
+    ads_mat = repairable_campaign["ads_mat"]
+    original = _tamper_recorded_diagnostics(
+        campaign, ads_mat, production_site_id="site_deadbeef0000"
+    )
+    try:
+        payload = _plan(repairable_campaign)
+        assert payload["n_fidelity_errors"] == 0
+        entry = next(
+            e for e in payload["examined"] if e["node_id"] == ads_mat.node_id
+        )
+        assert entry["fidelity"] == "legacy_replay_matches_recorded"
+        assert entry["legacy_reproduces_recorded_geometry"] is True
+        assert entry["legacy_reproduces_recorded_decisions"] is True
+        mismatches = entry["identity_only_decision_mismatches"]
+        assert set(mismatches) == {"production_site_id"}
+        assert mismatches["production_site_id"]["recorded"] == "site_deadbeef0000"
+    finally:
+        write_node_result(campaign.results_root, original)
+    assert _plan(repairable_campaign)["n_fidelity_errors"] == 0
+
+
+def test_a_different_site_class_fails_fidelity(repairable_campaign):
+    """The site class is a genuine scientific decision, not a derived ID."""
+    campaign = repairable_campaign["campaign"]
+    ads_mat = repairable_campaign["ads_mat"]
+    original = _tamper_recorded_diagnostics(
+        campaign, ads_mat, production_site_class="hollow_Ni3"
+    )
+    try:
+        payload = _plan(repairable_campaign)
+        assert payload["n_fidelity_errors"] == 1
+        error = payload["fidelity_errors"][0]
+        assert error["node_id"] == ads_mat.node_id
+        assert error["fidelity"] == "legacy_replay_does_not_match_recorded"
+        assert ads_mat.node_id not in payload["directly_changed_node_ids"]
+    finally:
+        write_node_result(campaign.results_root, original)
+    assert _plan(repairable_campaign)["n_fidelity_errors"] == 0
+
+
+def test_another_scientific_decision_mismatch_fails_fidelity(repairable_campaign):
+    """`relaxed_parent_structure_id` is a scientific decision, not derived."""
+    campaign = repairable_campaign["campaign"]
+    ads_mat = repairable_campaign["ads_mat"]
+    original = _tamper_recorded_diagnostics(
+        campaign, ads_mat, relaxed_parent_structure_id="struct_not_the_real_parent"
+    )
+    try:
+        payload = _plan(repairable_campaign)
+        assert payload["n_fidelity_errors"] == 1
+        error = payload["fidelity_errors"][0]
+        assert error["node_id"] == ads_mat.node_id
+        assert error["fidelity"] == "legacy_replay_does_not_match_recorded"
+        assert ads_mat.node_id not in payload["directly_changed_node_ids"]
+    finally:
+        write_node_result(campaign.results_root, original)
+    assert _plan(repairable_campaign)["n_fidelity_errors"] == 0
+
+
 # --- Detection and closure -------------------------------------------------
 
 

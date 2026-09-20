@@ -21,9 +21,18 @@ otherwise a replay bug would masquerade as a scientific finding.
 WHY IDs ARE NOT COMPARED AGAINST DISK. Production ran on a different
 platform, and pymatgen's site finder differs in the last floating-point
 digits, which flips the 1e-8 A rounding of a coordinate and therefore the
-structure ID. So fidelity is judged on the recorded scientific DECISIONS
-plus coordinates within the structure-identity quantum, while the
-legacy-vs-corrected comparison -- same process, same platform -- is exact.
+structure ID. The same reasoning applies one level down to
+`production_site_id`/`production_site_ids`: those are hashes of a
+coordinate rounded to 6 decimals (see `sites.py::_site_id`), not
+independent scientific decisions, so a boundary coordinate can hash
+differently on a different platform even though the site and materialized
+geometry are identical. So fidelity is judged on the recorded scientific
+DECISIONS (`SCIENTIFIC_DECISION_KEYS`) plus coordinates within the
+structure-identity quantum; a site-hash-only disagreement is recorded
+diagnostically (`identity_only_decision_mismatches`) rather than failing
+fidelity. The legacy-vs-corrected comparison -- same process, same
+platform -- is exact and still uses every `DECISION_KEYS` entry, site
+hashes included.
 """
 
 from __future__ import annotations
@@ -67,6 +76,31 @@ DECISION_KEYS: tuple[str, ...] = (
     "water_packing_index",
     "reaction_pair_index",
     "jointly_materialized",
+)
+
+# `production_site_id`/`production_site_ids` (see `sites.py::_site_id`) are
+# not independent scientific decisions: they are a hash of the parent ID,
+# site class, and coordinates ROUNDED TO 6 DECIMALS. A coordinate that sits
+# on that rounding boundary can hash differently between the historical
+# production platform and this process's replay -- exactly the sub-1e-8 A
+# floating-point divergence `POSITION_TOL_A` already tolerates for structure
+# IDs (see the module docstring) -- even though the site is the same
+# scientific choice on the same materialized geometry. So these two keys are
+# excluded from the recorded-vs-legacy FIDELITY gate: a mismatch confined to
+# them, with matching geometry and matching site class, is a derived-ID
+# artifact, not a fidelity failure. They are still recorded diagnostically
+# (`identity_only_decision_mismatches`) and remain full DECISION_KEYS members
+# for the legacy-vs-corrected comparison, which runs same-process/same-
+# platform and is exact.
+IDENTITY_DECISION_KEYS: frozenset[str] = frozenset(
+    {"production_site_id", "production_site_ids"}
+)
+
+# The subset of DECISION_KEYS that are genuine scientific decisions rather
+# than derived identifiers. Fidelity against the historical recording is
+# judged on these.
+SCIENTIFIC_DECISION_KEYS: tuple[str, ...] = tuple(
+    key for key in DECISION_KEYS if key not in IDENTITY_DECISION_KEYS
 )
 
 
@@ -254,10 +288,34 @@ def plan_layer_repair(
             continue
         same, worst, why = _same_structures(recorded_structures, legacy.produced)
         recorded_decisions = _decisions(recorded_diagnostics)
-        decisions_match = recorded_decisions == legacy.decisions
+        # Fidelity against the historical recording is judged on the
+        # scientific decisions only: `production_site_id`/`production_site_ids`
+        # are derived from rounded coordinates (see IDENTITY_DECISION_KEYS
+        # above) and can legitimately differ across platforms even when the
+        # site and materialized geometry are identical.
+        recorded_scientific = {
+            key: value
+            for key, value in recorded_decisions.items()
+            if key in SCIENTIFIC_DECISION_KEYS
+        }
+        legacy_scientific = {
+            key: value
+            for key, value in legacy.decisions.items()
+            if key in SCIENTIFIC_DECISION_KEYS
+        }
+        decisions_match = recorded_scientific == legacy_scientific
+        identity_only_decision_mismatches = {
+            key: {
+                "recorded": recorded_decisions.get(key),
+                "legacy": legacy.decisions.get(key),
+            }
+            for key in IDENTITY_DECISION_KEYS
+            if recorded_decisions.get(key) != legacy.decisions.get(key)
+        }
         entry["legacy_vs_recorded_max_dpos_A"] = worst
         entry["legacy_reproduces_recorded_geometry"] = same
         entry["legacy_reproduces_recorded_decisions"] = decisions_match
+        entry["identity_only_decision_mismatches"] = identity_only_decision_mismatches
         if not (same and decisions_match):
             entry["fidelity"] = "legacy_replay_does_not_match_recorded"
             entry["fidelity_note"] = why
