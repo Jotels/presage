@@ -11,6 +11,7 @@ descriptor contract.
 
 from __future__ import annotations
 
+import json
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,10 @@ from presage.campaign.audit import (
 from presage.campaign.nodes import WorkflowNodeSpec
 from presage.ordering import store
 from presage.ordering.contract import validate_v3_contract
+from presage.ordering.recipe_bridge import (
+    recipe_bridge_payload,
+    validate_recipe_bridge_descriptors,
+)
 
 _REQUIRED_FALSE: tuple[str, ...] = (
     "experiment_outcomes_read",
@@ -80,6 +85,7 @@ def audit_ordering_plan(root: Path) -> CampaignAuditReport:
         campaign_store.DEPENDENCIES_CSV,
         store.SUMMARY_JSON,
         store.REUSE_JSON,
+        store.RECIPE_BRIDGE_JSON,
     ):
         if not (root / name).is_file():
             fail("missing_plan_file", f"required plan file is missing: {name}")
@@ -126,6 +132,7 @@ def audit_ordering_plan(root: Path) -> CampaignAuditReport:
                 )
 
     _audit_output_hashes(root, manifest, fail)
+    _audit_recipe_bridge_contract(root, manifest, fail)
 
     try:
         nodes = campaign_store.read_nodes(root)
@@ -145,11 +152,58 @@ def audit_ordering_plan(root: Path) -> CampaignAuditReport:
     _audit_caps(manifest, nodes, fail)
     for problem in validate_v3_contract():
         fail("descriptor_contract_violation", problem)
+    for problem in validate_recipe_bridge_descriptors():
+        fail("recipe_bridge_contract_violation", problem)
+    if manifest.get("recipe_bridge_contract_version") is None:
+        fail(
+            "missing_recipe_bridge_contract_version",
+            "the manifest must record recipe_bridge_contract_version",
+        )
     if int(manifest.get("n_nodes", -1)) != len(nodes):
         fail(
             "manifest_node_count_mismatch", "manifest n_nodes disagrees with the table"
         )
     return report
+
+
+def _audit_recipe_bridge_contract(
+    root: Path, manifest: dict[str, Any], fail: Any
+) -> None:
+    """The frozen `recipe_bridge_contract_v3.json` must be BOTH byte-identical
+    to what `output_sha256` recorded (already checked by
+    `_audit_output_hashes`) AND, independently, equal to what
+    `recipe_bridge_payload()` produces from the code running THIS audit.
+    The hash check alone only proves the file has not changed since it was
+    written; this proves the frozen artifact still agrees with the current
+    declared recipe-bridge contract, so a code change that silently altered
+    the contract without regenerating the plan is caught here rather than
+    only at the next `build`.
+    """
+    path = root / store.RECIPE_BRIDGE_JSON
+    if not path.is_file():
+        return  # already reported by the missing-plan-file / hash checks
+    try:
+        on_disk = json.loads(path.read_text())
+    except json.JSONDecodeError as exc:
+        fail("recipe_bridge_contract_unreadable", f"{store.RECIPE_BRIDGE_JSON}: {exc}")
+        return
+    live = recipe_bridge_payload()
+    if on_disk != live:
+        fail(
+            "recipe_bridge_contract_stale",
+            f"{store.RECIPE_BRIDGE_JSON} does not match "
+            "presage.ordering.recipe_bridge.recipe_bridge_payload() computed from "
+            "the current code -- the frozen recipe-bridge contract has drifted "
+            "from its declaration; regenerate the plan",
+        )
+    recorded_version = manifest.get("recipe_bridge_contract_version")
+    on_disk_version = on_disk.get("recipe_bridge_contract_version")
+    if recorded_version is not None and recorded_version != on_disk_version:
+        fail(
+            "recipe_bridge_contract_version_mismatch",
+            f"manifest records recipe_bridge_contract_version={recorded_version!r} "
+            f"but {store.RECIPE_BRIDGE_JSON} records {on_disk_version!r}",
+        )
 
 
 def _audit_routing(nodes: list[WorkflowNodeSpec], fail: Any) -> None:

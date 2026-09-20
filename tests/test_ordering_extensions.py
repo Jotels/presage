@@ -839,6 +839,155 @@ def test_recipe_bridge_descriptors_are_absent_from_every_extraction_node(nodes):
         assert "bridge" not in node.hypothesis_key.lower()
 
 
+def test_every_bridge_formula_is_derived_from_its_declared_atomistic_basis():
+    """The exact inconsistency this review fixed: formulas must reference
+    their OWN declared `atomistic_basis` literally, not some other
+    quantity."""
+    for bridge in RECIPE_BRIDGE_DESCRIPTORS:
+        assert bridge.atomistic_basis in bridge.formula, bridge.name
+        assert bridge.atomistic_basis == BRIDGE_ATOMISTIC_BASIS
+
+
+def test_the_per_event_mobility_proxy_is_never_used_as_the_bridge_basis():
+    """`v3_migration_mobility_forward_proxy_M_T` is a PER-EVENT quantity,
+    not the rate-limiting aggregate the bridge claims to use, and must
+    never appear in any bridge formula or as any bridge's atomistic_basis."""
+    per_event_proxy_names = {
+        d.name for d in v3_descriptors() if d.name.endswith("_proxy_M_T")
+    }
+    assert "v3_migration_mobility_forward_proxy_M_T" in per_event_proxy_names
+    for bridge in RECIPE_BRIDGE_DESCRIPTORS:
+        assert bridge.atomistic_basis not in per_event_proxy_names
+        for proxy_name in per_event_proxy_names:
+            assert proxy_name not in bridge.formula, (bridge.name, proxy_name)
+    assert "rate_limiting_barrier" in BRIDGE_ATOMISTIC_BASIS
+    assert "proxy" not in BRIDGE_ATOMISTIC_BASIS
+
+
+def test_validate_recipe_bridge_descriptors_catches_a_reintroduced_mismatch():
+    """A regression guard for the fix itself: if a formula ever again
+    references the per-event proxy instead of the declared basis,
+    `validate_recipe_bridge_descriptors` must fail loudly."""
+    from presage.ordering.recipe_bridge import RecipeBridgeDescriptor
+
+    broken = RecipeBridgeDescriptor(
+        name="v3_bridge_test_regression",
+        formula="j / v3_migration_mobility_forward_proxy_M_T(T_recipe)",
+        units="x",
+        notes="regression fixture",
+        atomistic_basis=BRIDGE_ATOMISTIC_BASIS,
+        recipe_variables=("j",),
+        computed_by="future_recipe_bridge_extractor_not_the_uma_descriptor_extractor",
+        assigned_to_v3_workflow_node=False,
+        historical_outcome_values_used=False,
+    )
+    import presage.ordering.recipe_bridge as recipe_bridge_module
+
+    original = recipe_bridge_module.RECIPE_BRIDGE_DESCRIPTORS
+    recipe_bridge_module.RECIPE_BRIDGE_DESCRIPTORS = (broken,)
+    try:
+        problems = recipe_bridge_module.validate_recipe_bridge_descriptors()
+    finally:
+        recipe_bridge_module.RECIPE_BRIDGE_DESCRIPTORS = original
+    assert any("drifted apart" in p for p in problems)
+    assert any("per-event mobility proxy" in p for p in problems)
+
+
+def test_bridge_mobility_is_explicitly_defined_from_the_aggregate_barrier():
+    from presage.ordering.recipe_bridge import (
+        BRIDGE_MOBILITY_DEFINITION,
+        BRIDGE_MOBILITY_NAME,
+        recipe_bridge_payload,
+    )
+
+    assert BRIDGE_MOBILITY_NAME == "M_bridge"
+    assert BRIDGE_ATOMISTIC_BASIS in BRIDGE_MOBILITY_DEFINITION
+    assert "exp(" in BRIDGE_MOBILITY_DEFINITION
+    assert "k_B" in BRIDGE_MOBILITY_DEFINITION
+    for bridge in RECIPE_BRIDGE_DESCRIPTORS:
+        assert BRIDGE_MOBILITY_NAME in bridge.formula
+    payload = recipe_bridge_payload()
+    assert payload["bridge_mobility_definition"] == BRIDGE_MOBILITY_DEFINITION
+    assert payload["bridge_mobility_name"] == BRIDGE_MOBILITY_NAME
+
+
+# --- 9. Frozen recipe-bridge plan artifact -----------------------------------
+
+
+def test_the_plan_freezes_the_recipe_bridge_contract(plan):
+    from presage.ordering.recipe_bridge import recipe_bridge_payload
+
+    path = plan["root"] / store.RECIPE_BRIDGE_JSON
+    assert path.is_file()
+    on_disk = json.loads(path.read_text())
+    assert on_disk == recipe_bridge_payload()
+    assert store.RECIPE_BRIDGE_JSON in plan["manifest"]["output_sha256"]
+    import hashlib
+
+    assert (
+        plan["manifest"]["output_sha256"][store.RECIPE_BRIDGE_JSON]
+        == hashlib.sha256(path.read_bytes()).hexdigest()
+    )
+    assert plan["manifest"]["recipe_bridge_contract_version"] == 1
+
+
+def test_audit_requires_the_recipe_bridge_artifact_to_exist(plan, tmp_path):
+    import shutil
+
+    root = tmp_path / "missing_bridge_file"
+    shutil.copytree(plan["root"], root)
+    (root / store.RECIPE_BRIDGE_JSON).unlink()
+    report = audit_ordering_plan(root)
+    assert not report.ok
+    assert "missing_plan_file" in {f.code for f in report.errors}
+
+
+def test_audit_rejects_a_mutated_recipe_bridge_contract(plan, tmp_path):
+    """Mutating the generated recipe-bridge contract after plan creation
+    must make the audit fail: the manifest's recorded hash no longer
+    matches the file on disk."""
+    import shutil
+
+    root = tmp_path / "mutated_bridge_file"
+    shutil.copytree(plan["root"], root)
+    path = root / store.RECIPE_BRIDGE_JSON
+    payload = json.loads(path.read_text())
+    payload["recipe_bridge_descriptors"][0]["formula"] = "tampered formula"
+    path.write_text(json.dumps(payload, indent=2, sort_keys=True))
+    report = audit_ordering_plan(root)
+    assert not report.ok
+    assert "manifest_hash_mismatch" in {f.code for f in report.errors}
+
+
+def test_audit_rejects_a_recipe_bridge_contract_that_disagrees_with_live_code(
+    plan, tmp_path, monkeypatch
+):
+    """Even if someone recomputed the manifest hash to match a tampered
+    file (or the file simply drifted from what the current code would
+    produce without anyone touching bytes), the audit must independently
+    recompute `recipe_bridge_payload()` and compare -- this is the
+    stronger check beyond a bare hash-equality check."""
+    import shutil
+
+    import presage.ordering.audit as audit_module
+
+    root = tmp_path / "stale_bridge_contract"
+    shutil.copytree(plan["root"], root)
+
+    def fake_payload():
+        return {"recipe_bridge_contract_version": 1, "tampered": True}
+
+    monkeypatch.setattr(audit_module, "recipe_bridge_payload", fake_payload)
+    report = audit_ordering_plan(root)
+    assert not report.ok
+    assert "recipe_bridge_contract_stale" in {f.code for f in report.errors}
+
+
+def test_audit_passes_when_the_recipe_bridge_contract_is_untouched(plan):
+    report = audit_ordering_plan(plan["root"])
+    assert report.ok, [f"{f.code}: {f.message}" for f in report.errors]
+
+
 # --- 8. Honest descriptor-node dependencies ---------------------------------
 
 

@@ -7,6 +7,7 @@
         hypotheses.csv                    one row per scientific hypothesis
         node_provenance.csv               tier / purpose / reuse flag per node
         descriptor_contract_v3.json       the predeclared v3 contract
+        recipe_bridge_contract_v3.json    the predeclared recipe-bridge contract
         resource_summary.json             classes + force-evaluation bounds
         reuse_manifest.json               exact-identity reuse record
         plan_summary.json / .md           exact counts and omissions
@@ -43,12 +44,17 @@ from presage.ordering.contract import (
     v3_contract_payload,
 )
 from presage.ordering.plan import OrderingPlan
+from presage.ordering.recipe_bridge import (
+    RECIPE_BRIDGE_CONTRACT_VERSION,
+    recipe_bridge_payload,
+)
 from presage.ordering.summary import plan_summary_payload, render_summary_markdown
 
 MANIFEST_FILENAME = "campaign_manifest.json"
 HYPOTHESES_CSV = "hypotheses.csv"
 PROVENANCE_CSV = "node_provenance.csv"
 CONTRACT_JSON = "descriptor_contract_v3.json"
+RECIPE_BRIDGE_JSON = "recipe_bridge_contract_v3.json"
 REUSE_JSON = "reuse_manifest.json"
 SUMMARY_JSON = "plan_summary.json"
 SUMMARY_MD = "plan_summary.md"
@@ -62,6 +68,7 @@ _PLAN_FILES: tuple[str, ...] = (
     HYPOTHESES_CSV,
     PROVENANCE_CSV,
     CONTRACT_JSON,
+    RECIPE_BRIDGE_JSON,
     REUSE_JSON,
     SUMMARY_JSON,
     SUMMARY_MD,
@@ -133,6 +140,14 @@ def write_ordering_plan(
             indent=2,
             sort_keys=True,
         )
+    )
+    # The label-blind recipe-bridge contract (presage.ordering.recipe_bridge)
+    # is scientific/predeclared contract state, exactly like the descriptor
+    # contract above -- not an execution output -- so it is frozen into the
+    # plan the same way: written here, listed in `_PLAN_FILES`, and therefore
+    # hashed into `campaign_manifest.json["output_sha256"]`.
+    (root / RECIPE_BRIDGE_JSON).write_text(
+        json.dumps(recipe_bridge_payload(), indent=2, sort_keys=True)
     )
     (root / campaign_store.RESOURCE_SUMMARY_JSON).write_text(
         json.dumps(
@@ -225,6 +240,7 @@ def write_ordering_plan(
         },
         "counts": summary["counts"],
         "descriptor_contract_version": V3_DESCRIPTOR_CONTRACT_VERSION,
+        "recipe_bridge_contract_version": RECIPE_BRIDGE_CONTRACT_VERSION,
         "package_versions": campaign_store.package_versions(),
     }
     manifest["output_sha256"] = {

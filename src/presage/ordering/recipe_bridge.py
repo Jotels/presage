@@ -41,9 +41,22 @@ RECIPE_BRIDGE_CONTRACT_VERSION = 1
 # would double every coupling below for a choice the recipe layer cannot
 # yet distinguish between, which is the "explicitly chosen aggregate"
 # the campaign was asked to declare rather than leaving implicit.
+#
+# THE BASIS IS THE AGGREGATE BARRIER, NEVER THE PER-EVENT PROXY. The bridge
+# mobility M_bridge(T_recipe) is defined directly from
+# `BRIDGE_ATOMISTIC_BASIS` (an eV barrier, `v3_migration_mobility_forward_
+# rate_limiting_barrier_eV`) -- never from `v3_migration_mobility_forward_
+# proxy_M_T`, which is a PER-EVENT quantity, not the rate-limiting
+# aggregate this bridge claims to use. Every formula below embeds
+# `BRIDGE_ATOMISTIC_BASIS` literally so the two can never drift apart again;
+# `validate_recipe_bridge_descriptors` checks this mechanically.
 BRIDGE_DIRECTION: Literal["forward"] = "forward"
 BRIDGE_ATOMISTIC_BASIS = "v3_migration_mobility_forward_rate_limiting_barrier_eV"
-BRIDGE_MOBILITY_PROXY = "v3_migration_mobility_forward_proxy_M_T"
+BRIDGE_MOBILITY_NAME = "M_bridge"
+BRIDGE_MOBILITY_DEFINITION = (
+    f"{BRIDGE_MOBILITY_NAME}(T_recipe) = "
+    f"exp(-{BRIDGE_ATOMISTIC_BASIS} / (k_B * T_recipe))"
+)
 
 
 class RecipeBridgeDescriptor(BaseModel):
@@ -76,15 +89,18 @@ RECIPE_BRIDGE_DESCRIPTORS: tuple[RecipeBridgeDescriptor, ...] = (
     RecipeBridgeDescriptor(
         name="v3_bridge_burial_to_mobility_j_over_M_forward",
         formula=(
-            f"j / {BRIDGE_MOBILITY_PROXY}(T_recipe), j = deposition current density"
+            f"j / {BRIDGE_MOBILITY_NAME}(T_recipe), where "
+            f"{BRIDGE_MOBILITY_DEFINITION}, j = deposition current density"
         ),
         units="mA/cm^2 (dimensionless denominator)",
         notes=(
             "Burial-to-mobility proxy: arrival/burial rate against the "
-            "FORWARD, rate-limiting barrier-derived mobility. Replaces the "
-            "historical fixed-Ea Arrhenius factor with a calculated one. "
-            "Computed later from the frozen v3 atomistic basis and known "
-            "recipe variables only -- never from any outcome value."
+            "FORWARD, RATE-LIMITING-AGGREGATE-barrier-derived mobility "
+            f"({BRIDGE_ATOMISTIC_BASIS}) -- never the per-event mobility "
+            "proxy. Replaces the historical fixed-Ea Arrhenius factor with a "
+            "calculated one. Computed later from the frozen v3 atomistic "
+            "basis and known recipe variables only -- never from any "
+            "outcome value."
         ),
         atomistic_basis=BRIDGE_ATOMISTIC_BASIS,
         recipe_variables=("j", "T_recipe"),
@@ -94,12 +110,16 @@ RECIPE_BRIDGE_DESCRIPTORS: tuple[RecipeBridgeDescriptor, ...] = (
     ),
     RecipeBridgeDescriptor(
         name="v3_bridge_mobility_opportunity_t_times_M_forward",
-        formula=f"t_deposition * {BRIDGE_MOBILITY_PROXY}(T_recipe)",
+        formula=(
+            f"t_deposition * {BRIDGE_MOBILITY_NAME}(T_recipe), where "
+            f"{BRIDGE_MOBILITY_DEFINITION}"
+        ),
         units="s (dimensionless factor)",
         notes=(
             "Mobility opportunity accumulated over the deposition time, using "
-            "the FORWARD rate-limiting barrier. Not a diffusion length: no "
-            "prefactor and no hop distance are asserted."
+            f"the FORWARD rate-limiting-aggregate barrier ({BRIDGE_ATOMISTIC_BASIS}) "
+            "-- never the per-event mobility proxy. Not a diffusion length: "
+            "no prefactor and no hop distance are asserted."
         ),
         atomistic_basis=BRIDGE_ATOMISTIC_BASIS,
         recipe_variables=("t_deposition", "T_recipe"),
@@ -110,13 +130,16 @@ RECIPE_BRIDGE_DESCRIPTORS: tuple[RecipeBridgeDescriptor, ...] = (
     RecipeBridgeDescriptor(
         name="v3_bridge_charge_dose_coupled_mobility_Q_times_M_forward",
         formula=(
-            f"|Q| * {BRIDGE_MOBILITY_PROXY}(T_recipe), Q = integrated deposition charge"
+            f"|Q| * {BRIDGE_MOBILITY_NAME}(T_recipe), where "
+            f"{BRIDGE_MOBILITY_DEFINITION}, Q = integrated deposition charge"
         ),
         units="C (dimensionless factor)",
         notes=(
-            "Charge/dose-coupled mobility, the FORWARD-barrier-derived "
-            "counterpart of the existing charge-scaled recipe grammar. "
-            "Declared once, not crossed with every recipe scalar."
+            "Charge/dose-coupled mobility, the FORWARD rate-limiting-aggregate "
+            f"barrier-derived ({BRIDGE_ATOMISTIC_BASIS}) counterpart of the "
+            "existing charge-scaled recipe grammar -- never the per-event "
+            "mobility proxy. Declared once, not crossed with every recipe "
+            "scalar."
         ),
         atomistic_basis=BRIDGE_ATOMISTIC_BASIS,
         recipe_variables=("Q_deposition", "T_recipe"),
@@ -131,12 +154,19 @@ def validate_recipe_bridge_descriptors() -> list[str]:
     """Cross-check every bridge against the real atomistic contract.
 
     Every `atomistic_basis` must name a descriptor that
-    `presage.ordering.contract.v3_descriptors()` actually declares, and no
-    bridge may claim a node assignment.
+    `presage.ordering.contract.v3_descriptors()` actually declares, no
+    bridge may claim a node assignment, and -- the specific inconsistency
+    this function was extended to catch -- every formula must actually
+    DERIVE from its declared `atomistic_basis` (the string must appear in
+    the formula), and must never reference a PER-EVENT mobility proxy
+    (any declared descriptor whose name ends `_proxy_M_T`) as if it were
+    the rate-limiting aggregate the bridge claims to use.
     """
     from presage.ordering.contract import v3_descriptors
 
-    known = {d.name for d in v3_descriptors()}
+    declared = v3_descriptors()
+    known = {d.name for d in declared}
+    per_event_proxy_names = {d.name for d in declared if d.name.endswith("_proxy_M_T")}
     problems: list[str] = []
     seen: set[str] = set()
     for bridge in RECIPE_BRIDGE_DESCRIPTORS:
@@ -148,6 +178,24 @@ def validate_recipe_bridge_descriptors() -> list[str]:
                 f"{bridge.name}: atomistic_basis {bridge.atomistic_basis!r} is not "
                 "a declared v3 descriptor"
             )
+        if bridge.atomistic_basis in per_event_proxy_names:
+            problems.append(
+                f"{bridge.name}: atomistic_basis {bridge.atomistic_basis!r} is a "
+                "PER-EVENT mobility proxy, not a rate-limiting aggregate"
+            )
+        if bridge.atomistic_basis not in bridge.formula:
+            problems.append(
+                f"{bridge.name}: formula does not reference its declared "
+                f"atomistic_basis {bridge.atomistic_basis!r} -- the formula and "
+                "the basis have drifted apart"
+            )
+        referenced_proxies = per_event_proxy_names & _formula_tokens(bridge.formula)
+        if referenced_proxies:
+            problems.append(
+                f"{bridge.name}: formula references per-event mobility proxy/proxies "
+                f"{sorted(referenced_proxies)} instead of its declared rate-limiting "
+                "aggregate basis"
+            )
         if bridge.assigned_to_v3_workflow_node is not False:
             problems.append(
                 f"{bridge.name}: a recipe-bridge descriptor must never be assigned "
@@ -156,6 +204,14 @@ def validate_recipe_bridge_descriptors() -> list[str]:
         if bridge.historical_outcome_values_used is not False:
             problems.append(f"{bridge.name}: must not use historical outcome values")
     return problems
+
+
+def _formula_tokens(formula: str) -> set[str]:
+    """Whitespace/punctuation-split tokens of a formula string, for a
+    plain substring-free membership check against known descriptor names."""
+    import re
+
+    return set(re.findall(r"[A-Za-z0-9_]+", formula))
 
 
 def recipe_bridge_payload() -> dict[str, Any]:
@@ -172,6 +228,8 @@ def recipe_bridge_payload() -> dict[str, Any]:
         ),
         "declared_direction": BRIDGE_DIRECTION,
         "declared_atomistic_basis": BRIDGE_ATOMISTIC_BASIS,
+        "bridge_mobility_name": BRIDGE_MOBILITY_NAME,
+        "bridge_mobility_definition": BRIDGE_MOBILITY_DEFINITION,
         "direction_choice_rationale": (
             "The FORWARD barrier (max(E_path) - E_initial) is the barrier an atom "
             "crosses escaping the as-deposited/burial configuration, which is "
