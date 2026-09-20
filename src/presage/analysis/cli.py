@@ -1,7 +1,8 @@
 """`presage analysis ...` subcommands.
 
-    extract-geometry   measure the relaxed production structures
-    geometry-contract  print what each geometry feature actually measures
+    extract-geometry         measure the relaxed production structures
+    geometry-contract        print what each geometry feature measures
+    build-recipe-descriptors freeze the label-blind recipe-physics matrix
 
 Both are CPU-only. Neither loads the UMA checkpoint, uses a campaign
 energy value, touches a synthesis recipe variable, or opens the curated
@@ -140,3 +141,122 @@ def geometry_contract() -> None:
         typer.echo(f"  rule:       {feature['applicability_rule']}")
         typer.echo("")
     typer.echo(json.dumps({"n_features": len(features)}))
+
+@analysis_app.command("build-recipe-descriptors")
+def build_recipe_descriptors_command(
+    descriptors: Annotated[
+        Path,
+        typer.Option("--descriptors", help="Frozen Stage-F descriptors.csv."),
+    ],
+    geometry: Annotated[
+        Path,
+        typer.Option("--geometry", help="Frozen geometry_features.csv."),
+    ],
+    composition_support: Annotated[
+        Path,
+        typer.Option(
+            "--composition-support",
+            help="PR3 composition_hypotheses.csv: the authoritative candidate "
+            "deposited-film support.",
+        ),
+    ],
+    output: Annotated[
+        Path, typer.Option("--output", help="Directory for the frozen matrix.")
+    ],
+    experiments: Annotated[
+        Path,
+        typer.Option(
+            "--experiments",
+            help="Canonical experiment table. ONLY allowlisted recipe columns "
+            "are read; an outcome-like column anywhere in it aborts the run.",
+        ),
+    ] = Path("data/processed/legacy_experiments.csv"),
+    provisional_pending_layer_repair: Annotated[
+        bool,
+        typer.Option(
+            "--provisional-pending-layer-repair",
+            help="Mark the output provisional because the surface-layer "
+            "repair has not been applied to the atomistic inputs yet.",
+        ),
+    ] = False,
+) -> None:
+    """Freeze the label-blind recipe-physics descriptor matrix.
+
+    Combines the frozen atomistic bases with historical deposition recipes
+    under a declared family of composition-accessibility kernels. No model
+    is fitted, no descriptor is selected, no correlation is computed, and no
+    experimental outcome is read -- the matrix is frozen BEFORE `eta_100` is
+    unsealed, which is the only thing that makes the later evaluation
+    meaningful.
+    """
+    from presage.analysis.recipe_descriptors import (
+        DescriptorContractError,
+        build_recipe_descriptors,
+        write_recipe_descriptors,
+    )
+    from presage.analysis.recipe_inputs import OutcomeLeakageError
+
+    for label, path in (
+        ("experiment table", experiments),
+        ("Stage-F descriptors", descriptors),
+        ("geometry features", geometry),
+        ("composition support", composition_support),
+    ):
+        if not path.is_file():
+            raise _fail(f"{label} not found: {path}")
+    try:
+        assert_safe_output_root(output)
+    except UnsafeOutputRootError as exc:
+        raise _fail(str(exc)) from exc
+
+    try:
+        result = build_recipe_descriptors(
+            experiments_path=experiments,
+            descriptors_path=descriptors,
+            geometry_path=geometry,
+            composition_support_path=composition_support,
+            provisional_pending_layer_repair=provisional_pending_layer_repair,
+            stage_f_manifest_path=descriptors.with_name("extraction_manifest.json"),
+            geometry_manifest_path=geometry.with_name("geometry_manifest.json"),
+        )
+    except (OutcomeLeakageError, DescriptorContractError) as exc:
+        raise _fail(str(exc)) from exc
+
+    manifest = write_recipe_descriptors(result, output)
+    typer.echo("PRESAGE recipe-physics descriptor factory")
+    typer.echo("=========================================")
+    typer.echo(f"experiments:               {manifest['n_experiments']}")
+    typer.echo(
+        f"recipe columns read:       {manifest['n_source_columns_read']}"
+        f" of {manifest['n_source_columns_available']}"
+    )
+    typer.echo(
+        f"descriptors before dedup:  {manifest['n_descriptors_before_dedup']}"
+    )
+    typer.echo(
+        f"descriptors after dedup:   {manifest['n_descriptors_after_dedup']}"
+    )
+    for family, count in manifest["descriptors_by_family"].items():
+        typer.echo(f"    {family:34s} {count}")
+    typer.echo(
+        f"exact aliases collapsed:   "
+        f"{manifest['n_exact_duplicate_aliases_collapsed']}"
+    )
+    typer.echo(f"constant / all-null:       "
+               f"{manifest['n_constant_descriptors']} / "
+               f"{manifest['n_all_null_descriptors']}")
+    typer.echo(
+        f"median missing fraction:   {manifest['median_missing_fraction']:.4f}"
+    )
+    typer.echo(f"issues:                    {len(result.issues)}")
+    typer.echo(
+        f"provisional:               "
+        f"{manifest['provisional_due_to_pending_layer_repair']}"
+    )
+    typer.echo("")
+    typer.echo(f"output: {output}")
+    typer.echo("")
+    typer.echo(
+        "No outcome was read: experiment_outcomes_read=false, "
+        "models_fitted=false, descriptor_selection_used_outcomes=false."
+    )
