@@ -1,0 +1,278 @@
+# PRESAGE Evaluation Contract
+
+The last stage: open the retrospective HER outcome and ask whether the
+frozen physics descriptor library relates to it.
+
+```
+descriptors frozen + hashed   (no outcome had been read)
+          |
+          v
+    open eta100
+          |
+          v
+  max |Spearman| over the whole library
+          |
+          v
+  is that maximum larger than searching the same
+  library on permuted outcomes would produce?
+```
+
+**This is a hypothesis-library evaluation, not supervised learning.** No
+model is trained. No coefficient is fitted. No descriptor is selected using
+eta100. The answer is a single selection-aware p-value for the whole search.
+
+---
+
+## eta100 — the frozen definition
+
+**eta100 is the iR-corrected HER overpotential at |j| = 100 mA/cm², on the
+AS-DEPOSITED catalyst.** Every constant was established from the CatBot
+Ni-Mo protocol (`Jotels/CatBot-2.1`) and the canonical PRESAGE provenance,
+and frozen before any outcome value was read.
+
+```
+I_target     = -0.100 A/cm² × 0.975 cm²  =  -0.0975 A      (cathodic)
+E_RHE        = raw `Working Electrode Voltage [V]`
+E_corrected  = E_raw − I_target·Rs       =  E_raw + 0.0975·Rs
+eta100_mV    = |E_corrected| × 1000
+```
+
+| Decision | Value | Source |
+| --- | --- | --- |
+| **Electrode area** | `A = 0.975 cm²` | CatBot Ni-Mo optimization protocol |
+| **Target current** | `-0.0975 A`, cathodic sign explicit | area × −100 mA/cm². The raw CSV records **total** `Current [A]`, so the area is applied **once**, to form the target. |
+| **Which sweep** | the **first / pre-stability** `Potential Linear Sweep` | PRESAGE's descriptors describe the synthesized film, so initial HER activity is the primary outcome |
+| **RHE reference** | `E_RHE = E_raw` | `reference_shift_vs_RHE_mV` is explicitly `0.0` for all 185; CatBot's BO setup also uses shift = 0 |
+| **iR** | Rs from the **first** `Galvanostatic EIS` group | historical CatBot `get_interpolation_EIS()` / `extract_GEIS_data_general_protocol()`, `use_GEIS_i_for_IR = 0` |
+
+Sweeps and EIS groups are identified as **ordered contiguous runs** of the
+step name, never by absolute step number — a GEIS spectrum is written as
+many consecutive one-frequency steps, so a contiguous run is one spectrum.
+The second, post-stability sweep is a different scientific quantity; it may
+later be extracted as a separately named secondary outcome but is **not**
+part of this evaluation.
+
+### The historical Rs estimator, reproduced
+
+From `Python/Live_data_analysis/analysis_scripts.py`:
+
+1. historical sign convention `Im = -Im_Z`;
+2. keep points with `Re_Z < 0.7 Ω`;
+3. take `abs(Im)` and select the **10 points nearest `Im = 0`**;
+4. fit `y = a·x + b` to those 10 points by minimizing the **sum of
+   perpendicular distances**, Nelder-Mead from `[0.6, 0]`;
+5. `Rs = -b/a`, the real-axis intercept;
+6. if `|a| < 0.5` the fit is too shallow to intercept meaningfully, so
+   `Rs = mean(Re_Z)` of those same 10 points.
+
+`abs(Im)` is the **selection** criterion; the **fit uses the signed `Im`**.
+That is what makes `-b/a` the real-axis intercept: fitting the folded
+`abs(Im)` of points straddling zero gives a V whose best straight line is
+nearly flat, which would push almost every spectrum into the `|a| < 0.5`
+fallback and leave the documented primary rule unreachable. Where the
+selected points lie on one side of zero the two readings coincide exactly,
+since negating every `y` negates both `a` and `b`.
+
+### Three deliberate departures from the historical code
+
+1. **No double area factor.** The historical helper multiplied by the
+   electrode area on top of a current that was already total current. That
+   normalization inconsistency is not reproduced; the physically correct
+   rule is preregistered instead.
+2. **A failed Rs is refused, not zeroed.** The historical runtime silently
+   set `Rs = 0` on failure, which turns a broken EIS spectrum into a
+   confidently wrong overpotential. Here it is a recorded QC issue.
+3. **The optimizer actually converges.** Scipy's default Nelder-Mead
+   tolerances stall in a flat region of the perpendicular-distance surface —
+   on a spectrum lying exactly on a line (true cost 0) they return `a ≈ 0` at
+   cost 0.5, which would be misreported as "too shallow to intercept". The
+   objective, method and start point are the historical ones; only the
+   stopping tolerance is tightened, plus one deterministic restart.
+
+### QC — refuse, never fabricate
+
+`missing_testing_file`, `testing_file_not_found`,
+`testing_file_hash_mismatch` (SHA256 against the canonical record),
+`malformed_testing_csv`, `missing_reference_metadata` (never defaulted to
+zero), `unsupported_reference_shift`, `missing_her_sweep_step`,
+`missing_first_geis_group`, `nonfinite_sweep_data`,
+`no_target_current_bracket` (never extrapolated),
+`ambiguous_target_crossings`, `series_resistance_unavailable`,
+`nonfinite_corrected_potential`.
+
+Both bracketing points, the interpolation weight, Rs and the fit
+coefficients are written per experiment, so every number can be audited from
+the outcome table alone.
+
+### Dataset facts (verified without opening outcomes)
+
+185 experiments; 174 with a testing trace and 11 without. Protocol labels:
+176 `testing_protocol_Ni_Mo`, 8
+`testing_protocol_Ni_Mo_upper_anodic_limit_0.4`, 1
+`testing_protocol_Ni_Cr_upper_anodic_limit_0.4_n_scans_100` — and that
+single Ni-Cr experiment is one of the 11 with no testing CSV, so **all 174
+traces are Ni-Mo protocols**. The number of valid eta100 values is not
+predicted: some traces may legitimately fail the bracket, EIS or QC rules.
+
+---
+
+## The preregistered primary test
+
+Everything below was fixed in `configs/evaluation_v1.yaml` while the project
+was still outcome-blind.
+
+### Eligibility — decided without outcome values
+
+Excluded: identity columns, all-null descriptors, constants, and anything
+with **< 80 % finite coverage** across the full frozen 185-row matrix.
+Nothing is excluded because of how it relates to eta100. Exact duplicates
+were already collapsed by the factory.
+
+A hard QC floor then requires **n_pair ≥ 139** (0.75 × 185) paired finite
+observations. Descriptors below it are not part of the primary search.
+
+Proportional groups (exact scalar multiples, *including sign reversals*)
+remain in the search. Because the statistic is a maximum of **absolute**
+rho, a scalar multiple or a sign flip cannot inflate it — they produce the
+same \|rho\|. Their information-equivalence is reported.
+
+### Statistic
+
+For every eligible descriptor, Spearman rho against eta100 over the
+pairwise-finite observations. Direction is **not** predeclared per
+descriptor, so the search statistic is
+
+```
+T_obs = max_j |rho_j|
+```
+
+with the signed rho of the winner reported alongside. Ties break
+lexicographically on descriptor id, deterministically.
+
+### The null is for the whole search
+
+10,000 permutations, seed **20260920**, permuting finite eta100 values
+**within campaign**. The three campaigns are sequential optimization runs
+with their own recipe and outcome distributions; a global shuffle would
+break that too, and a descriptor that merely tracks *which campaign* would
+then look significant. Within-campaign permutation destroys exactly the
+experiment-level link under test.
+
+Each permutation re-runs the **complete eligible-descriptor search** and
+keeps only its maximum, giving
+
+```
+p_global   = (1 + #{T_perm >= T_obs}) / 10001
+p_FWER,j   = (1 + #{T_perm >= |rho_j|}) / 10001
+```
+
+Both come from the same max-statistic null. Uncorrected per-descriptor
+p-values are never the main evidence and are not reported as such.
+
+The search is vectorized — descriptor ranks never change under permutation,
+so they are standardized once and each permutation is a matrix product — and
+a test asserts it agrees with a brute-force `scipy.stats.spearmanr` loop.
+
+---
+
+## Secondary analyses — descriptive, not confirmatory
+
+For the top 20 descriptors by \|rho\| only:
+
+* **Kendall tau-b**, signed, with paired n.
+* **Stratified bootstrap**: 2,000 replicates, seed 20260921, resampling
+  experiments with replacement *within* each campaign; percentile 95 % CI.
+* **Top-tail behaviour**: the best-performing experiments are the **lowest
+  20 %** of finite eta100 (lower overpotential is better); ROC-AUC oriented
+  by each descriptor's own observed Spearman sign.
+
+> These descriptors were chosen **by** the primary search. The intervals are
+> therefore **not selection-corrected**, and the AUC orientation is
+> presentation, not a predeclared direction. None of this is a second
+> confirmatory test.
+
+---
+
+## Controls and how to read them
+
+The report summarizes each descriptor family separately —
+`recipe_scalar`, `composition_weighted_atomistic`,
+`atomistic_recipe_interaction`, `thermodynamic_accessibility`,
+`joint_score`, `composition_kernel_shape` — and names the best recipe-only
+scalar, the best atomistic-containing descriptor, and the best
+uniform-kernel negative control.
+
+**Beating zero correlation is not evidence of usefulness.** The interesting
+questions are whether the global permutation test rejects the frozen-library
+null at all, and whether physics-containing descriptors carry anything
+beyond trivial recipe/process variables.
+
+> Comparing the best atomistic-containing descriptor to the best recipe-only
+> scalar is a **diagnostic, not a conditional or incremental-information
+> test, and not a causal claim.** Neither is fitted and no model controls
+> one for the other.
+
+---
+
+## The frozen-input gate
+
+`presage evaluation run` verifies, **before reading any outcome value**:
+
+* `experiment_descriptors.csv`, `descriptor_registry.csv` and
+  `recipe_descriptor_manifest.json` hash exactly as frozen;
+* the manifest's recorded Stage-F and geometry hashes match the contract;
+* the manifest is **not** provisional;
+* the manifest's own anti-leakage flags are all false;
+* experiment identities are present and unique;
+* the experiment and descriptor counts are the frozen 185 × 5361.
+
+Any mismatch aborts. There is no flag to skip it: a selection-aware p-value
+is only meaningful for the exact library it was registered against.
+
+---
+
+## Isolation
+
+Outcomes enter the project only in `src/presage/evaluation/`. That package
+imports nothing from `presage.analysis`, `presage.ensemble` or the
+campaign materialization modules, and none of them import it — a test
+asserts this on the live import graph, so the freeze is a structural
+property rather than a claim about commit order. `presage.ingest` keeps its
+own contract of never computing a performance metric.
+
+---
+
+## Outputs
+
+```
+evaluation/outcomes.csv              experiment, campaign, eta100, status, provenance
+evaluation/outcome_issues.csv        machine-readable QC
+evaluation/outcome_manifest.json
+
+evaluation/descriptor_associations.csv   rho, |rho|, paired n, p_FWER, registry metadata
+evaluation/top20.csv                     shortlist + secondary analyses
+evaluation/permutation_null.npz          the 10,000 max statistics
+evaluation/evaluation_manifest.json
+evaluation/report.md
+```
+
+Manifests are written last, as completion markers.
+
+---
+
+## Limitations
+
+1. **Retrospective association on 185 experiments. Not causation**, and not
+   prospective validation.
+2. The campaigns are **sequential BO runs**, not a randomized design. The
+   within-campaign permutation respects that structure but cannot remove
+   the confounding it creates.
+3. A descriptor surviving the FWER correction has survived *this* library's
+   multiplicity, not every analysis that could have been run.
+4. **eta100 is conditional on its frozen definition.** A different choice
+   of sweep (pre- vs post-stability), area, reference convention or iR
+   treatment would produce a different target and could reorder the results.
+   The definition above is preregistered and the config refuses to run under
+   any other.
+5. **Only initial activity is tested.** Post-stability performance is a
+   separate outcome that this evaluation does not address.
