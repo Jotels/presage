@@ -91,6 +91,15 @@ def run_command(
     registry: Annotated[Path, typer.Option("--registry")],
     descriptor_manifest: Annotated[Path, typer.Option("--descriptor-manifest")],
     outcomes: Annotated[Path, typer.Option("--outcomes")],
+    outcome_manifest: Annotated[
+        Path,
+        typer.Option(
+            "--outcome-manifest",
+            help="The outcome_manifest.json written by `extract-outcomes`. "
+            "Required: `run` verifies outcomes.csv against it before "
+            "trusting a single eta100 value.",
+        ),
+    ],
     output: Annotated[Path, typer.Option("--output")],
     config: Annotated[Path, typer.Option("--config")] = _DEFAULT_CONFIG,
 ) -> None:
@@ -98,7 +107,9 @@ def run_command(
 
     Aborts before reading any outcome value if the descriptor matrix,
     registry or manifest is not the frozen, non-provisional library the
-    contract was registered against.
+    contract was registered against, and again before trusting an eta100
+    value if `outcomes.csv` is not exactly what `outcome_manifest.json`
+    says the audited extractor wrote.
     """
     from presage.evaluation.report import (
         FrozenInputError,
@@ -112,6 +123,7 @@ def run_command(
         ("descriptor registry", registry),
         ("descriptor manifest", descriptor_manifest),
         ("outcome table", outcomes),
+        ("outcome manifest", outcome_manifest),
         ("config", config),
     ):
         if not path.is_file():
@@ -124,6 +136,7 @@ def run_command(
             registry_path=registry,
             descriptor_manifest_path=descriptor_manifest,
             outcomes_path=outcomes,
+            outcome_manifest_path=outcome_manifest,
         )
     except FrozenInputError as exc:
         raise _fail(f"frozen-input check failed: {exc}") from exc

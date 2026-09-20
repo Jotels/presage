@@ -37,12 +37,27 @@ was read, and none of it is inferred at runtime:
 WHERE THIS DEPARTS FROM THE HISTORICAL CODE, DELIBERATELY
 =========================================================
 
+The Rs estimator below implements the HISTORICAL CATBOT Rs ESTIMATOR
+DEFINITION/OBJECTIVE -- same sign convention, same point-selection rule,
+same perpendicular-distance objective, same optimizer and start point --
+WITH A PREREGISTERED DETERMINISTIC NUMERICAL STABILIZATION (tightened
+Nelder-Mead tolerances plus one deterministic restart; see
+`estimate_series_resistance`). It is not a byte-for-byte reproduction of the
+historical runtime's numerics, and is not described as one anywhere in this
+module.
+
+Three departures are deliberate:
+
 1. The historical helper applied an extra area factor on top of a current
    that was already total current. That normalization inconsistency is not
    reproduced; the physically correct rule is preregistered instead.
 2. The historical runtime silently set Rs = 0 when estimation failed. Here a
    failed estimate is a recorded refusal, because a silent zero would turn a
    broken measurement into a confidently wrong overpotential.
+3. Scipy's default Nelder-Mead tolerances stall short of the historical
+   OBJECTIVE's own optimum on a clean spectrum (see below); the tolerance is
+   tightened and the fit restarted once, deterministically, so the stated
+   objective is actually minimized.
 
 Nothing is ever extrapolated, defaulted or imputed. An experiment whose
 trace cannot support the definition gets a machine-readable issue and a
@@ -112,6 +127,25 @@ REQUIRED_EXPERIMENT_COLUMNS: tuple[str, ...] = (
     "testing_csv_sha256",
     "testing_protocol",
     "reference_shift_vs_RHE_mV",
+)
+
+# The eta100 semantics above were established for the Ni-Mo testing
+# protocols. Of the 185 canonical experiments, 176 carry
+# `testing_protocol_Ni_Mo` and 8 carry
+# `testing_protocol_Ni_Mo_upper_anodic_limit_0.4`; both are the same HER
+# polarization/EIS/stability sequence under a different upper anodic limit
+# for the earlier CV/ECSA steps, which does not touch the first LSV or the
+# first GEIS group this extraction reads. The single
+# `testing_protocol_Ni_Cr_upper_anodic_limit_0.4_n_scans_100` experiment in
+# this dataset has no testing CSV at all, so it never reaches this check in
+# practice -- but an experiment under an unsupported protocol that DOES have
+# a trace is refused rather than silently run through Ni-Mo semantics that
+# were never established for it.
+SUPPORTED_TESTING_PROTOCOLS: frozenset[str] = frozenset(
+    {
+        "testing_protocol_Ni_Mo",
+        "testing_protocol_Ni_Mo_upper_anodic_limit_0.4",
+    }
 )
 
 # The four decisions the contract froze. The config must agree with what is
@@ -281,7 +315,8 @@ def _perpendicular_cost(
 def estimate_series_resistance(
     re_z: np.ndarray, im_z: np.ndarray
 ) -> tuple[float, dict[str, Any]]:
-    """Rs by the historical CatBot algorithm, reproduced exactly.
+    """Rs via the historical CatBot Rs estimator DEFINITION/OBJECTIVE, with
+    a preregistered deterministic numerical stabilization.
 
     From `CatBot-2.1 Python/Live_data_analysis/analysis_scripts.py`,
     `get_interpolation_EIS`:
@@ -303,6 +338,13 @@ def estimate_series_resistance(
     primary rule unreachable. Where the selected points happen to lie on one
     side of zero the two readings coincide exactly, since negating every `y`
     negates both `a` and `b` and leaves `-b/a` unchanged.
+
+    The sign convention, point-selection rule (`abs(Im)`), the fit's
+    objective (signed-`Im` perpendicular distance) and its optimizer/start
+    point are the historical ones, UNCHANGED. Only the numerical tolerance
+    is tightened and the fit restarted once -- a deliberate, deterministic
+    stabilization documented at `NELDER_MEAD_OPTIONS`, not a reproduction of
+    the historical runtime's own convergence behaviour.
 
     Raises `SeriesResistanceError` rather than returning 0.0 on failure --
     a silent zero would convert a broken EIS spectrum into a confidently
@@ -472,6 +514,21 @@ def extract_outcomes(
             )
             continue
 
+        # An experiment WITH a testing CSV must be one of the protocols the
+        # eta100 semantics were established for. This never changes the
+        # outcome of an experiment that has no testing CSV, even if its
+        # protocol label is Ni-Cr.
+        protocol = record["testing_protocol"]
+        if protocol not in SUPPORTED_TESTING_PROTOCOLS:
+            refuse(
+                "unsupported_testing_protocol",
+                f"testing_protocol {protocol!r} is not one of the "
+                f"established Ni-Mo protocols "
+                f"{sorted(SUPPORTED_TESTING_PROTOCOLS)}; the preregistered "
+                "eta100 semantics were established only for those",
+            )
+            continue
+
         path = legacy_root / relative
         if not path.is_file():
             refuse(
@@ -486,7 +543,15 @@ def extract_outcomes(
         # Coerced to text deliberately: an all-digit hash round-trips through
         # CSV as an integer, and a skipped comparison is an unverified file.
         recorded = "" if pd.isna(raw_recorded) else str(raw_recorded).strip().lower()
-        if recorded and observed.lower() != recorded:
+        if not recorded:
+            refuse(
+                "missing_testing_file_hash",
+                "the testing CSV exists on disk but the canonical "
+                "testing_csv_sha256 is absent; refusing to read an "
+                "unverifiable trace",
+            )
+            continue
+        if observed.lower() != recorded:
             refuse(
                 "testing_file_hash_mismatch",
                 f"testing CSV sha256 {observed} does not match the canonical "
@@ -632,7 +697,8 @@ def _manifest(
             "rhe_reference": "E_RHE = raw Working Electrode Voltage [V]; the "
             "recorded reference_shift_vs_RHE_mV must be present and 0.0",
             "ir_correction": "Rs from the first Galvanostatic EIS group via "
-            "the historical CatBot perpendicular-distance estimator; "
+            "the historical CatBot Rs estimator definition/objective, with "
+            "a preregistered deterministic numerical stabilization; "
             "E_corrected = E_raw - I*Rs",
             "eta100_mV": "abs(E_corrected) * 1000",
             "rs_estimator": {

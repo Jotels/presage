@@ -52,9 +52,12 @@ The second, post-stability sweep is a different scientific quantity; it may
 later be extracted as a separately named secondary outcome but is **not**
 part of this evaluation.
 
-### The historical Rs estimator, reproduced
+### The historical Rs estimator: definition preserved, numerics stabilized
 
-From `Python/Live_data_analysis/analysis_scripts.py`:
+This is the historical CatBot Rs estimator's DEFINITION and OBJECTIVE --
+not a byte-for-byte reproduction of the historical runtime's own numerics
+(see the third departure below). From
+`Python/Live_data_analysis/analysis_scripts.py`:
 
 1. historical sign convention `Im = -Im_Z`;
 2. keep points with `Re_Z < 0.7 Ω`;
@@ -91,10 +94,13 @@ since negating every `y` negates both `a` and `b`.
 
 ### QC — refuse, never fabricate
 
-`missing_testing_file`, `testing_file_not_found`,
-`testing_file_hash_mismatch` (SHA256 against the canonical record),
-`malformed_testing_csv`, `missing_reference_metadata` (never defaulted to
-zero), `unsupported_reference_shift`, `missing_her_sweep_step`,
+`missing_testing_file`, `unsupported_testing_protocol` (a testing CSV
+exists under a protocol the eta100 semantics were not established for),
+`testing_file_not_found`, `missing_testing_file_hash` (a testing CSV exists
+but the canonical `testing_csv_sha256` is absent -- refused *before* the CSV
+is parsed), `testing_file_hash_mismatch` (SHA256 against the canonical
+record), `malformed_testing_csv`, `missing_reference_metadata` (never
+defaulted to zero), `unsupported_reference_shift`, `missing_her_sweep_step`,
 `missing_first_geis_group`, `nonfinite_sweep_data`,
 `no_target_current_bracket` (never extrapolated),
 `ambiguous_target_crossings`, `series_resistance_unavailable`,
@@ -113,6 +119,14 @@ the outcome table alone.
 single Ni-Cr experiment is one of the 11 with no testing CSV, so **all 174
 traces are Ni-Mo protocols**. The number of valid eta100 values is not
 predicted: some traces may legitimately fail the bracket, EIS or QC rules.
+
+As a safety net, extraction still checks `testing_protocol` against
+`SUPPORTED_TESTING_PROTOCOLS` (`testing_protocol_Ni_Mo` and
+`testing_protocol_Ni_Mo_upper_anodic_limit_0.4`) for every experiment that
+DOES have a testing CSV, refusing with `unsupported_testing_protocol`
+otherwise. This never changes the outcome of an experiment with no testing
+CSV, even one carrying the Ni-Cr label — that stays a
+`missing_testing_file` outcome.
 
 ---
 
@@ -149,6 +163,13 @@ T_obs = max_j |rho_j|
 with the signed rho of the winner reported alongside. Ties break
 lexicographically on descriptor id, deterministically.
 
+`T_obs` and the reported winner are computed **only over primary-eligible
+descriptors** (coverage-eligible AND meeting the paired-n floor). The full
+`descriptor_associations.csv` still lists every coverage-eligible descriptor
+with its `primary_eligible` flag, so a descriptor that fails the paired-n
+floor remains visible for audit -- but it can never be reported as the
+primary winner, and it never appears in the "Top descriptors" table.
+
 ### The null is for the whole search
 
 10,000 permutations, seed **20260920**, permuting finite eta100 values
@@ -177,14 +198,19 @@ a test asserts it agrees with a brute-force `scipy.stats.spearmanr` loop.
 
 ## Secondary analyses — descriptive, not confirmatory
 
-For the top 20 descriptors by \|rho\| only:
+For the top 20 **primary-eligible** descriptors by \|rho\| only:
 
 * **Kendall tau-b**, signed, with paired n.
 * **Stratified bootstrap**: 2,000 replicates, seed 20260921, resampling
   experiments with replacement *within* each campaign; percentile 95 % CI.
 * **Top-tail behaviour**: the best-performing experiments are the **lowest
   20 %** of finite eta100 (lower overpotential is better); ROC-AUC oriented
-  by each descriptor's own observed Spearman sign.
+  by each descriptor's own observed Spearman sign. Both the positive
+  ("best") and negative ("rest") classes are restricted to experiments with
+  a **real, finite eta100** -- an experiment with no valid outcome is never
+  counted as a negative just because its descriptor value happens to be
+  finite. The descriptor's own non-finite values are still pairwise
+  excluded within that restricted set.
 
 > These descriptors were chosen **by** the primary search. The intervals are
 > therefore **not selection-corrected**, and the AUC orientation is
@@ -228,6 +254,44 @@ beyond trivial recipe/process variables.
 
 Any mismatch aborts. There is no flag to skip it: a selection-aware p-value
 is only meaningful for the exact library it was registered against.
+
+---
+
+## The outcome provenance chain
+
+Freezing the descriptor library before eta100 exists does not, by itself,
+guarantee that the outcome table `evaluation run` reads later is the one
+`extract-outcomes` actually produced. `data/processed/legacy_experiments.csv`
+contains no HER outcome, so its SHA256 was frozen alongside the descriptor
+hashes -- `legacy_experiments_sha256` in `configs/evaluation_v1.yaml` --
+while the project was still outcome-blind.
+
+`evaluation run` requires `--outcome-manifest <outcome_manifest.json>` and,
+before trusting a single eta100 value, verifies:
+
+* `outcome_manifest.json`'s own `output_sha256["outcomes.csv"]` matches the
+  actual `outcomes.csv` on disk -- the outcome table has not been hand-edited
+  since it was written;
+* the outcome manifest's `experiment_table_sha256` matches the frozen
+  `legacy_experiments_sha256` -- the outcomes were extracted from the exact
+  canonical, outcome-free experiment table, not a different or edited copy;
+* `eta100_semantics_established` is `true` in the outcome manifest;
+* `outcome_schema_version` matches the frozen `expected_outcome_schema_version`;
+* the outcome table has **exactly one row per frozen-matrix experiment** --
+  no missing IDs, no extra IDs, no duplicates -- joined by a
+  `validate="one_to_one"` merge so a silent many-to-one expansion is
+  impossible;
+* `campaign` in the outcome table agrees with `campaign` in the descriptor
+  matrix for every experiment;
+* a **finite** eta100 appears only on rows whose extraction `status` is
+  `"ok"`, and every non-`"ok"` row has a **missing** eta100.
+
+This does **not** mean eta100 values are preregistered or frozen before
+being observed -- they are read after the descriptor library, by
+definition. It means the evaluation consumes exactly the audited extractor's
+output and cannot silently consume a hand-edited substitute. The verified
+outcome-manifest hash and the checks above are recorded under
+`outcome_provenance` in `evaluation_manifest.json`.
 
 ---
 

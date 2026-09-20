@@ -158,6 +158,145 @@ def verify_frozen_inputs(
     }
 
 
+# --- The outcome provenance chain -------------------------------------------
+
+
+def verify_outcome_provenance(
+    *,
+    config: EvaluationConfig,
+    outcomes_path: Path,
+    outcome_manifest_path: Path,
+    matrix: pd.DataFrame,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Verify `outcomes.csv` is exactly what the audited extractor wrote,
+    then align it 1:1 to the frozen matrix's experiment order.
+
+    This does NOT mean eta100 was frozen before being observed -- outcomes
+    are, definitionally, read after the descriptor library. It means the
+    evaluation consumes exactly the extractor's own output and cannot
+    silently consume a hand-edited substitute: the outcome table's own hash,
+    the experiment table it was built from, and its extraction semantics are
+    all checked against `outcome_manifest.json` before a single eta100 value
+    is trusted.
+    """
+    expected = config.frozen
+    outcome_manifest = json.loads(outcome_manifest_path.read_text())
+
+    observed_outcomes_hash = sha256_file(outcomes_path)
+    recorded_outcomes_hash = (outcome_manifest.get("output_sha256") or {}).get(
+        "outcomes.csv"
+    )
+    if recorded_outcomes_hash != observed_outcomes_hash:
+        raise FrozenInputError(
+            f"outcomes.csv sha256 is {observed_outcomes_hash} but the outcome "
+            f"manifest recorded {recorded_outcomes_hash!r} for it; the outcome "
+            "table on disk is not exactly what the audited extractor wrote."
+        )
+
+    expected_experiment_table_hash = expected.get("legacy_experiments_sha256")
+    observed_experiment_table_hash = outcome_manifest.get("experiment_table_sha256")
+    if (
+        expected_experiment_table_hash
+        and observed_experiment_table_hash != expected_experiment_table_hash
+    ):
+        raise FrozenInputError(
+            "the outcome manifest was built from experiment table sha256 "
+            f"{observed_experiment_table_hash!r}, but the contract froze "
+            f"{expected_experiment_table_hash!r}: eta100 was extracted from a "
+            "different (or edited) canonical experiment table."
+        )
+
+    if not outcome_manifest.get("eta100_semantics_established"):
+        raise FrozenInputError(
+            "the outcome manifest reports eta100_semantics_established=false; "
+            "eta100 was not extracted under the preregistered definition."
+        )
+
+    expected_schema = expected.get("expected_outcome_schema_version")
+    observed_schema = outcome_manifest.get("outcome_schema_version")
+    if expected_schema is not None and observed_schema != expected_schema:
+        raise FrozenInputError(
+            f"the outcome manifest reports outcome_schema_version="
+            f"{observed_schema!r}, but the contract expects "
+            f"{expected_schema!r}."
+        )
+
+    outcomes = pd.read_csv(outcomes_path)
+    for column in ("experiment_id", "campaign", "eta100_mV", "status"):
+        if column not in outcomes.columns:
+            raise FrozenInputError(f"the outcome table has no {column!r} column")
+    outcomes = outcomes.copy()
+    outcomes["experiment_id"] = outcomes["experiment_id"].astype(str)
+
+    if outcomes["experiment_id"].duplicated().any():
+        duplicates = sorted(
+            outcomes.loc[outcomes["experiment_id"].duplicated(), "experiment_id"]
+        )
+        raise FrozenInputError(
+            f"duplicate experiment IDs in the outcome table: {duplicates}"
+        )
+
+    matrix_ids = matrix["experiment_id"].astype(str)
+    matrix_id_set = set(matrix_ids)
+    outcome_id_set = set(outcomes["experiment_id"])
+    if matrix_id_set != outcome_id_set:
+        missing = sorted(matrix_id_set - outcome_id_set)
+        extra = sorted(outcome_id_set - matrix_id_set)
+        raise FrozenInputError(
+            "the outcome table's experiment IDs do not exactly match the "
+            f"frozen matrix's: missing={missing}, extra={extra}"
+        )
+
+    status_ok = outcomes["status"] == "ok"
+    eta_finite = np.isfinite(outcomes["eta100_mV"].to_numpy(dtype=float))
+    if bool((status_ok & ~eta_finite).any()):
+        bad = sorted(outcomes.loc[status_ok & ~eta_finite, "experiment_id"])
+        raise FrozenInputError(
+            f"experiments {bad} report extraction status 'ok' but a "
+            "non-finite eta100"
+        )
+    if bool((~status_ok & eta_finite).any()):
+        bad = sorted(outcomes.loc[~status_ok & eta_finite, "experiment_id"])
+        raise FrozenInputError(
+            f"experiments {bad} report a finite eta100 despite a non-'ok' "
+            "extraction status; a refused extraction must never carry a value"
+        )
+
+    # A validated one-to-one join: both sides are already proven unique and
+    # identically keyed above, so this can never silently expand rows.
+    identity = pd.DataFrame(
+        {"experiment_id": matrix_ids, "campaign": matrix["campaign"].astype(str)}
+    )
+    aligned = identity.merge(
+        outcomes[["experiment_id", "campaign", "eta100_mV"]],
+        on="experiment_id",
+        how="left",
+        suffixes=("", "_outcome"),
+        validate="one_to_one",
+    )
+    mismatched_campaign = aligned["campaign"] != aligned["campaign_outcome"]
+    if mismatched_campaign.any():
+        bad = sorted(aligned.loc[mismatched_campaign, "experiment_id"])
+        raise FrozenInputError(
+            f"experiments {bad} record a different campaign in the outcome "
+            "table than in the descriptor matrix"
+        )
+
+    y = aligned["eta100_mV"].to_numpy(dtype=float)
+    provenance = {
+        "outcome_manifest_sha256": sha256_file(outcome_manifest_path),
+        "outcomes_csv_sha256": observed_outcomes_hash,
+        "experiment_table_sha256": observed_experiment_table_hash,
+        "eta100_semantics_established": outcome_manifest.get(
+            "eta100_semantics_established"
+        ),
+        "outcome_schema_version": observed_schema,
+        "n_outcome_rows": int(len(outcomes)),
+        "n_matrix_rows": int(len(matrix)),
+    }
+    return y, provenance
+
+
 # --- Eligibility, decided without outcome values ---------------------------
 
 
@@ -226,6 +365,7 @@ def run_evaluation(
     registry_path: Path,
     descriptor_manifest_path: Path,
     outcomes_path: Path,
+    outcome_manifest_path: Path,
 ) -> EvaluationResult:
     """The preregistered evaluation, gate first, outcome values last."""
     matrix = pd.read_csv(matrix_path)
@@ -243,20 +383,12 @@ def run_evaluation(
     )
 
     # --- only now is an outcome value read ---------------------------
-    outcomes = pd.read_csv(outcomes_path)
-    for column in ("experiment_id", "eta100_mV"):
-        if column not in outcomes.columns:
-            raise FrozenInputError(f"the outcome table has no {column!r} column")
-    merged = matrix[list(IDENTITY_COLUMNS)].merge(
-        outcomes[["experiment_id", "eta100_mV"]].assign(
-            experiment_id=lambda f: f["experiment_id"].astype(str)
-        ),
-        left_on=matrix["experiment_id"].astype(str),
-        right_on="experiment_id",
-        how="left",
-        suffixes=("", "_outcome"),
+    y, outcome_provenance = verify_outcome_provenance(
+        config=config,
+        outcomes_path=outcomes_path,
+        outcome_manifest_path=outcome_manifest_path,
+        matrix=matrix,
     )
-    y = merged["eta100_mV"].to_numpy(dtype=float)
     campaigns = matrix["campaign"].astype(str).to_numpy()
     n_valid = int(np.isfinite(y).sum())
     if n_valid == 0:
@@ -306,6 +438,7 @@ def run_evaluation(
         matrix=matrix,
         y=y,
         campaigns=campaigns,
+        outcome_provenance=outcome_provenance,
     )
     report = _render_report(
         config=config,
@@ -338,7 +471,16 @@ def _secondary_analyses(
     """
     bootstrap = config.secondary["bootstrap"]
     fraction = float(config.secondary["top_tail"]["fraction"])
-    best = stat.top_tail_mask(y, fraction)
+    # `top_tail_mask` already puts False everywhere eta100 is missing, but
+    # `roc_auc`'s negative class is "everything not flagged True" -- so an
+    # experiment with NO real outcome would otherwise be silently counted as
+    # a negative whenever its descriptor value happens to be finite. Both
+    # classes are therefore restricted to experiments with a real, finite
+    # eta100 BEFORE roc_auc ever sees them; the descriptor's own non-finite
+    # values are still pairwise excluded within that restricted set by
+    # roc_auc itself.
+    outcome_finite = np.isfinite(y)
+    best = stat.top_tail_mask(y, fraction)[outcome_finite]
     rows = []
     for record in shortlist.to_dict("records"):
         column = str(record["column_name"])
@@ -354,7 +496,7 @@ def _secondary_analyses(
         # Orient by the OBSERVED Spearman sign, for description only: the
         # direction was not predeclared, so this is presentation, not a test.
         sign = -1.0 if float(record["spearman_rho"]) > 0 else 1.0
-        auc, n_pos, n_neg = stat.roc_auc(sign * x, best)
+        auc, n_pos, n_neg = stat.roc_auc(sign * x[outcome_finite], best)
         rows.append(
             {
                 **record,
@@ -432,13 +574,34 @@ def _manifest(
     matrix: pd.DataFrame,
     y: np.ndarray,
     campaigns: np.ndarray,
+    outcome_provenance: dict[str, Any],
 ) -> dict[str, Any]:
     finite = np.isfinite(y)
     by_campaign = {
         campaign: int(((campaigns == campaign) & finite).sum())
         for campaign in sorted(set(campaigns.tolist()))
     }
-    best = associations.iloc[0]
+    # The winner MUST come from primary-eligible descriptors: `associations`
+    # is sorted by |rho| across ALL coverage-eligible descriptors (including
+    # ones that fail the paired-n floor), so its first row is not
+    # necessarily T_obs's descriptor. `primary.best_index` is the index
+    # `run_primary_test` itself selected the maximum from -- always
+    # eligible, by construction -- so the winner is looked up by that exact
+    # descriptor id rather than recomputed from a sorted, mixed-eligibility
+    # table.
+    best_column = eligibility.columns[primary.best_index]
+    best_rows = associations.loc[associations["column_name"] == best_column]
+    if best_rows.empty:  # pragma: no cover - defensive, cannot happen
+        raise RuntimeError(
+            f"the primary winner column {best_column!r} is missing from the "
+            "association table"
+        )
+    best = best_rows.iloc[0]
+    if not bool(best["primary_eligible"]):  # pragma: no cover - defensive
+        raise RuntimeError(
+            f"the primary winner {best_column!r} is not marked "
+            "primary_eligible; run_primary_test's own invariant was violated"
+        )
     return {
         "evaluation_schema_version": EVALUATION_SCHEMA_VERSION,
         "generated_at": datetime.now(UTC).isoformat(),
@@ -477,6 +640,7 @@ def _manifest(
         },
         "family_summary": _family_summary(associations, config.families),
         "controls": _controls(associations),
+        "outcome_provenance": outcome_provenance,
         "interpretation": (
             "Retrospective rank association on 185 historical experiments. "
             "Association is not causation; no descriptor was fitted, and "
@@ -531,12 +695,14 @@ def _render_report(
         "This p-value is for the WHOLE SEARCH: every permutation re-ran the "
         "complete eligible-descriptor search and kept only its maximum.",
         "",
-        "## Top descriptors (FWER-adjusted against the same max-stat null)",
+        "## Top descriptors (primary-eligible only, FWER-adjusted against "
+        "the same max-stat null)",
         "",
         "| column | family | rho | paired n | p_FWER |",
         "| --- | --- | --- | --- | --- |",
     ]
-    for record in associations.head(20).to_dict("records"):
+    primary_eligible_rows = associations[associations["primary_eligible"]]
+    for record in primary_eligible_rows.head(20).to_dict("records"):
         lines.append(
             f"| `{record['column_name']}` | {record.get('descriptor_family')} | "
             f"{record['spearman_rho']:+.4f} | {int(record['paired_n'])} | "

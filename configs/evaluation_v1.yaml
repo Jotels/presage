@@ -22,6 +22,15 @@ frozen_inputs:
   expected_n_experiments: 185
   expected_n_descriptors: 5361
   require_non_provisional: true
+  # The canonical experiment table `extract-outcomes` reads. This file
+  # contains NO HER outcome (see docs/catbot_legacy_semantics.md and
+  # src/presage/ingest/), so freezing its hash here, before eta100 was ever
+  # opened, does not touch outcome-blindness. `evaluation run` checks it
+  # against the outcome manifest's own `experiment_table_sha256` so eta100
+  # cannot be extracted from a different or edited copy of that table.
+  legacy_experiments_sha256: 11289ddf604921a4e9e2e074d47f2f262c348b849dfb1bb06a007f6edae108ce
+  # Must match `OUTCOME_SCHEMA_VERSION` in src/presage/evaluation/outcomes.py.
+  expected_outcome_schema_version: 2
 
 # --- Descriptor eligibility. Decided WITHOUT looking at outcome values. --
 eligibility:

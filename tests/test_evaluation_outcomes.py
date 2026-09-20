@@ -454,6 +454,36 @@ def test_an_all_digit_recorded_hash_is_still_compared(synthetic, tmp_path):
     assert result.outcomes.iloc[0]["status"] == "testing_file_hash_mismatch"
 
 
+def test_an_absent_canonical_hash_is_refused_before_the_csv_is_parsed(
+    synthetic, tmp_path
+):
+    """A testing CSV that exists on disk but carries no canonical hash to
+    check against must never be trusted -- and must never even be parsed."""
+    experiments = _single(
+        tmp_path, synthetic["legacy"], synthetic["relative"], None
+    )
+    result = _extract(synthetic, experiments_path=experiments)
+    row = result.outcomes.iloc[0]
+    assert row["status"] == "missing_testing_file_hash"
+    assert pd.isna(row["eta100_mV"])
+    # The file WAS resolved and hashed for provenance, but never parsed:
+    # every field that only exists after `pd.read_csv` on the trace is null.
+    assert row["testing_csv_sha256_observed"] == synthetic["digest"]
+    assert row["n_her_sweep_groups"] is None
+    assert row["n_eis_groups"] is None
+    assert any(
+        i.issue_code == "missing_testing_file_hash" for i in result.issues
+    )
+
+
+def test_an_empty_string_recorded_hash_is_also_refused(synthetic, tmp_path):
+    experiments = _single(
+        tmp_path, synthetic["legacy"], synthetic["relative"], "   "
+    )
+    result = _extract(synthetic, experiments_path=experiments)
+    assert result.outcomes.iloc[0]["status"] == "missing_testing_file_hash"
+
+
 def test_missing_reference_metadata_is_refused_never_defaulted(synthetic, tmp_path):
     experiments = _single(
         tmp_path,
@@ -568,6 +598,76 @@ def test_a_file_absent_from_disk_is_reported(tmp_path):
         semantics=_semantics(),
     )
     assert result.outcomes.iloc[0]["status"] == "testing_file_not_found"
+
+
+# --- Protocol safety ----------------------------------------------------------
+
+
+def test_an_unsupported_protocol_WITH_a_testing_csv_is_refused(synthetic, tmp_path):
+    """The eta100 semantics were established for Ni-Mo protocols only. An
+    experiment that DOES have a testing CSV under a different protocol must
+    be refused rather than silently run through Ni-Mo semantics."""
+    experiments = _single(
+        tmp_path,
+        synthetic["legacy"],
+        synthetic["relative"],
+        synthetic["digest"],
+        testing_protocol="testing_protocol_Ni_Cr_upper_anodic_limit_0.4_n_scans_100",
+    )
+    result = _extract(synthetic, experiments_path=experiments)
+    row = result.outcomes.iloc[0]
+    assert row["status"] == "unsupported_testing_protocol"
+    assert pd.isna(row["eta100_mV"])
+    # Refused before the trace was ever parsed.
+    assert row["n_her_sweep_groups"] is None
+    assert any(
+        i.issue_code == "unsupported_testing_protocol" for i in result.issues
+    )
+
+
+def test_the_upper_anodic_limit_ni_mo_variant_is_supported(synthetic, tmp_path):
+    """The second Ni-Mo protocol label (176 vs 8 of the 185 experiments)
+    must NOT be refused: only the non-Ni-Mo label is out of scope."""
+    experiments = _single(
+        tmp_path,
+        synthetic["legacy"],
+        synthetic["relative"],
+        synthetic["digest"],
+        testing_protocol="testing_protocol_Ni_Mo_upper_anodic_limit_0.4",
+    )
+    result = _extract(synthetic, experiments_path=experiments)
+    assert result.outcomes.iloc[0]["status"] == "ok"
+
+
+def test_a_ni_cr_experiment_with_no_testing_csv_stays_missing_testing_file(
+    tmp_path,
+):
+    """A Ni-Cr label must not change the outcome for an experiment that has
+    no testing CSV at all -- it stays exactly the same `missing_testing_file`
+    refusal a Ni-Mo experiment with no CSV would get."""
+    experiments = _write_experiments(
+        tmp_path / "experiments.csv",
+        [
+            {
+                "presage_experiment_id": "E1",
+                "campaign": "C1",
+                "testing_csv_relative_path": None,
+                "testing_csv_sha256": None,
+                "testing_protocol": (
+                    "testing_protocol_Ni_Cr_upper_anodic_limit_0.4_n_scans_100"
+                ),
+                "reference_shift_vs_RHE_mV": 0.0,
+            }
+        ],
+    )
+    result = oc.extract_outcomes(
+        experiments_path=experiments,
+        legacy_root=tmp_path / "legacy",
+        semantics=_semantics(),
+    )
+    row = result.outcomes.iloc[0]
+    assert row["status"] == "missing_testing_file"
+    assert row["status"] != "unsupported_testing_protocol"
 
 
 # --- Writing and isolation -----------------------------------------------------
