@@ -355,8 +355,10 @@ def resolve_recipe_variables(table: RecipeTable) -> RecipeVariables:
                 "severity": "error",
                 "experiment_id": str(experiment_id),
                 "message": (
-                    "no bath Mo fraction; every composition-weighted atomistic "
-                    "descriptor is null for this experiment"
+                    "no bath Mo fraction; every BATH-CONDITIONED "
+                    "composition-weighted descriptor is null for this "
+                    "experiment. The uniform negative-control kernel does not "
+                    "use bath composition, so its descriptors remain defined"
                 ),
             }
         )

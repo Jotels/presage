@@ -183,6 +183,49 @@ base features for added `{H:1}`, `{O:1}` and `{H:1,O:1}`.
 `oc25_oxygen_coverage_attachment_proxy_eV` is split by oxygen count (1, 2,
 4): different oxygen counts are different reactions.
 
+### `relative_only` values may stand alone, and nothing more
+
+Splitting by stoichiometry makes the unknown reference offset *constant
+within a group*:
+
+```
+A(r) = A_physical(r) + C            C unknown, fixed within the group
+```
+
+That constant is harmless where it cancels or is ignored — under direct
+comparison, under ranking, and under translation-equivariant aggregation
+inside one group. It is **not** harmless under multiplication:
+
+```
+A(r) * g(r) = A_physical(r) * g(r)  +  C * g(r)
+```
+
+The second term is pure unknown reference, and because `g(r)` varies with
+the recipe it now varies from experiment to experiment. A constant offset
+has been laundered into something that looks like recipe physics. The same
+defect wears a disguise in the Boltzmann transform, where
+`exp(-(E + C)/kT) = exp(-C/kT) · exp(-E/kT)` turns the offset into a
+multiplicative, temperature-dependent factor.
+
+So a `relative_only` curve is emitted as a standalone
+`composition_weighted_atomistic` descriptor **and never enters**:
+
+* an atomistic × recipe interaction,
+* a thermodynamic-accessibility transform,
+* a joint score.
+
+The rule is keyed on **safety class**
+(`MULTIPLICATION_UNSAFE_SAFETY_CLASSES`), not on feature names, so any
+`relative_only` base feature added later inherits the protection without
+anyone remembering to. A joint-score template that named such a factor is
+refused with a recorded issue rather than silently emitted.
+
+This does **not** touch the Volmer descriptors. `oc25_dry_volmer_reaction_energy_eV`
+and `oc25_solvated_volmer_reaction_energy_eV` are `reference_safe` — a
+same-task difference between two jointly materialized endpoints, with no
+free offset — so they and their thermoneutral-closeness transforms keep
+their full interaction grammar.
+
 **No cross-task arithmetic.** Every atomistic descriptor derives from exactly
 one base feature, which derives from exactly one task. An OMat value and an
 OC25 value never meet in an expression.
@@ -225,7 +268,8 @@ Plus `electrical_throughput_proxy = j · t`,
 `power_density_proxy = j · |U|`. The names are literal descriptions of the
 arithmetic, not claims of mechanism.
 
-**Interactions.** `A_k(r) · g(r)`, with `g` restricted per atomistic group
+**Interactions.** `A_k(r) · g(r)` — for multiplication-safe curves only
+(see above) — with `g` restricted per atomistic group
 (`GROUP_INTERACTION_SCALARS`) — packing and reconstruction meet mobility,
 burial, charge and time; metastability meets mobility and trapping; surface
 groups meet mobility, current and charge; HER proxies meet mobility, current
@@ -265,10 +309,14 @@ Exact duplicate columns collapse to one canonical descriptor, with the
 dropped names recorded as `aliases` in the registry. Constant, all-null and
 per-descriptor missing fractions are recorded.
 
-Columns that are exact positive **multiples** of one another are recorded as
-`proportional_groups` but **retained** — removing them would be a selection
-decision. They carry one column's worth of information, so the evaluation
-stage should count each group once when accounting for multiplicity.
+Columns that are exact nonzero **scalar multiples** of one another —
+**including sign reversals**, since the normalization divides by each
+column's first finite nonzero value, so `x` and `-2x` group together — are
+recorded as `proportional_groups` but **retained**; removing one would be a
+selection decision. A sign flip carries the same information and is the same
+statistical test, so each group is **one information-equivalent test
+family**, and the evaluation stage should count it once when accounting for
+multiplicity.
 
 Nothing is removed on the basis of variance magnitude, and nothing whatsoever
 on the basis of any relation to an outcome.
@@ -314,7 +362,9 @@ repaired inputs yields the frozen matrix.
    return null. That is honest missingness, not a defect.
 3. **Uniform-kernel atomistic descriptors are constant across experiments**
    by construction — the control carries no bath dependence. They are flagged
-   as constant in the QC block.
+   as constant in the QC block. For the same reason, an experiment with no
+   bath Mo fraction loses its *bath-conditioned* descriptors but keeps its
+   uniform negative-control ones; the recorded issue says exactly that.
 4. **`|Q|` and `j·t` are proportional** for this dataset (constant electrode
    area). Both are retained; the proportional-group record says so.
 5. **Correlation is not causation, and breadth is not evidence.** This

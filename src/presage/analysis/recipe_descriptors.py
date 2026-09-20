@@ -414,6 +414,41 @@ GROUP_INTERACTION_RATIONALE: dict[str, str] = {
     "by an electrical process scalar stays dimensionally a geometry",
 }
 
+# --- Which atomistic quantities may be MULTIPLIED at all -------------------
+
+# Safety classes whose value carries an unknown ADDITIVE reference offset.
+#
+#     A(r) = A_physical(r) + C,   C unknown but constant within the group
+#
+# That constant is harmless under direct comparison or ranking, and harmless
+# under translation-equivariant aggregation within one group -- which is why
+# these descriptors are perfectly usable on their own. It stops being
+# harmless the moment the value is MULTIPLIED by anything that varies across
+# experiments:
+#
+#     A(r) * g(r) = A_physical(r) * g(r)  +  C * g(r)
+#
+# The second term is pure unknown reference masquerading as recipe physics,
+# and it moves from experiment to experiment because g(r) does. So a
+# relative-only curve is allowed to stand alone and nothing more.
+#
+# Keyed by SAFETY CLASS rather than by feature name, so any base feature
+# added later inherits the protection automatically.
+MULTIPLICATION_UNSAFE_SAFETY_CLASSES: frozenset[str] = frozenset({"relative_only"})
+
+MULTIPLICATION_EXCLUSION_REASON = (
+    "an unknown additive reference offset is invariant under comparison and "
+    "under translation-equivariant aggregation, but multiplying by a "
+    "recipe-dependent factor turns that constant into a spurious "
+    "experiment-dependent term"
+)
+
+
+def multiplication_safe(safety_class: str | None) -> bool:
+    """May this quantity be multiplied by a recipe-dependent factor?"""
+    return str(safety_class) not in MULTIPLICATION_UNSAFE_SAFETY_CLASSES
+
+
 # Excess energies above a same-composition reference, where exp(-E/kT) is a
 # legitimate relative accessibility rather than a dressed-up total energy.
 BOLTZMANN_ACCESSIBLE_FEATURES: dict[str, str] = {
@@ -751,6 +786,9 @@ def build_recipe_descriptors(
         for position, curve in enumerate(curve_keys):
             meta = basis.curve_meta[curve]
             group = str(meta["atomistic_group"])
+            if not multiplication_safe(meta["safety_class"]):
+                # Standalone only: see MULTIPLICATION_UNSAFE_SAFETY_CLASSES.
+                continue
             for scalar_key in GROUP_INTERACTION_SCALARS.get(group, ()):
                 scalar = scalars[scalar_key]
                 emit(
@@ -792,6 +830,11 @@ def build_recipe_descriptors(
             meta = basis.curve_meta[curve]
             base = str(meta["base_feature"])
             if base not in BOLTZMANN_ACCESSIBLE_FEATURES:
+                continue
+            if not multiplication_safe(meta["safety_class"]):
+                # exp(-(E + C)/kT) = exp(-C/kT) * exp(-E/kT): the unknown
+                # reference becomes a multiplicative, temperature-dependent
+                # factor. Same defect, different disguise.
                 continue
             with np.errstate(over="ignore", invalid="ignore"):
                 values = np.exp(-np.clip(weighted[:, position], 0.0, None) / kt_dep)
@@ -837,6 +880,27 @@ def build_recipe_descriptors(
                         "message": (
                             f"{template.key}: curve "
                             f"{template.atomistic_curve!r} is not in the basis"
+                        ),
+                    }
+                )
+                continue
+            unsafe = [
+                curve
+                for curve in (template.atomistic_curve, template.boltzmann_curve)
+                if curve is not None
+                and curve in basis.curve_meta
+                and not multiplication_safe(basis.curve_meta[curve]["safety_class"])
+            ]
+            if unsafe:
+                issues.append(
+                    {
+                        "issue_code": "joint_score_factor_not_multiplication_safe",
+                        "severity": "error",
+                        "experiment_id": "",
+                        "message": (
+                            f"{template.key}: factor(s) {sorted(unsafe)} "
+                            "carry an unknown additive reference. "
+                            + MULTIPLICATION_EXCLUSION_REASON
                         ),
                     }
                 )
@@ -979,11 +1043,17 @@ def _deduplicate(
 def _proportional_groups(
     matrix: pd.DataFrame, columns: list[str]
 ) -> dict[str, list[str]]:
-    """Columns that are exact positive multiples of one another.
+    """Columns that are exact nonzero scalar multiples of one another.
 
-    Recorded, NOT removed. They carry the same information, so the next
-    stage should treat each group as one test rather than several; deciding
-    that is the evaluation stage's job, not this one's.
+    The normalization divides by each column's first finite nonzero value,
+    so a SIGN REVERSAL groups with its partner: `x` and `-2x` land together.
+    That is deliberate -- a sign flip carries the same information and is
+    the same statistical test -- but it means these are not "positive"
+    multiples, and the manifest must not say they are.
+
+    Recorded, NOT removed: dropping one would be a selection decision. Each
+    group is ONE information-equivalent test family, which the evaluation
+    stage should count once when it accounts for multiplicity.
     """
     buckets: dict[str, list[str]] = {}
     for column in columns:
@@ -1158,6 +1228,10 @@ def _manifest(
         "min_kernel_coverage": MIN_KERNEL_COVERAGE,
         "bath_odds_clip": BATH_ODDS_CLIP,
         "interaction_kernel_rule": INTERACTION_KERNEL_RULE,
+        "multiplication_unsafe_safety_classes": sorted(
+            MULTIPLICATION_UNSAFE_SAFETY_CLASSES
+        ),
+        "multiplication_exclusion_reason": MULTIPLICATION_EXCLUSION_REASON,
         "group_interaction_scalars": {
             group: list(scalars)
             for group, scalars in sorted(GROUP_INTERACTION_SCALARS.items())
@@ -1188,10 +1262,13 @@ def _manifest(
         "all_null_descriptors": quality["all_null_descriptors"][:200],
         "n_proportional_groups": len(proportional),
         "proportional_groups_note": (
-            "columns that are exact positive multiples of one another. They "
-            "are RETAINED (removing them would be a selection decision) but "
-            "carry one column's worth of information; the evaluation stage "
-            "should count each group once when accounting for multiplicity."
+            "columns that are exact nonzero scalar multiples of one another, "
+            "INCLUDING sign reversals (x and -2x group together, because a "
+            "sign flip carries the same information and is the same test). "
+            "They are RETAINED -- removing one would be a selection decision "
+            "-- but each group is ONE information-equivalent test family, and "
+            "the evaluation stage should count it once when accounting for "
+            "multiplicity."
         ),
         "proportional_groups": {
             canonical: members

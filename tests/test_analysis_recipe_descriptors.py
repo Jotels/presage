@@ -27,6 +27,7 @@ from presage.analysis.atomistic_basis import (
 from presage.analysis.recipe_descriptors import (
     ALPHA_GRID,
     MIN_KERNEL_COVERAGE,
+    MULTIPLICATION_UNSAFE_SAFETY_CLASSES,
     SIGMA_GRID,
     DescriptorRecord,
     build_recipe_descriptors,
@@ -34,6 +35,7 @@ from presage.analysis.recipe_descriptors import (
     incorporation_centre,
     interaction_kernels,
     kernel_weights,
+    multiplication_safe,
     recipe_scalars,
     write_recipe_descriptors,
 )
@@ -148,20 +150,30 @@ def _descriptor_table(path: Path) -> Path:
                 "extra_json": None,
             }
         )
-    # Incompatible added stoichiometries at ONE composition.
-    for stoichiometry, value in (({"H": 1}, -0.30), ({"O": 1}, -3.00)):
-        rows.append(
-            {
-                "descriptor_name": "oc25_raw_attachment_delta_E_eV",
-                "status": "computed",
-                "value": value,
-                "nominal_x_Mo": 0.20,
-                "family": "adsorbate_state",
-                "facet_label": "fcc(111)",
-                "subtype": "ads",
-                "extra_json": json.dumps({"added_stoichiometry": stoichiometry}),
-            }
-        )
+    # Incompatible added stoichiometries, across the support so the
+    # relative-only curves are genuinely covered. The values coincide with
+    # -0.30 (H) and -3.00 (O) exactly at x_Mo = 0.20, where the no-pooling
+    # assertion below reads them.
+    for i, x in enumerate(SUPPORT):
+        offset = 0.02 * (i - 4)
+        for stoichiometry, value in (
+            ({"H": 1}, -0.30 + offset),
+            ({"O": 1}, -3.00 + offset),
+        ):
+            rows.append(
+                {
+                    "descriptor_name": "oc25_raw_attachment_delta_E_eV",
+                    "status": "computed",
+                    "value": value,
+                    "nominal_x_Mo": x,
+                    "family": "adsorbate_state",
+                    "facet_label": "fcc(111)",
+                    "subtype": "ads",
+                    "extra_json": json.dumps(
+                        {"added_stoichiometry": stoichiometry}
+                    ),
+                }
+            )
     pd.DataFrame(rows).to_csv(path, index=False)
     return path
 
@@ -344,6 +356,15 @@ def test_a_missing_bath_fraction_gives_null_not_a_guess(tmp_path, inputs):
     assert all(pd.isna(row[c]) for c in bath_centred)
     codes = set(result.issues["issue_code"])
     assert "bath_composition_unavailable" in codes
+    # The uniform negative control does not use the bath, so it survives.
+    uniform = [c for c in weighted if c.endswith("__k_uniform")]
+    assert uniform
+    assert any(pd.notna(row[c]) for c in uniform)
+    message = result.issues.loc[
+        result.issues["issue_code"] == "bath_composition_unavailable", "message"
+    ].iloc[0]
+    assert "BATH-CONDITIONED" in message
+    assert "uniform negative-control" in message
 
 
 # --- 8-10: atomistic aggregation -------------------------------------------
@@ -475,6 +496,97 @@ def test_refused_stage_f_rows_are_never_used(inputs):
     assert 999.0 not in set(values)
 
 
+# --- relative_only may stand alone, but must never be multiplied ----------
+#
+# A(r) = A_physical(r) + C with C unknown. Harmless under comparison; under
+# multiplication it becomes A_physical*g + C*g, and the second term varies
+# from experiment to experiment purely because of an unknown reference.
+
+
+def test_relative_only_descriptors_still_exist_standalone(inputs):
+    result = _build(inputs)
+    registry = result.registry
+    relative = registry[registry["safety_class"] == "relative_only"]
+    assert not relative.empty
+    assert set(relative["descriptor_family"]) == {"composition_weighted_atomistic"}
+    # The stoichiometry split itself survives: separate H and O descriptors.
+    bases = set(relative["atomistic_base_feature"])
+    assert any("raw_attachment_H1" in base for base in bases)
+    assert any("raw_attachment_O1" in base for base in bases)
+
+
+def test_no_interaction_multiplies_a_relative_only_descriptor(inputs):
+    result = _build(inputs)
+    registry = result.registry
+    interactions = registry[
+        registry["descriptor_family"] == "atomistic_recipe_interaction"
+    ]
+    assert not interactions.empty
+    assert not (
+        interactions["safety_class"].isin(MULTIPLICATION_UNSAFE_SAFETY_CLASSES)
+    ).any()
+
+
+def test_no_accessibility_transform_uses_a_relative_only_feature(inputs):
+    result = _build(inputs)
+    registry = result.registry
+    accessibility = registry[
+        registry["descriptor_family"] == "thermodynamic_accessibility"
+    ]
+    assert not (
+        accessibility["safety_class"].isin(MULTIPLICATION_UNSAFE_SAFETY_CLASSES)
+    ).any()
+
+
+def test_no_joint_score_depends_on_a_relative_only_curve(inputs):
+    result = _build(inputs)
+    joint = result.registry[result.registry["is_joint_score"]]
+    assert not (
+        joint["safety_class"].isin(MULTIPLICATION_UNSAFE_SAFETY_CLASSES)
+    ).any()
+    # And a joint template that DID name one would be refused, not emitted.
+    from presage.analysis.recipe_descriptors import MULTIPLICATION_EXCLUSION_REASON
+
+    assert "experiment-dependent" in MULTIPLICATION_EXCLUSION_REASON
+
+
+def test_reference_safe_volmer_keeps_its_recipe_interactions(inputs):
+    """The fix must not catch the reference-safe HER reaction proxies."""
+    result = _build(inputs)
+    registry = result.registry
+    interactions = registry[
+        registry["descriptor_family"] == "atomistic_recipe_interaction"
+    ]
+    volmer = interactions[
+        interactions["atomistic_base_feature"].astype(str).str.contains("volmer")
+    ]
+    assert not volmer.empty
+    assert set(volmer["safety_class"]) == {"reference_safe"}
+    assert "oc25_dry_volmer_reaction_energy" in set(
+        volmer["atomistic_base_feature"]
+    )
+    # ...including the thermoneutral-closeness transforms of those energies.
+    closeness = volmer[
+        volmer["atomistic_base_feature"].astype(str).str.contains("closeness")
+    ]
+    assert not closeness.empty
+
+
+def test_the_exclusion_is_keyed_on_safety_class_not_feature_names():
+    assert multiplication_safe("reference_safe")
+    assert multiplication_safe("task_consistent_proxy")
+    assert multiplication_safe("geometric_measurement")
+    assert not multiplication_safe("relative_only")
+    # A future relative_only feature inherits the protection for free.
+    assert "relative_only" in MULTIPLICATION_UNSAFE_SAFETY_CLASSES
+
+
+def test_the_manifest_states_the_multiplication_policy(inputs):
+    manifest = _build(inputs).manifest
+    assert manifest["multiplication_unsafe_safety_classes"] == ["relative_only"]
+    assert "additive reference" in manifest["multiplication_exclusion_reason"]
+
+
 # --- 15-18: exact operator arithmetic --------------------------------------
 
 
@@ -567,6 +679,30 @@ def test_voltage_never_enters_an_energy_valued_interaction(inputs):
 
 
 # --- 19-23: registry, dedup, determinism -----------------------------------
+
+
+def test_proportional_groups_include_sign_reversals():
+    """A sign flip is the same information and the same test."""
+    from presage.analysis.recipe_descriptors import _proportional_groups
+
+    matrix = pd.DataFrame(
+        {
+            "x": [1.0, 2.0, 3.0],
+            "minus_two_x": [-2.0, -4.0, -6.0],
+            "unrelated": [1.0, 0.0, 5.0],
+        }
+    )
+    groups = _proportional_groups(matrix, ["x", "minus_two_x", "unrelated"])
+    members = {frozenset([canonical, *rest]) for canonical, rest in groups.items()}
+    assert frozenset({"x", "minus_two_x"}) in members
+    assert all("unrelated" not in group for group in members)
+
+
+def test_the_proportional_group_note_does_not_claim_positivity(inputs):
+    manifest = _build(inputs).manifest
+    note = manifest["proportional_groups_note"]
+    assert "sign reversal" in note
+    assert "positive multiples" not in note
 
 
 def test_descriptor_ids_are_deterministic_and_definition_based():
