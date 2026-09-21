@@ -36,6 +36,7 @@ from presage.campaign import store as campaign_store
 from presage.campaign.nodes import WorkflowNodeSpec
 from presage.campaign.status import NodeResult, read_node_result
 from presage.ordering import store
+from presage.ordering.extract import DESCRIPTORS_DIRNAME, aggregate_group_artifacts
 from presage.ordering.runtime_reuse import RUNTIME_REUSE_MANIFEST
 from presage.ordering.slurm import SUBMISSION_MANIFEST, classify_nodes
 
@@ -251,9 +252,13 @@ def audit_execution(
         )
 
     # --- Descriptor extraction ---------------------------------------------
-    extraction = _read_json(
-        results_root / "descriptors_v3" / "extraction_manifest.json"
-    )
+    #
+    # ASSEMBLY, NOT REPAIR. Each Stage-F node wrote an immutable per-group
+    # artifact so concurrent groups could not lose each other's rows. The
+    # audit runs after every scientific wave, so it is the right place to
+    # merge those artifacts into the canonical tables deterministically.
+    # It computes no descriptor and re-runs nothing: a group that never
+    # produced an artifact stays missing and is reported as such.
     declared_groups = sorted(
         {
             str(n.workflow_params.get("descriptor_group"))
@@ -261,14 +266,33 @@ def audit_execution(
             if n.node_kind == "descriptor_extract"
         }
     )
+    aggregation_error: str | None = None
+    try:
+        extraction: dict[str, Any] | None = aggregate_group_artifacts(
+            plan_root=plan_root, results_root=results_root
+        )
+    except Exception as exc:  # noqa: BLE001 - reported, never fatal to the report
+        aggregation_error = f"{type(exc).__name__}: {exc}"
+        extraction = _read_json(
+            results_root / DESCRIPTORS_DIRNAME / "extraction_manifest.json"
+        )
+    present = list((extraction or {}).get("groups_present") or [])
+    missing = [g for g in declared_groups if g not in present]
     report.payload["descriptor_extraction"] = {
         "declared_groups": declared_groups,
         "manifest_present": extraction is not None,
+        "aggregated_by_this_audit": aggregation_error is None,
+        "aggregation_is_assembly_not_repair": True,
+        "aggregation_error": aggregation_error,
+        "groups_present": present,
+        "groups_missing": missing,
+        "groups_refused": (extraction or {}).get("groups_refused") or {},
         "groups_extracted": (extraction or {}).get("groups_extracted"),
         "n_rows": (extraction or {}).get("n_rows"),
         "n_computed": (extraction or {}).get("n_computed"),
         "n_unavailable": (extraction or {}).get("n_unavailable"),
         "n_refused": (extraction or {}).get("n_refused"),
+        "n_issues": (extraction or {}).get("n_issues"),
         "n_contract_descriptors_implemented": (extraction or {}).get(
             "n_contract_descriptors_implemented"
         ),
@@ -281,8 +305,24 @@ def audit_execution(
         add(
             "no_descriptor_extraction",
             "warning",
-            "no v3 extraction manifest was found; the descriptor tables were "
-            "never written",
+            "no v3 descriptor group artifact was found; the descriptor tables "
+            "were never written",
+        )
+    elif missing:
+        add(
+            "descriptor_groups_missing",
+            "warning",
+            f"{len(missing)} of {len(declared_groups)} descriptor group(s) "
+            f"produced no artifact and are absent from the canonical table: "
+            f"{missing}",
+        )
+    if (extraction or {}).get("groups_refused"):
+        add(
+            "descriptor_group_artifact_refused",
+            "error",
+            "one or more descriptor group artifacts were extracted against a "
+            "different plan or contract version and were refused rather than "
+            f"merged: {(extraction or {}).get('groups_refused')}",
         )
 
     # --- Runtime reuse ------------------------------------------------------

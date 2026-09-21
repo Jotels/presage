@@ -40,6 +40,7 @@ policy; no node ID, CalculationSpec or recipe depends on any of them.
 from __future__ import annotations
 
 import json
+import os
 import stat
 import subprocess
 from collections import Counter
@@ -644,7 +645,6 @@ def preflight(
     output_root: Path,
     results_root: Path,
     scheduled: set[str] | None = None,
-    force: bool = False,
 ) -> SafetyReport:
     """Everything that must hold before a single `sbatch` is allowed.
 
@@ -728,26 +728,62 @@ def preflight(
     if scheduled is not None:
         _require_exact_identities(report, nodes=nodes, scheduled=scheduled)
 
-    existing = output_root / SUBMISSION_MANIFEST
-    if existing.is_file() and not force:
-        previous = json.loads(existing.read_text())
-        same_plan = previous.get("plan_manifest_sha256") == store.manifest_sha256(
-            plan_root
-        )
-        same_profile = previous.get("profile_sha256") == sha256_file(profile_path)
-        report.require(
-            "no_incompatible_prior_submission",
-            bool(same_plan and same_profile),
-            (
-                f"{existing} records a submission of a DIFFERENT plan or profile "
-                "(plan hash matches: "
-                f"{same_plan}, profile hash matches: {same_profile}); refusing to "
-                "launch a second, inconsistent campaign into the same output root"
-            ),
-        )
-    else:
-        report.checks["no_incompatible_prior_submission"] = True
+    _require_no_prior_submission(report, output_root=output_root)
     return report
+
+
+def prior_submission(output_root: Path) -> dict[str, Any] | None:
+    """A previous REAL submission recorded in this output root, if any.
+
+    A dry run never writes `submission_manifest.json`, so its presence is
+    itself the record that `sbatch` was called here.
+    """
+    path = output_root / SUBMISSION_MANIFEST
+    if not path.is_file():
+        return None
+    try:
+        payload: dict[str, Any] = json.loads(path.read_text())
+    except (OSError, ValueError):  # pragma: no cover - a corrupt manifest
+        return {"state": "unreadable", "slurm_job_ids": []}
+    return payload
+
+
+def _require_no_prior_submission(report: SafetyReport, *, output_root: Path) -> None:
+    """Refuse a SECOND real submission into the same output root.
+
+    THERE IS NO RESUME. Matching plan and profile hashes used to be taken
+    as permission to launch again, which meant that running the same
+    command twice submitted the whole campaign twice -- 42 more array jobs
+    against a campaign that was already running. Those duplicate jobs
+    would race each other over the same results tree.
+
+    So ANY manifest recording a real submission attempt refuses: complete,
+    partial, or still submitting; and with one job ID or with all of them.
+    `--force` has been removed from real submission semantics entirely
+    rather than left as an override nobody should reach for. A future
+    explicit `resume` command can reconcile a partial campaign against
+    live Slurm state; faking that here would be worse than refusing.
+    """
+    previous = prior_submission(output_root)
+    if previous is None:
+        report.checks["no_prior_submission"] = True
+        return
+    job_ids = [j for j in (previous.get("slurm_job_ids") or []) if j]
+    state = str(previous.get("state", "unknown"))
+    report.require(
+        "no_prior_submission",
+        False,
+        (
+            f"{output_root / SUBMISSION_MANIFEST} already records a real "
+            f"submission (state={state!r}, {len(job_ids)} Slurm job id(s)"
+            + (f", first={job_ids[0]}" if job_ids else "")
+            + "). Launching again would submit the whole campaign a SECOND "
+            "time alongside the first. There is no resume command yet: check "
+            "the recorded job ids with `squeue`/`sacct`, cancel them if the "
+            "campaign is to be restarted, and move or delete that manifest "
+            "deliberately. There is no flag that overrides this."
+        ),
+    )
 
 
 def _require_exact_identities(
@@ -838,7 +874,6 @@ def launch(
     report_root: Path | None = None,
     v2_results_root: Path | None = None,
     reuse_mode: str = "symlink",
-    force: bool = False,
     submit: bool = False,
 ) -> dict[str, Any]:
     """THE launch: everything from the plan audit to the last job ID.
@@ -880,7 +915,6 @@ def launch(
         profile_path=profile_path,
         output_root=output_root,
         results_root=results_root,
-        force=force,
     )
     if submit and not safety.ok:
         raise SubmissionRefused(
@@ -888,12 +922,36 @@ def launch(
         )
 
     # --- 3: exact-identity runtime reuse, idempotently.
+    #
+    # The overlap gate is checked FIRST and refuses unconditionally, dry
+    # run included: a render writes scripts and bundle manifests, so an
+    # output root pointed inside the frozen production_v2 tree would
+    # mutate it even without `--submit`.
+    reports_to = report_root or (results_root / "execution_report")
+    if v2_results_root is not None:
+        from presage.ordering.runtime_reuse import (
+            RuntimeReuseError,
+            assert_no_v2_overlap,
+        )
+
+        try:
+            assert_no_v2_overlap(
+                v2_results_root=v2_results_root,
+                writable={
+                    "results_root": results_root,
+                    "output_root": output_root,
+                    "report_root": reports_to,
+                },
+            )
+        except RuntimeReuseError as exc:
+            raise SubmissionRefused(str(exc)) from exc
+
     reuse_summary: dict[str, Any] = {
         "attempted": v2_results_root is not None,
         "v2_results_root": str(v2_results_root) if v2_results_root else None,
     }
     if v2_results_root is not None:
-        from presage.ordering.runtime_reuse import RuntimeReuseError, prepare_reuse
+        from presage.ordering.runtime_reuse import prepare_reuse
 
         try:
             payload = prepare_reuse(
@@ -901,6 +959,12 @@ def launch(
                 results_root=results_root,
                 v2_results_root=v2_results_root,
                 mode=reuse_mode,
+                # Every path this launch is about to write goes through the
+                # same overlap gate, before anything is written at all.
+                also_writable={
+                    "output_root": output_root,
+                    "report_root": reports_to,
+                },
             )
         except RuntimeReuseError as exc:
             # The reuse SOURCE is untrustworthy. That is a refusal when
@@ -961,6 +1025,39 @@ def launch(
     previous: list[str] = []
     partial: str | None = None
     audit_job_id: str | None = None
+
+    def journal(state: str, *, failure: str | None = None) -> dict[str, Any]:
+        """Persist submission state ATOMICALLY, before and after each job.
+
+        A launch that died between a successful `sbatch` and a final write
+        used to lose the job IDs entirely: the jobs were queued, nothing on
+        disk said so, and the next launch had no record to refuse against.
+        So the manifest is written BEFORE the first submission and
+        rewritten after EVERY one, each time through a temp file and
+        `os.replace`, so a crash leaves a complete older manifest rather
+        than a truncated one.
+        """
+        payload = _submission_manifest(
+            plan_root=plan_root,
+            profile=profile,
+            profile_path=profile_path,
+            output_root=output_root,
+            results_root=results_root,
+            rendered=rendered,
+            submitted=submitted,
+            audit_job_id=audit_job_id,
+            partial_failure=failure,
+            safety=safety,
+            jobs=jobs,
+            audit_script=audit_script,
+            state=state,
+        )
+        _write_submission_manifest(output_root, payload)
+        return payload
+
+    # Written BEFORE the first sbatch: from this instant on, a crash still
+    # leaves evidence that this output root attempted a real submission.
+    journal("submitting")
     try:
         for wave in sorted({job.wave for job in jobs}):
             wave_ids: list[str] = []
@@ -979,6 +1076,7 @@ def launch(
                         "sbatch_output": raw,
                     }
                 )
+                journal("submitting")
             previous = wave_ids
         audit_job_id, audit_raw = _sbatch(
             script=output_root / audit_script, dependency=previous
@@ -996,26 +1094,11 @@ def launch(
                 "sbatch_output": audit_raw,
             }
         )
+        journal("submitting")
     except SubmissionRefused as exc:
         partial = str(exc)
 
-    manifest = _submission_manifest(
-        plan_root=plan_root,
-        profile=profile,
-        profile_path=profile_path,
-        output_root=output_root,
-        results_root=results_root,
-        rendered=rendered,
-        submitted=submitted,
-        audit_job_id=audit_job_id,
-        partial_failure=partial,
-        safety=safety,
-        jobs=jobs,
-        audit_script=audit_script,
-    )
-    (output_root / SUBMISSION_MANIFEST).write_text(
-        json.dumps(manifest, indent=2, sort_keys=True)
-    )
+    journal("partial" if partial else "submitted", failure=partial)
     if partial is not None:
         raise SubmissionRefused(
             f"{partial}\nPARTIAL SUBMISSION: {len(submitted)} job(s) were already "
@@ -1028,6 +1111,34 @@ def launch(
     rendered["final_audit_job_id"] = audit_job_id
     rendered["submitted_jobs"] = submitted
     return rendered
+
+
+def _write_submission_manifest(output_root: Path, payload: dict[str, Any]) -> Path:
+    """Atomic temp-file + `os.replace`, with an fsync of the data.
+
+    The manifest is the only durable record that jobs were submitted, so a
+    reader must never find it half-written and a crash must never leave it
+    truncated.
+    """
+    output_root.mkdir(parents=True, exist_ok=True)
+    path = output_root / SUBMISSION_MANIFEST
+    tmp = path.with_name(f".{path.name}.tmp")
+    with tmp.open("w") as handle:
+        json.dump(payload, handle, indent=2, sort_keys=True)
+        handle.flush()
+        os.fsync(handle.fileno())
+    os.replace(tmp, path)
+    try:
+        directory = os.open(str(output_root), os.O_RDONLY)
+    except OSError:  # pragma: no cover - not every filesystem allows this
+        return path
+    try:
+        os.fsync(directory)
+    except OSError:  # pragma: no cover - best effort
+        pass
+    finally:
+        os.close(directory)
+    return path
 
 
 def _submission_manifest(
@@ -1044,6 +1155,7 @@ def _submission_manifest(
     safety: SafetyReport,
     jobs: list[WaveJob],
     audit_script: str,
+    state: str = "submitted",
 ) -> dict[str, Any]:
     import socket
 
@@ -1054,6 +1166,10 @@ def _submission_manifest(
     return {
         "submission_schema_version": 1,
         "campaign_kind": V3_CAMPAIGN_KIND,
+        # `submitting` is written BEFORE the first sbatch and rewritten
+        # after each one; `submitted` or `partial` is the terminal state.
+        # Any of them means a real submission was attempted here.
+        "state": state,
         "submitted_at": datetime.now(UTC).isoformat(),
         "hostname": socket.gethostname(),
         "plan_root": str(plan_root),
@@ -1090,5 +1206,6 @@ def _submission_manifest(
         "final_audit_repairs": False,
         "safety_checks": dict(sorted(safety.checks.items())),
         "partial_submission_failure": partial_failure,
-        "complete": partial_failure is None,
+        "n_jobs_submitted": len(submitted),
+        "complete": state == "submitted" and partial_failure is None,
     }

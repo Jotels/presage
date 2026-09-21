@@ -25,6 +25,7 @@ from presage.ordering.extract import (
     Emitter,
     MatchContext,
     Refused,
+    Unavailable,
     V3ExtractionError,
     V3Index,
     _axis_problem,
@@ -37,6 +38,9 @@ from presage.ordering.extract import (
     reactive_triad,
     validate_coverage,
     validate_group_assignment,
+)
+from presage.ordering.extract import (
+    HER_GEOMETRY_COMPONENTS as HER_GEOMETRY_COMPONENT_NAMES,
 )
 
 
@@ -950,9 +954,11 @@ def _volmer_member(index, role="volmer_final"):
 
 def test_the_materializer_records_the_triad_atom_identity(executed_ordering_v3):
     from presage.campaign.status import read_node_result
-    from presage.ordering.materialize import TRIAD_ROLE_OFFSETS
+    from presage.ordering.materialize import REACTIVE_VOLMER_ROLES, TRIAD_ROLE_OFFSETS
 
     recorded = 0
+    saw_non_reactive = False
+    any_reactive = False
     for node in executed_ordering_v3["nodes"]:
         recipe = node.materialization_recipe or {}
         if str(recipe.get("kind", "")) not in (
@@ -963,13 +969,29 @@ def test_the_materializer_records_the_triad_atom_identity(executed_ordering_v3):
         result = read_node_result(executed_ordering_v3["results_root"], node.node_id)
         diagnostics = json.loads(result.diagnostics_json)
         assert "reactive_triad_identity_rule" in diagnostics
+        member_roles = diagnostics["reactive_triad_member_roles"]
         roles = diagnostics["reactive_triad_roles"]
-        assert roles
+        reactive_members = {
+            key for key, role in member_roles.items() if role in REACTIVE_VOLMER_ROLES
+        }
+        # A clean-only water packing has NO reaction endpoint, so an empty
+        # role map is the right answer for it -- not a missing record.
+        assert set(roles) == reactive_members
         for member_key, mapping in roles.items():
+            # ONLY a reaction endpoint is given a triad.
+            assert member_roles[member_key] in REACTIVE_VOLMER_ROLES
             assert set(mapping) == set(TRIAD_ROLE_OFFSETS)
             assert mapping["transferring_hydrogen"] > mapping["hydroxyl_hydrogen"]
             assert mapping["hydroxyl_hydrogen"] > mapping["reactive_oxygen"]
             assert member_key in diagnostics["structure_labels"]
+        # ... and every non-endpoint member is recorded as having none.
+        for member_key, role in member_roles.items():
+            if role in REACTIVE_VOLMER_ROLES:
+                continue
+            saw_non_reactive = True
+            assert member_key not in roles
+            assert member_key in diagnostics["reactive_triad_absent"]
+        any_reactive = any_reactive or bool(roles)
         # Both members of a pair name the SAME transferring atom.
         if len(roles) >= 2:
             assert (
@@ -978,6 +1000,8 @@ def test_the_materializer_records_the_triad_atom_identity(executed_ordering_v3):
             )
         recorded += 1
     assert recorded > 0
+    assert saw_non_reactive, "the fixture must contain a solvated_clean member"
+    assert any_reactive, "the fixture must contain a Volmer reaction endpoint"
 
 
 def test_the_extractor_reads_the_recorded_triad_not_the_geometry(index):
@@ -1134,3 +1158,297 @@ def test_mismatched_transferring_atoms_are_refused(index):
     ]
     with pytest.raises(Refused, match="different transferring hydrogens"):
         _require_one_transferring_atom(different, "a/pair")
+
+
+# --- solvated_clean carries no triad, in the extractor either --------------
+
+
+def _state_ref(extractor, key, hypothesis, role):
+    from presage.ordering.extract import StateRef
+
+    return StateRef(key, hypothesis, role, extractor.root_of(hypothesis.key))
+
+
+def _full_extractor(index):
+    from presage.ordering.extract import V3FullExtractor
+
+    return V3FullExtractor(
+        index=index,
+        emitter=Emitter(index),
+        surface_config=None,
+        coordination_cutoff_factor=1.2,
+    )
+
+
+def _water_group(index):
+    for hypothesis in sorted(index.hypotheses.values(), key=lambda h: h.key):
+        if hypothesis.family != "explicit_water_precursor":
+            continue
+        members = index.members(hypothesis.key)
+        if (
+            "solvated_clean" in members
+            and index.relaxed_atoms(members["solvated_clean"]) is not None
+        ):
+            return hypothesis, members
+    raise AssertionError("no relaxed solvated_clean member in the fixture")
+
+
+def test_triad_of_refuses_solvated_clean_outright(index):
+    """Role gate first: the last-three fallback is never reached for it."""
+    extractor = _full_extractor(index)
+    hypothesis, members = _water_group(index)
+    key = members["solvated_clean"]
+    atoms = index.relaxed_atoms(key)
+    ref = _state_ref(extractor, key, hypothesis, "solvated_clean")
+
+    with pytest.raises(Unavailable, match="not a Volmer reaction endpoint"):
+        extractor.triad_of(ref, atoms)
+    # And the materializer recorded no triad for it in the first place.
+    assert extractor.recorded_triad_roles(ref) is None
+
+
+def test_the_module_level_helper_is_role_gated_too(index):
+    """Even called directly, a non-reactive role never gets a triad."""
+    from presage.ordering.extract import reactive_triad
+
+    _hypothesis, members = _water_group(index)
+    atoms = index.relaxed_atoms(members["solvated_clean"])
+    # Without a role the construction-order fallback would happily read the
+    # spectator water at the end of the structure...
+    assert reactive_triad(atoms).transferring_hydrogen == len(atoms) - 1
+    # ... and with the role it refuses.
+    with pytest.raises(Unavailable, match="not a Volmer reaction endpoint"):
+        reactive_triad(atoms, member_role="solvated_clean")
+
+
+def test_a_clean_ordering_state_has_no_triad_either(index):
+    extractor = _full_extractor(index)
+    parent = extractor.root_parents()[0]
+    atoms = index.relaxed_atoms(parent.key)
+    assert atoms is not None
+    ref = _state_ref(extractor, parent.key, parent, None)
+    with pytest.raises(Unavailable, match="not a member of a Volmer reaction pair"):
+        extractor.triad_of(ref, atoms)
+
+
+def test_solvated_clean_active_site_uses_the_ordering_locus_not_the_water(index):
+    """The clean-state operational locality rule, not a spectator molecule."""
+    extractor = _full_extractor(index)
+    hypothesis, members = _water_group(index)
+    key = members["solvated_clean"]
+    atoms = index.relaxed_atoms(key)
+    ref = _state_ref(extractor, key, hypothesis, "solvated_clean")
+
+    locus = extractor.ordering_locus_indices(hypothesis)
+    if not locus:
+        # A water pack on an unperturbed PARENT has no ordering locus at
+        # all, so the descriptor must be undefined rather than centred on
+        # the spectator water.
+        with pytest.raises(Unavailable, match="no defined active site"):
+            extractor.active_site_metals(ref, atoms)
+        return
+    metals = extractor.active_site_metals(ref, atoms)
+    symbols = atoms.get_chemical_symbols()
+    # Every atom of the site is a METAL near the swap locus, never one of
+    # the trailing water atoms.
+    assert metals
+    assert all(symbols[i] in ("Ni", "Mo") for i in metals)
+    assert all(i < len(atoms) - 3 for i in metals)
+
+
+def test_the_solvated_volmer_members_still_use_the_frozen_atom_identity(index):
+    extractor = _full_extractor(index)
+    hypothesis, members = _water_group(index)
+    seen = 0
+    for role in ("solvated_volmer_initial", "solvated_volmer_final"):
+        key = members.get(role)
+        if key is None:
+            continue
+        atoms = index.relaxed_atoms(key)
+        if atoms is None:
+            continue
+        ref = _state_ref(extractor, key, hypothesis, role)
+        recorded = extractor.recorded_triad_roles(ref)
+        assert recorded is not None
+        triad = extractor.triad_of(ref, atoms)
+        assert triad.source == "materialization_diagnostics"
+        assert triad.transferring_hydrogen == recorded["transferring_hydrogen"]
+        assert triad.transferring_hydrogen == len(atoms) - 1
+        seen += 1
+    assert seen >= 1
+
+
+def test_no_her_geometry_row_is_emitted_for_a_solvated_clean_state(descriptors):
+    her = descriptors[
+        descriptors.contract_descriptor_name.isin(HER_GEOMETRY_COMPONENT_NAMES)
+        & (descriptors.status == "computed")
+    ]
+    assert not her.empty
+    assert not her.hypothesis_key.str.contains("solvated_clean").any()
+    assert not her.reaction_role.fillna("").str.contains("solvated_clean").any()
+
+
+# --- Group-scoped artifacts: no shared-file race --------------------------
+
+
+def _group_dir(results_root, group):
+    from presage.ordering.extract import GROUPS_DIRNAME, group_slug
+
+    return results_root / DESCRIPTORS_DIRNAME / GROUPS_DIRNAME / group_slug(group)
+
+
+def _extract_group(executed_ordering_v3, results_root, group, *, aggregate=False):
+    return extract_v3_descriptors(
+        plan_root=executed_ordering_v3["plan_root"],
+        results_root=results_root,
+        groups=(group,),
+        surface_config=executed_ordering_v3["surface_config"],
+        coordination_cutoff_factor=1.2,
+        aggregate=aggregate,
+    )
+
+
+def test_a_stage_f_worker_writes_only_its_own_group_directory(
+    executed_ordering_v3, tmp_path
+):
+    """The property that makes concurrency safe: no shared-file writes."""
+    results_root = tmp_path / "results"
+    groups = sorted(OWNED_BY_GROUP)
+    _extract_group(executed_ordering_v3, results_root, groups[0])
+    shared = results_root / DESCRIPTORS_DIRNAME
+    # Only this group's directory exists; no canonical table was touched.
+    assert not (shared / "descriptors.csv").exists()
+    assert not (shared / "extraction_manifest.json").exists()
+    assert _group_dir(results_root, groups[0]).is_dir()
+    assert [p.name for p in (shared / "groups").iterdir()] == [
+        _group_dir(results_root, groups[0]).name
+    ]
+
+    before = _group_dir(results_root, groups[0]) / "descriptors.csv"
+    original = before.read_bytes()
+    _extract_group(executed_ordering_v3, results_root, groups[1])
+    # A second group cannot have rewritten the first one's bytes.
+    assert before.read_bytes() == original
+    assert _group_dir(results_root, groups[1]).is_dir()
+
+
+def test_group_execution_order_cannot_change_the_canonical_bytes(
+    executed_ordering_v3, tmp_path
+):
+    """Equivalent to bundle_size=1: each group runs in its own pass, and
+    the two runs use OPPOSITE orders. The canonical merge must not care."""
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    groups = sorted(OWNED_BY_GROUP)
+    canonical: list[tuple[bytes, bytes]] = []
+    for index, order in enumerate((groups, list(reversed(groups)))):
+        results_root = tmp_path / f"order{index}"
+        for group in order:
+            _extract_group(executed_ordering_v3, results_root, group)
+        merged = aggregate_group_artifacts(
+            plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+        )
+        assert merged["n_groups_present"] == len(groups)
+        assert merged["groups_missing"] == []
+        root = results_root / DESCRIPTORS_DIRNAME
+        canonical.append(
+            (
+                (root / "descriptors.csv").read_bytes(),
+                (root / "extraction_issues.csv").read_bytes(),
+            )
+        )
+    assert canonical[0][0] == canonical[1][0]
+    assert canonical[0][1] == canonical[1][1]
+
+
+def test_no_group_can_erase_another_groups_rows_or_issues(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    results_root = tmp_path / "results"
+    groups = sorted(OWNED_BY_GROUP)
+    per_group_rows: dict[str, int] = {}
+    for group in groups:
+        report = _extract_group(executed_ordering_v3, results_root, group)
+        per_group_rows[group] = int(report["n_rows"])
+    merged = aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    # Every group's rows survive into the canonical table.
+    assert merged["n_rows"] == sum(per_group_rows.values())
+    frame = pd.read_csv(results_root / DESCRIPTORS_DIRNAME / "descriptors.csv")
+    assert set(frame.descriptor_group) == set(groups)
+    for group, count in per_group_rows.items():
+        assert int((frame.descriptor_group == group).sum()) == count
+
+
+def test_a_partial_set_of_groups_merges_and_reports_what_is_missing(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    results_root = tmp_path / "results"
+    groups = sorted(OWNED_BY_GROUP)
+    _extract_group(executed_ordering_v3, results_root, groups[0])
+    merged = aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert merged["groups_present"] == [groups[0]]
+    assert set(merged["groups_missing"]) == set(groups[1:])
+    assert merged["n_groups_present"] == 1
+
+
+def test_a_group_artifact_from_another_plan_is_refused_not_merged(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    results_root = tmp_path / "results"
+    group = sorted(OWNED_BY_GROUP)[0]
+    _extract_group(executed_ordering_v3, results_root, group)
+    manifest_path = _group_dir(results_root, group) / "extraction_manifest.json"
+    payload = json.loads(manifest_path.read_text())
+    payload["plan_manifest_sha256"] = "0" * 64
+    manifest_path.write_text(json.dumps(payload))
+
+    merged = aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+    assert merged["n_rows"] == 0
+
+
+def test_aggregation_is_idempotent(executed_ordering_v3, tmp_path):
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    results_root = tmp_path / "results"
+    for group in sorted(OWNED_BY_GROUP):
+        _extract_group(executed_ordering_v3, results_root, group)
+    root = results_root / DESCRIPTORS_DIRNAME
+    aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    first = (root / "descriptors.csv").read_bytes()
+    aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert (root / "descriptors.csv").read_bytes() == first
+
+
+def test_a_full_manual_extraction_still_produces_the_canonical_tables(
+    executed_ordering_v3, tmp_path
+):
+    results_root = tmp_path / "results"
+    report = extract_v3_descriptors(
+        plan_root=executed_ordering_v3["plan_root"],
+        results_root=results_root,
+        surface_config=executed_ordering_v3["surface_config"],
+        coordination_cutoff_factor=1.2,
+    )
+    root = results_root / DESCRIPTORS_DIRNAME
+    assert (root / "descriptors.csv").is_file()
+    assert (root / "extraction_manifest.json").is_file()
+    assert report["n_groups_present"] == len(OWNED_BY_GROUP)
+    assert set(report["groups_present"]) == set(OWNED_BY_GROUP)

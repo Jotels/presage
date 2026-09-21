@@ -170,6 +170,41 @@ def _verify_one(node_id: str, v2_results_root: Path) -> CandidateVerdict:
     )
 
 
+def _is_within(child: Path, parent: Path) -> bool:
+    """Is `child` the same directory as, or inside, `parent`?"""
+    resolved_child = child.resolve()
+    resolved_parent = parent.resolve()
+    return resolved_child == resolved_parent or resolved_parent in (
+        resolved_child.parents
+    )
+
+
+def assert_no_v2_overlap(*, v2_results_root: Path, writable: dict[str, Path]) -> None:
+    """Refuse before writing anything if a v3 path is inside the v2 tree.
+
+    production_v2 is READ ONLY. Nothing structurally prevents an operator
+    from pointing `--results-root` or `--output` at (or inside) the frozen
+    v2 result tree, and if they did, hydrating reuse or rendering scripts
+    would write into the very tree whose immutability the whole reuse
+    argument rests on. Paths are resolved first, so a symlink or a `..`
+    cannot slip past the comparison.
+
+    A v2 root that merely SHARES a scratch parent with the v3 roots is
+    fine; only containment is refused.
+    """
+    offenders = [
+        f"{label} ({path}) is the frozen production_v2 results root or lies inside it"
+        for label, path in sorted(writable.items())
+        if _is_within(path, v2_results_root)
+    ]
+    if offenders:
+        raise RuntimeReuseError(
+            "refusing to run: production_v2 is READ ONLY and these writable "
+            f"v3 paths would write into {v2_results_root.resolve()} -- "
+            + "; ".join(offenders)
+        )
+
+
 def verify_candidates(
     *, plan_root: Path, v2_results_root: Path, candidates: Iterable[str] | None = None
 ) -> ReuseIndex:
@@ -340,8 +375,18 @@ def prepare_reuse(
     results_root: Path,
     v2_results_root: Path,
     mode: str = "symlink",
+    also_writable: dict[str, Path] | None = None,
 ) -> dict[str, Any]:
-    """Verify, hydrate and record runtime reuse in one call."""
+    """Verify, hydrate and record runtime reuse in one call.
+
+    The overlap gate runs FIRST, before a single byte is written, so a
+    misdirected results root cannot mutate the frozen v2 tree even
+    partially. `also_writable` lets a caller declare the other paths it is
+    about to write (a Slurm output root, a report root) so they are
+    checked by the same gate.
+    """
+    writable = {"results_root": results_root, **(also_writable or {})}
+    assert_no_v2_overlap(v2_results_root=v2_results_root, writable=writable)
     planned = planned_candidates(plan_root)
     index = verify_candidates(
         plan_root=plan_root, v2_results_root=v2_results_root, candidates=planned

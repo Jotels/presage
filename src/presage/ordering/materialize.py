@@ -110,9 +110,36 @@ TRIAD_ROLE_OFFSETS: dict[str, int] = {
     "transferring_hydrogen": 2,
 }
 TRIAD_IDENTITY_RULE = (
-    "frozen_joint_construction_order: the reactive triad is the last three "
-    "atoms, ordered (reactive O, hydroxyl/non-transferring H, transferring "
-    "H); never re-derived from a relaxed O-H distance"
+    "frozen_joint_construction_order, ROLE-GATED: only a reactive Volmer "
+    "member carries a triad, and its atoms are the last three, ordered "
+    "(reactive O, hydroxyl/non-transferring H, transferring H); never "
+    "re-derived from a relaxed O-H distance and never read off a member "
+    "whose role is not a reaction endpoint"
+)
+
+# ONLY THESE ROLES CARRY A REACTIVE TRIAD.
+#
+# The append-last ordering identifies the REACTIVE placements, and only a
+# member that HAS reactive placements has any. A `solvated_clean` state has
+# none: `water.assemble_solvated` is called for it with
+# `reactive_placements=None`, so its last three atoms are an ordinary
+# SPECTATOR water molecule -- which is also (O, H, H) and would otherwise
+# be mistaken for a reaction triad. Gating on the recipe's own member role
+# is what stops a spectator water being reported as a transferring
+# hydrogen.
+REACTIVE_VOLMER_ROLES: frozenset[str] = frozenset(
+    {
+        "volmer_initial",
+        "volmer_final",
+        "solvated_volmer_initial",
+        "solvated_volmer_final",
+    }
+)
+
+# Recorded verbatim for a member whose role carries no reaction.
+NO_TRIAD_REASON = (
+    "this member's role is not a Volmer reaction endpoint, so it carries no "
+    "reactive triad; its trailing (O, H, H) atoms are spectator water"
 )
 
 
@@ -142,27 +169,59 @@ def reactive_triad_roles(atoms: Atoms) -> dict[str, int]:
     return {role: base + offset for role, offset in TRIAD_ROLE_OFFSETS.items()}
 
 
-def volmer_triad_diagnostics(produced: dict[str, Atoms]) -> dict[str, Any]:
-    """Record the triad atom identity of every member of a joint group.
+def member_roles(recipe: dict[str, Any]) -> dict[str, str]:
+    """`member hypothesis key -> the role the FROZEN RECIPE gives it`.
+
+    A dry-Volmer member names its role in `role`; an explicit-water member
+    names it in `solvent_state`. Both are read here so the triad gate below
+    is driven by the plan, not by what a structure happens to end with.
+    """
+    mapping: dict[str, str] = {}
+    for member in recipe.get("members", []) or []:
+        role = str(member.get("role") or member.get("solvent_state") or "")
+        if role:
+            mapping[str(member["hypothesis_key"])] = role
+    return mapping
+
+
+def volmer_triad_diagnostics(
+    produced: dict[str, Atoms], *, roles_by_key: dict[str, str]
+) -> dict[str, Any]:
+    """Record the triad atom identity of every REACTIVE member of a group.
 
     This is the SINGLE SOURCE OF TRUTH the descriptor extractor reads. It
     is written once, here, where the structures are built in their frozen
     construction order -- not recovered later from relaxed coordinates.
 
-    Members that carry no triad (a `solvated_clean` state has none) are
-    recorded with their reason instead, so a later `unavailable` row is
-    traceable to the structure rather than to a silent gap.
+    ROLE-GATED. Only `REACTIVE_VOLMER_ROLES` can carry a triad. A
+    `solvated_clean` state ends in a spectator water molecule whose atoms
+    are also (O, H, H); recording those as a reactive oxygen and a
+    transferring hydrogen would attribute a reaction coordinate to a
+    bystander. Such members are recorded EXPLICITLY as having no triad, so
+    a later `unavailable` row is traceable rather than a silent gap.
     """
     roles: dict[str, Any] = {}
     absent: dict[str, str] = {}
     for hypothesis_key, atoms in sorted(produced.items()):
+        member_role = roles_by_key.get(hypothesis_key)
+        if member_role is None:
+            absent[hypothesis_key] = (
+                "the frozen recipe gives this member no role, so whether it "
+                "carries a reactive triad cannot be established"
+            )
+            continue
+        if member_role not in REACTIVE_VOLMER_ROLES:
+            absent[hypothesis_key] = f"role {member_role!r}: {NO_TRIAD_REASON}"
+            continue
         try:
             roles[hypothesis_key] = reactive_triad_roles(atoms)
         except TriadContractError as exc:
             absent[hypothesis_key] = str(exc)
     payload: dict[str, Any] = {
         "reactive_triad_identity_rule": TRIAD_IDENTITY_RULE,
+        "reactive_triad_reactive_roles": sorted(REACTIVE_VOLMER_ROLES),
         "reactive_triad_roles": roles,
+        "reactive_triad_member_roles": dict(sorted(roles_by_key.items())),
     }
     if absent:
         payload["reactive_triad_absent"] = absent
@@ -254,8 +313,12 @@ def materialize_v3_node(
         if kind in _VOLMER_JOINT_KINDS:
             # The frozen materializer builds the reactive triad; v3 records
             # WHICH ATOMS it is, here, while the construction order is still
-            # the only thing that defines it.
-            inherited = {**inherited, **volmer_triad_diagnostics(produced)}
+            # the only thing that defines it. The recipe's own member roles
+            # decide which members have one at all.
+            inherited = {
+                **inherited,
+                **volmer_triad_diagnostics(produced, roles_by_key=member_roles(recipe)),
+            }
         return produced, inherited
 
     own_key = node.hypothesis_key.rsplit("/", 1)[0]

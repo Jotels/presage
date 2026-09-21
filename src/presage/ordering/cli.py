@@ -367,10 +367,6 @@ def launch(
             help="Actually call sbatch. Without it this is a checked dry run.",
         ),
     ] = False,
-    force: Annotated[
-        bool,
-        typer.Option("--force", help="Proceed past an existing submission manifest."),
-    ] = False,
 ) -> None:
     """THE launch command: audit, reuse, render, check, submit the whole DAG.
 
@@ -392,7 +388,6 @@ def launch(
             device=device,
             v2_results_root=v2_results_root,
             reuse_mode=reuse_mode,
-            force=force,
             submit=submit,
         )
     except v3_slurm.SubmissionRefused as exc:

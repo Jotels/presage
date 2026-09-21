@@ -429,13 +429,32 @@ convenience.
   oxygen-conditioned comparison additionally verifies the full atomic
   event identity -- same parent, same migrating atom index, same vacancy
   index -- rather than trusting the recorded counterpart key.
-- **The transferring hydrogen is an atom identity, not a distance.** The
-  frozen joint Volmer construction appends the reactive triad last, in the
-  order (reactive O, hydroxyl/non-transferring H, transferring H), and
+- **The transferring hydrogen is an atom identity, not a distance, and
+  only a reaction endpoint has one.** The frozen joint Volmer construction
+  appends the reactive triad last, in the order (reactive O,
+  hydroxyl/non-transferring H, transferring H), and
   `presage.ordering.materialize` records those atom indices in the
   materialization diagnostics. The extractor reads that record and carries
   the SAME atom through both members of a pair. Relaxation is never
-  allowed to change which hydrogen is deemed to transfer.
+  allowed to change which hydrogen is deemed to transfer. The record is
+  ROLE-GATED: only `volmer_initial`, `volmer_final`,
+  `solvated_volmer_initial` and `solvated_volmer_final` can carry a triad.
+  A `solvated_clean` state ends in an ordinary spectator water, whose
+  atoms are also (O, H, H); it is explicitly recorded as having no triad,
+  and its active site falls back to the clean-state ordering locus rather
+  than to that bystander molecule.
+- **Descriptor output cannot depend on Slurm bundling.** Several Stage-F
+  nodes share an execution wave, and whether they also share an array task
+  is `bundle_size` — execution policy. Each node therefore writes an
+  IMMUTABLE artifact under `descriptors_v3/groups/<slug>/` and never reads
+  or rewrites another group's bytes. One deterministic aggregation, run by
+  the terminal execution audit (or by a full manual extraction), merges
+  the group artifacts in stable group order into the canonical
+  `descriptors.csv` / `.parquet` / `extraction_issues.csv` /
+  `extraction_manifest.json`, via temp-file + `os.replace`. A group
+  artifact whose plan hash or contract version does not match is refused,
+  not merged, and the manifest records which of the seven groups were
+  present, missing or refused.
 
 **Runtime reuse of production_v2 is READ-ONLY and exact.** The v2 results
 root is named on the command line, never in the plan. For each of the
@@ -445,6 +464,24 @@ and still has every structure it claims to have produced; anything weaker
 is refused, recorded in `runtime_reuse_manifest.json`, and recomputed
 locally. Reuse is materialized as a read-only symlink into the v3 results
 root, so nothing ever writes to the production_v2 tree.
+
+**Path overlap is refused before anything is written.** Resolved paths are
+compared first: if `--results-root`, `--output` or the report root IS the
+v2 results root or lies inside it, the launch refuses outright — on a dry
+run too, because a render writes scripts and bundle manifests. A v2 root
+that merely shares a scratch parent with the v3 roots is fine.
+
+**A campaign is never submitted twice.** `submission_manifest.json` is
+written atomically BEFORE the first `sbatch` with `state: submitting`, and
+rewritten after every successful submission, so a launcher that dies
+mid-flight still leaves every job ID it obtained on disk. Any manifest
+recording a real submission attempt — complete, partial, or still
+submitting — refuses a second launch into that output root, matching plan
+and profile hashes included. There is no resume command yet and no flag
+overrides this: read the recorded job IDs, cancel them with
+`scancel`/`sacct` if the campaign is to be restarted, and move the
+manifest aside deliberately. A dry run writes no submission manifest, so
+it never blocks a later launch.
 
 ### Running it
 

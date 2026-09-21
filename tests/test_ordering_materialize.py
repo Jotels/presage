@@ -419,7 +419,15 @@ def test_inherited_kinds_are_delegated_to_the_production_materializer(
     assert set(diagnostics) == {
         "delegated",
         "reactive_triad_identity_rule",
+        "reactive_triad_reactive_roles",
         "reactive_triad_roles",
+        "reactive_triad_member_roles",
+    }
+    # The recipe's own member roles drive the gate, and both dry-Volmer
+    # members are reaction endpoints.
+    assert set(diagnostics["reactive_triad_member_roles"].values()) == {
+        "volmer_initial",
+        "volmer_final",
     }
 
 
@@ -533,7 +541,10 @@ def test_a_structure_breaking_the_triad_order_is_refused_not_guessed():
     with pytest.raises(TriadContractError, match="not the \\(O, H, H\\)"):
         reactive_triad_roles(scrambled)
     # A member with no triad is recorded as such, not silently dropped.
-    payload = volmer_triad_diagnostics({"a": good, "b": scrambled})
+    payload = volmer_triad_diagnostics(
+        {"a": good, "b": scrambled},
+        roles_by_key={"a": "volmer_initial", "b": "volmer_final"},
+    )
     assert set(payload["reactive_triad_roles"]) == {"a"}
     assert "b" in payload["reactive_triad_absent"]
 
@@ -556,4 +567,138 @@ def test_a_pair_whose_members_name_different_transferring_atoms_is_blocked():
     with pytest.raises(
         MaterializationBlocked, match="one transferring-hydrogen atom index"
     ):
-        volmer_triad_diagnostics({"initial": short, "final": longer})
+        volmer_triad_diagnostics(
+            {"initial": short, "final": longer},
+            roles_by_key={
+                "initial": "volmer_initial",
+                "final": "volmer_final",
+            },
+        )
+
+
+# --- solvated_clean is never a reactive triad ------------------------------
+
+
+def _water_slab(n_molecules: int, *, reactive: bool):
+    """A slab plus `n_molecules` spectator waters, optionally + a triad.
+
+    A CLEAN solvated state ends in an ordinary spectator H2O -- whose last
+    three atoms are also (O, H, H). That is the trap this whole gate
+    exists for.
+    """
+    import numpy as np
+    from ase import Atoms
+
+    symbols = "NiNi"
+    positions = [[0.0, 0.0, 0.0], [2.5, 0.0, 0.0]]
+    for i in range(n_molecules):
+        base = 6.0 + 3.0 * i
+        symbols += "OHH"
+        positions += [[1.0, 1.0, base], [1.6, 1.0, base + 0.6], [0.4, 1.0, base + 0.6]]
+    if reactive:
+        symbols += "OHH"
+        positions += [[2.0, 2.0, 4.0], [2.6, 2.0, 4.6], [2.0, 2.0, 6.0]]
+    return Atoms(symbols, positions=positions, cell=np.eye(3) * 30)
+
+
+def test_solvated_clean_is_never_given_a_reactive_triad():
+    """Its trailing O,H,H is a SPECTATOR water, not a reaction coordinate."""
+    from presage.ordering.materialize import (
+        NO_TRIAD_REASON,
+        REACTIVE_VOLMER_ROLES,
+        reactive_triad_roles,
+        volmer_triad_diagnostics,
+    )
+
+    clean = _water_slab(2, reactive=False)
+    initial = _water_slab(2, reactive=True)
+    final = _water_slab(2, reactive=True)
+
+    # The trap: the bare structural rule DOES find an (O, H, H) at the end
+    # of the clean state, because a spectator water looks exactly like one.
+    assert reactive_triad_roles(clean)["transferring_hydrogen"] == len(clean) - 1
+
+    payload = volmer_triad_diagnostics(
+        {
+            "k/water:solvated_clean": clean,
+            "k/water:solvated_volmer_initial": initial,
+            "k/water:solvated_volmer_final": final,
+        },
+        roles_by_key={
+            "k/water:solvated_clean": "solvated_clean",
+            "k/water:solvated_volmer_initial": "solvated_volmer_initial",
+            "k/water:solvated_volmer_final": "solvated_volmer_final",
+        },
+    )
+    # ... and the ROLE gate is what stops it being recorded as one.
+    assert set(payload["reactive_triad_roles"]) == {
+        "k/water:solvated_volmer_initial",
+        "k/water:solvated_volmer_final",
+    }
+    absent = payload["reactive_triad_absent"]
+    assert "k/water:solvated_clean" in absent
+    assert NO_TRIAD_REASON in absent["k/water:solvated_clean"]
+    assert "solvated_clean" not in REACTIVE_VOLMER_ROLES
+    # The two reactive members still share one transferring atom identity.
+    assert payload["shared_transferring_hydrogen"] == len(initial) - 1
+
+
+def test_only_the_four_reaction_endpoint_roles_carry_a_triad():
+    from presage.ordering.materialize import REACTIVE_VOLMER_ROLES
+
+    assert REACTIVE_VOLMER_ROLES == {
+        "volmer_initial",
+        "volmer_final",
+        "solvated_volmer_initial",
+        "solvated_volmer_final",
+    }
+
+
+def test_member_roles_reads_both_role_and_solvent_state():
+    from presage.ordering.materialize import member_roles
+
+    recipe = {
+        "members": [
+            {"hypothesis_key": "a", "role": "volmer_initial"},
+            {"hypothesis_key": "b", "solvent_state": "solvated_clean"},
+            {"hypothesis_key": "c"},
+        ]
+    }
+    assert member_roles(recipe) == {"a": "volmer_initial", "b": "solvated_clean"}
+
+
+def test_a_member_the_recipe_gives_no_role_gets_no_triad():
+    from presage.ordering.materialize import volmer_triad_diagnostics
+
+    payload = volmer_triad_diagnostics(
+        {"nameless": _water_slab(1, reactive=True)}, roles_by_key={}
+    )
+    assert payload["reactive_triad_roles"] == {}
+    assert "no role" in payload["reactive_triad_absent"]["nameless"]
+
+
+def test_the_real_water_packs_record_no_triad_for_solvated_clean(
+    executed_ordering_v3,
+):
+    """On the executed campaign, not merely on a synthetic fixture."""
+    from presage.campaign.status import read_node_result
+
+    checked = 0
+    for node in executed_ordering_v3["nodes"]:
+        recipe = node.materialization_recipe or {}
+        if str(recipe.get("kind", "")) != "explicit_water_pack":
+            continue
+        result = read_node_result(executed_ordering_v3["results_root"], node.node_id)
+        diagnostics = json.loads(result.diagnostics_json)
+        by_role = {
+            str(m.get("solvent_state")): str(m["hypothesis_key"])
+            for m in recipe["members"]
+        }
+        clean_key = by_role["solvated_clean"]
+        assert clean_key not in diagnostics["reactive_triad_roles"]
+        assert clean_key in diagnostics["reactive_triad_absent"]
+        for role in ("solvated_volmer_initial", "solvated_volmer_final"):
+            if role in by_role:
+                assert by_role[role] in diagnostics["reactive_triad_roles"]
+        checked += 1
+    assert checked > 0

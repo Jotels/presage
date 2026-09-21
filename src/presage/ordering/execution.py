@@ -484,6 +484,14 @@ def run_v3_descriptor_node(
             plan_root=plan_root,
             results_root=context.results_root,
             groups=(group,) if group else None,
+            # A Stage-F worker writes ONLY its own group's immutable
+            # artifact. Several descriptor groups share an execution wave,
+            # and whether they also share an array task is bundle size --
+            # execution policy. Merging into shared tables here would make
+            # the descriptor output depend on how the scheduler happened to
+            # bundle them. The canonical tables are assembled afterwards by
+            # the terminal execution audit.
+            aggregate=False,
         )
     except Exception as exc:  # noqa: BLE001 - execution failures are results
         result.state = "failed"
@@ -496,6 +504,8 @@ def run_v3_descriptor_node(
         {
             "structure_labels": {},
             "descriptor_group": group,
+            "group_artifact_root": str(report["output_root"]),
+            "aggregated_shared_tables": False,
             "n_rows": report["n_rows"],
             "n_computed": report["n_computed"],
             "n_unavailable": report["n_unavailable"],

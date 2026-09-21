@@ -42,6 +42,8 @@ from __future__ import annotations
 
 import json
 import math
+import os
+import re
 from collections import Counter, defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
@@ -433,7 +435,12 @@ class Triad:
         return (self.hydroxyl_hydrogen, self.transferring_hydrogen)
 
 
-def reactive_triad(atoms: Atoms, recorded: dict[str, int] | None = None) -> Triad:
+def reactive_triad(
+    atoms: Atoms,
+    recorded: dict[str, int] | None = None,
+    *,
+    member_role: str | None = None,
+) -> Triad:
     """The triad of one Volmer member.
 
     `recorded` is the role -> atom index map the MATERIALIZER wrote, which
@@ -442,8 +449,24 @@ def reactive_triad(atoms: Atoms, recorded: dict[str, int] | None = None) -> Tria
     and verified against the species actually present. Either way the
     answer is fixed by construction, so a relaxation that swings the water
     around cannot change which hydrogen is deemed to transfer.
+
+    `member_role` gates BOTH paths. Only a reaction endpoint has a triad;
+    a `solvated_clean` state ends in an ordinary spectator water whose
+    atoms are also (O, H, H), and the construction-order fallback would
+    happily report that bystander as a reactive oxygen and a transferring
+    hydrogen. Supplying the role refuses that outright rather than letting
+    the species check wave it through.
     """
     from presage.ordering.geometry import minimum_image_distance
+    from presage.ordering.materialize import REACTIVE_VOLMER_ROLES
+
+    if member_role is not None and member_role not in REACTIVE_VOLMER_ROLES:
+        raise Unavailable(
+            f"role {member_role!r} is not a Volmer reaction endpoint "
+            f"({sorted(REACTIVE_VOLMER_ROLES)}), so this state carries no "
+            "reactive triad; its trailing (O, H, H) atoms, if any, are "
+            "spectator water and are never read as a reaction coordinate"
+        )
 
     if recorded:
         missing = {
@@ -2682,7 +2705,31 @@ class V3SurfaceExtractors(V3Extractors):
         return {str(role): int(index) for role, index in entry.items()}
 
     def triad_of(self, ref: StateRef, atoms: Atoms) -> Triad:
-        return reactive_triad(atoms, self.recorded_triad_roles(ref))
+        """The reactive triad of one state, or a refusal.
+
+        Gated on the member's ROLE before anything is read off the
+        structure: a state that is not a Volmer reaction endpoint -- a
+        clean ordering state, an oxygen-covered state, or the
+        `solvated_clean` member of a water packing -- has no triad, and
+        the construction-order fallback must never be reached for it.
+        """
+        from presage.ordering.materialize import REACTIVE_VOLMER_ROLES
+
+        if ref.role is None:
+            raise Unavailable(
+                f"{ref.key!r} is not a member of a Volmer reaction pair, so "
+                "it carries no reactive triad"
+            )
+        if ref.role not in REACTIVE_VOLMER_ROLES:
+            raise Unavailable(
+                f"{ref.key!r} has role {ref.role!r}, which is not a Volmer "
+                f"reaction endpoint ({sorted(REACTIVE_VOLMER_ROLES)}); it "
+                "carries no reactive triad and its trailing (O, H, H) atoms "
+                "are spectator water"
+            )
+        return reactive_triad(
+            atoms, self.recorded_triad_roles(ref), member_role=ref.role
+        )
 
     def top_indices(self, ref: StateRef) -> list[int] | None:
         """The root slab's top metal layer, IF it still describes this state."""
@@ -2695,14 +2742,35 @@ class V3SurfaceExtractors(V3Extractors):
             return None
         return layers.top if layers.applies_to(atoms) else None
 
+    def ordering_locus_indices(self, hypothesis: Hypothesis) -> list[int]:
+        """The recorded ordering/swap locus of a state or of its ancestor.
+
+        An environment or Volmer state built ON an ordering state inherits
+        that state's locus: metals keep their indices through a swap and
+        through an adsorbate append, so the parent's recorded indices
+        still name the same atoms here. Walking up is what lets a
+        `solvated_clean` member fall back to the CLEAN-STATE operational
+        locality rule rather than to a spectator water molecule.
+        """
+        current: Hypothesis | None = hypothesis
+        for _ in range(8):
+            if current is None:
+                break
+            indices = _recorded_swap_indices(current)
+            if indices:
+                return indices
+            current = self.index.hypotheses.get(current.parent_key or "")
+        return []
+
     def active_site_metals(self, ref: StateRef, atoms: Atoms) -> list[int]:
         """Metals coordinating this state's active site.
 
         The active POINT is the reactive triad's oxygen where the state
-        carries one, and otherwise the centroid of the recorded swap sites
-        -- the ordering perturbation IS the site of interest on a clean
-        ordering state. A state with neither has no defined active site and
-        the descriptor is left undefined rather than centred on the cell.
+        carries one -- and ONLY a Volmer reaction endpoint does; see
+        `triad_of` -- and otherwise the centroid of the recorded ordering
+        locus, which is the operational clean-state definition. A state
+        with neither has no defined active site and the descriptor is left
+        undefined rather than centred on the cell, or on a bystander.
         """
         from presage.ordering.geometry import minimum_image_distance
 
@@ -2710,11 +2778,15 @@ class V3SurfaceExtractors(V3Extractors):
         try:
             point = positions[self.triad_of(ref, atoms).oxygen]
         except Unavailable:
-            indices = _recorded_swap_indices(ref.hypothesis)
+            indices = [
+                i
+                for i in self.ordering_locus_indices(ref.hypothesis)
+                if 0 <= i < len(atoms)
+            ]
             if not indices:
                 raise Unavailable(
                     f"{ref.key!r} carries neither a reactive triad nor a recorded "
-                    "ordering swap, so it has no defined active site"
+                    "ordering locus, so it has no defined active site"
                 ) from None
             point = np.mean([positions[i] for i in indices], axis=0)
         cutoff = nearest_metal_metal_A(atoms) * self.cutoff_factor
@@ -4061,12 +4133,21 @@ def extract_v3_descriptors(
     surface_config: Any = None,
     coordination_cutoff_factor: float | None = None,
     base: Path | None = None,
+    aggregate: bool = True,
 ) -> dict[str, Any]:
     """Extract the frozen v3 contract from whatever v3 results exist.
 
-    `groups` restricts extraction to one Stage-F descriptor group; the
-    written table merges that group into whatever has been extracted so
-    far, so the seven Stage-F nodes can run independently and in any order.
+    `groups` restricts extraction to one Stage-F descriptor group. Each
+    group is written as an IMMUTABLE artifact under
+    `descriptors_v3/groups/<slug>/`; no group ever reads or rewrites
+    another's bytes, so the seven Stage-F nodes can run in any order AND
+    concurrently without losing each other's rows or issues.
+
+    `aggregate` then merges every group artifact present into the
+    canonical tables. A Stage-F WORKER passes `aggregate=False` -- it is
+    the one caller that can run concurrently with another group, and the
+    canonical tables are assembled afterwards by the terminal execution
+    audit (or by a manual full extraction) instead.
     """
     index = V3Index(plan_root=plan_root, results_root=results_root)
     validate_coverage(index)
@@ -4099,7 +4180,7 @@ def extract_v3_descriptors(
         getattr(extractor, GROUP_RUNNERS[group])()
 
     _emit_undefined(emitter, selected)
-    return _write(
+    report = _write(
         output_root=results_root / DESCRIPTORS_DIRNAME,
         index=index,
         rows=emitter.rows,
@@ -4111,6 +4192,12 @@ def extract_v3_descriptors(
         cutoff_source=cutoff_source,
         surface_config_available=surface_config is not None,
     )
+    if aggregate:
+        merged = aggregate_group_artifacts(
+            plan_root=plan_root, results_root=results_root
+        )
+        return {**merged, "groups_extracted_this_pass": sorted(selected)}
+    return report
 
 
 def _emit_undefined(emitter: Emitter, selected: tuple[str, ...]) -> None:
@@ -4135,6 +4222,230 @@ def _emit_undefined(emitter: Emitter, selected: tuple[str, ...]) -> None:
         )
 
 
+# --- Writing: immutable per-group artifacts, then one deterministic merge --
+#
+# THE RACE THIS REMOVES. Several Stage-F descriptor nodes can share one
+# execution wave. Whether they also share one array task is BUNDLE SIZE,
+# which is execution policy: with `cpu_materialize` bundled they run
+# sequentially, with `bundle_size: 1` they run concurrently. A writer that
+# read the shared table, filtered its own group out and rewrote the whole
+# thing would therefore lose another group's rows whenever the scheduler
+# happened to overlap them -- making the descriptor output depend on
+# Slurm bundling, which is not allowed to touch results.
+#
+# So a Stage-F worker writes ONLY its own group's directory and never
+# reads or rewrites another group's bytes. One deterministic aggregation
+# then merges whatever group artifacts exist, in stable group order, into
+# the canonical tables. That merge is a pure function of the group
+# artifacts, so the final canonical bytes cannot depend on the order the
+# groups happened to run in.
+GROUPS_DIRNAME = "groups"
+DESCRIPTORS_CSV = "descriptors.csv"
+DESCRIPTORS_PARQUET = "descriptors.parquet"
+ISSUES_CSV = "extraction_issues.csv"
+EXTRACTION_MANIFEST = "extraction_manifest.json"
+
+_SORT_COLUMNS: tuple[str, ...] = (
+    "descriptor_group",
+    "descriptor_name",
+    "hypothesis_key",
+    "temperature_K",
+    "layer_index",
+    "component",
+    "reference_hypothesis_key",
+)
+
+
+def group_slug(group: str) -> str:
+    """A stable, filesystem-safe directory name for one descriptor group."""
+    return re.sub(r"[^0-9A-Za-z._-]+", "_", group)
+
+
+def _check_slugs_are_unique() -> None:
+    slugs = {group_slug(g): g for g in OWNED_BY_GROUP}
+    if len(slugs) != len(OWNED_BY_GROUP):  # pragma: no cover - fixed group set
+        raise V3ExtractionError(
+            "two descriptor groups collapse onto one directory slug; group "
+            "artifacts would overwrite each other"
+        )
+
+
+def _atomic_replace(path: Path, write: Callable[[Path], Any]) -> None:
+    """Write via a temp file in the same directory, then `os.replace`.
+
+    A reader never sees a half-written table, and a crash leaves either
+    the previous file or the new one -- never a truncated one.
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    tmp = path.with_name(f".{path.name}.tmp")
+    try:
+        write(tmp)
+        os.replace(tmp, path)
+    finally:
+        if tmp.exists():  # pragma: no cover - only on a failed write
+            tmp.unlink()
+
+
+def _sorted_frame(frame: pd.DataFrame) -> pd.DataFrame:
+    if frame.empty:
+        return pd.DataFrame(columns=list(V3DescriptorRow.model_fields))
+    columns = [c for c in _SORT_COLUMNS if c in frame.columns]
+    return frame.sort_values(columns, na_position="first").reset_index(drop=True)
+
+
+def _write_tables(root: Path, frame: pd.DataFrame, issue_frame: pd.DataFrame) -> None:
+    ordered = _sorted_frame(frame)
+    _atomic_replace(root / DESCRIPTORS_CSV, lambda p: ordered.to_csv(p, index=False))
+    _atomic_replace(
+        root / DESCRIPTORS_PARQUET, lambda p: ordered.to_parquet(p, index=False)
+    )
+    _atomic_replace(root / ISSUES_CSV, lambda p: issue_frame.to_csv(p, index=False))
+
+
+def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[str, Any]:
+    """Merge every per-group artifact into the canonical tables. ONCE.
+
+    Deterministic by construction: the group directories are read in
+    sorted order, each group's rows are concatenated, and the result is
+    sorted on a fixed key. Whatever order the Stage-F nodes ran in, the
+    same set of group artifacts produces byte-identical canonical output.
+
+    This ASSEMBLES; it computes no descriptor and repairs no science,
+    which is why the terminal execution audit is allowed to run it. A
+    group artifact whose plan hash or contract version does not match the
+    plan being aggregated against is REFUSED rather than merged, so a
+    stale directory cannot quietly contaminate the table.
+    """
+    output_root = results_root / DESCRIPTORS_DIRNAME
+    groups_root = output_root / GROUPS_DIRNAME
+    plan_hash = store.manifest_sha256(plan_root)
+    contract = json.loads((plan_root / store.CONTRACT_JSON).read_text())
+    contract_version = int(contract["descriptor_contract_version"])
+    declared = sorted(
+        {
+            str(node.workflow_params["descriptor_group"])
+            for node in campaign_store.read_nodes(plan_root)
+            if node.node_kind == "descriptor_extract"
+        }
+    ) or sorted(OWNED_BY_GROUP)
+
+    frames: list[pd.DataFrame] = []
+    issue_frames: list[pd.DataFrame] = []
+    present: list[str] = []
+    refused: dict[str, str] = {}
+    group_manifests: dict[str, Any] = {}
+
+    for group in declared:
+        directory = groups_root / group_slug(group)
+        manifest_path = directory / EXTRACTION_MANIFEST
+        if not manifest_path.is_file():
+            continue
+        payload = json.loads(manifest_path.read_text())
+        if payload.get("plan_manifest_sha256") != plan_hash:
+            refused[group] = (
+                "the group artifact was extracted against a different frozen "
+                f"plan ({payload.get('plan_manifest_sha256')} != {plan_hash})"
+            )
+            continue
+        if int(payload.get("descriptor_contract_version", -1)) != contract_version:
+            refused[group] = (
+                "the group artifact was extracted against descriptor contract "
+                f"version {payload.get('descriptor_contract_version')}, not "
+                f"{contract_version}"
+            )
+            continue
+        table = directory / DESCRIPTORS_CSV
+        if table.is_file():
+            rows = pd.read_csv(table)
+            if not rows.empty:
+                frames.append(rows)
+        issues_path = directory / ISSUES_CSV
+        if issues_path.is_file():
+            recorded = pd.read_csv(issues_path)
+            if not recorded.empty:
+                issue_frames.append(recorded)
+        present.append(group)
+        group_manifests[group] = payload
+
+    frame = (
+        pd.concat(frames, ignore_index=True)
+        if frames
+        else pd.DataFrame(columns=list(V3DescriptorRow.model_fields))
+    )
+    issue_frame = (
+        pd.concat(issue_frames, ignore_index=True)
+        if issue_frames
+        else pd.DataFrame(columns=list(V3ExtractionIssue.model_fields))
+    )
+    _write_tables(output_root, frame, issue_frame)
+
+    ordered = _sorted_frame(frame)
+    status_counts = (
+        Counter(str(s) for s in ordered["status"]) if not ordered.empty else {}
+    )
+    base: dict[str, Any] = next(iter(group_manifests.values()), {})
+    manifest: dict[str, Any] = {
+        key: value
+        for key, value in base.items()
+        if key
+        not in {
+            "descriptor_group",
+            "groups_extracted_this_pass",
+            "n_rows",
+            "n_computed",
+            "n_unavailable",
+            "n_refused",
+            "by_contract_descriptor",
+            "extracted_at",
+            "output_root",
+        }
+    }
+    manifest.update(
+        {
+            "extraction_schema_version": V3_EXTRACTION_SCHEMA_VERSION,
+            "descriptor_contract_version": contract_version,
+            "aggregated_at": datetime.now(UTC).isoformat(),
+            "campaign_kind": "ordering_landscape_v3",
+            "plan_root": str(plan_root),
+            "plan_manifest_sha256": plan_hash,
+            "results_root": str(results_root),
+            "aggregation": (
+                "deterministic merge of per-group artifacts under "
+                f"{DESCRIPTORS_DIRNAME}/{GROUPS_DIRNAME}/; assembles already "
+                "computed rows, computes no descriptor and repairs nothing"
+            ),
+            "groups_declared": declared,
+            "groups_present": present,
+            "groups_missing": [g for g in declared if g not in present],
+            "groups_refused": refused,
+            "n_groups_declared": len(declared),
+            "n_groups_present": len(present),
+            "groups_extracted": present,
+            "n_rows": int(len(ordered)),
+            "n_computed": int(status_counts.get("computed", 0)),
+            "n_unavailable": int(status_counts.get("unavailable", 0)),
+            "n_refused": int(status_counts.get("refused", 0)),
+            "n_issues": int(len(issue_frame)),
+            "by_contract_descriptor": (
+                dict(
+                    sorted(
+                        Counter(
+                            str(n) for n in ordered["contract_descriptor_name"]
+                        ).items()
+                    )
+                )
+                if not ordered.empty
+                else {}
+            ),
+        }
+    )
+    _atomic_replace(
+        output_root / EXTRACTION_MANIFEST,
+        lambda p: p.write_text(json.dumps(manifest, indent=2, sort_keys=True)),
+    )
+    return {**manifest, "output_root": output_root}
+
+
 def _write(
     *,
     output_root: Path,
@@ -4148,36 +4459,81 @@ def _write(
     cutoff_source: str,
     surface_config_available: bool,
 ) -> dict[str, Any]:
-    output_root.mkdir(parents=True, exist_ok=True)
+    """Write THIS pass's groups as immutable per-group artifacts.
+
+    Nothing outside `groups/<slug>/` is touched, so two Stage-F workers
+    running concurrently cannot lose each other's rows or each other's
+    issues. The canonical tables are produced by
+    `aggregate_group_artifacts`.
+    """
+    _check_slugs_are_unique()
     frame = pd.DataFrame([row.model_dump(mode="json") for row in rows])
-
-    existing_path = output_root / "descriptors.csv"
-    if existing_path.is_file() and not frame.empty:
-        existing = pd.read_csv(existing_path)
-        existing = existing[~existing["descriptor_group"].isin(selected)]
-        frame = pd.concat([existing, frame], ignore_index=True)
-    elif frame.empty and existing_path.is_file():
-        frame = pd.read_csv(existing_path)
-    if frame.empty:
-        frame = pd.DataFrame(columns=list(V3DescriptorRow.model_fields))
-    frame = frame.sort_values(
-        [
-            "descriptor_group",
-            "descriptor_name",
-            "hypothesis_key",
-            "temperature_K",
-            "layer_index",
-        ],
-        na_position="first",
-    ).reset_index(drop=True)
-    frame.to_csv(output_root / "descriptors.csv", index=False)
-    frame.to_parquet(output_root / "descriptors.parquet", index=False)
-
     issue_frame = pd.DataFrame([issue.model_dump(mode="json") for issue in issues])
     if issue_frame.empty:
         issue_frame = pd.DataFrame(columns=list(V3ExtractionIssue.model_fields))
-    issue_frame.to_csv(output_root / "extraction_issues.csv", index=False)
 
+    written: list[dict[str, Any]] = []
+    for group in sorted(selected):
+        directory = output_root / GROUPS_DIRNAME / group_slug(group)
+        directory.mkdir(parents=True, exist_ok=True)
+        rows_here = (
+            frame[frame["descriptor_group"] == group]
+            if not frame.empty
+            else pd.DataFrame(columns=list(V3DescriptorRow.model_fields))
+        )
+        issues_here = (
+            issue_frame[issue_frame.get("descriptor_group", group) == group]
+            if "descriptor_group" in issue_frame.columns
+            else issue_frame
+        )
+        _write_tables(directory, rows_here, issues_here)
+        written.append(
+            _group_manifest(
+                directory=directory,
+                index=index,
+                group=group,
+                frame=_sorted_frame(rows_here),
+                issue_frame=issues_here,
+                plan_root=plan_root,
+                results_root=results_root,
+                coordination_cutoff_factor=coordination_cutoff_factor,
+                cutoff_source=cutoff_source,
+                surface_config_available=surface_config_available,
+            )
+        )
+    totals: Counter[str] = Counter()
+    for entry in written:
+        for key in ("n_rows", "n_computed", "n_unavailable", "n_refused"):
+            totals[key] += int(entry[key])
+    summary: dict[str, Any] = dict(written[0]) if written else {}
+    summary.update(
+        {
+            **{
+                key: int(totals[key])
+                for key in ("n_rows", "n_computed", "n_unavailable", "n_refused")
+            },
+            "groups_extracted_this_pass": sorted(selected),
+            "groups_extracted": sorted(selected),
+            "group_artifact_roots": [str(e["output_root"]) for e in written],
+            "output_root": output_root,
+        }
+    )
+    return summary
+
+
+def _group_manifest(
+    *,
+    directory: Path,
+    index: V3Index,
+    group: str,
+    frame: pd.DataFrame,
+    issue_frame: pd.DataFrame,
+    plan_root: Path,
+    results_root: Path,
+    coordination_cutoff_factor: float,
+    cutoff_source: str,
+    surface_config_available: bool,
+) -> dict[str, Any]:
     status_counts = Counter(str(s) for s in frame["status"]) if not frame.empty else {}
     manifest = {
         "extraction_schema_version": V3_EXTRACTION_SCHEMA_VERSION,
@@ -4189,16 +4545,14 @@ def _write(
         "plan_root": str(plan_root),
         "plan_manifest_sha256": store.manifest_sha256(plan_root),
         "results_root": str(results_root),
-        # The seven Stage-F nodes each extract their OWN group, so the
-        # manifest has to describe the merged table on disk, not just this
-        # pass -- otherwise the final report would read as though only the
-        # last group had ever run.
-        "groups_extracted_this_pass": list(selected),
-        "groups_extracted": (
-            sorted({str(g) for g in frame["descriptor_group"]})
-            if not frame.empty
-            else list(selected)
-        ),
+        # This manifest describes ONE group's immutable artifact. The
+        # canonical, merged view is written by `aggregate_group_artifacts`,
+        # which is the only thing allowed to touch the shared tables.
+        "descriptor_group": group,
+        "descriptor_group_slug": group_slug(group),
+        "groups_extracted_this_pass": [group],
+        "groups_extracted": [group],
+        "n_issues": int(len(issue_frame)),
         "n_rows": int(len(frame)),
         "n_computed": int(status_counts.get("computed", 0)),
         "n_unavailable": int(status_counts.get("unavailable", 0)),
@@ -4231,14 +4585,19 @@ def _write(
         "coordination_cutoff_source": cutoff_source,
         "active_site_definition": (
             "OPERATIONAL LOCALITY, not an experimentally identified catalytic "
-            "site: the reactive triad's oxygen where the state carries one, "
-            "otherwise the centroid of the state's RECORDED ordering/swap "
-            "locus, with the metals inside the declared deterministic "
-            "coordination cutoff above. No claim is made that this is where "
-            "the measured reaction occurs."
+            "site: the reactive triad's oxygen where the state is a Volmer "
+            "REACTION ENDPOINT, otherwise the centroid of the state's "
+            "RECORDED ordering/swap locus (inherited from its ordering "
+            "ancestor where the state itself records none), with the metals "
+            "inside the declared deterministic coordination cutoff above. A "
+            "`solvated_clean` state is NOT a reaction endpoint, so its "
+            "spectator water is never taken as an active site. No claim is "
+            "made that this is where the measured reaction occurs."
         ),
         "surface_ensemble_config_available": surface_config_available,
         "reactive_triad_identity_rule": TRIAD_IDENTITY_RULE,
+        "reactive_triad_roles_allowed": sorted(_reactive_volmer_roles()),
+        "reactive_triad_read_from_non_reaction_members": False,
         "transferring_hydrogen_chosen_by_relaxed_distance": False,
         "barrier_source": "calculated_neb_path_image_energies",
         "area_normalization": "(E_ordered - E_parent) / (2 * in-plane cell area)",
@@ -4255,7 +4614,14 @@ def _write(
             "bridge value is computed here."
         ),
     }
-    (output_root / "extraction_manifest.json").write_text(
-        json.dumps(manifest, indent=2, sort_keys=True)
+    _atomic_replace(
+        directory / EXTRACTION_MANIFEST,
+        lambda p: p.write_text(json.dumps(manifest, indent=2, sort_keys=True)),
     )
-    return {**manifest, "output_root": output_root}
+    return {**manifest, "output_root": directory}
+
+
+def _reactive_volmer_roles() -> frozenset[str]:
+    from presage.ordering.materialize import REACTIVE_VOLMER_ROLES
+
+    return REACTIVE_VOLMER_ROLES

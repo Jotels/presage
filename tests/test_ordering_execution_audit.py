@@ -60,15 +60,46 @@ def test_a_complete_campaign_audits_clean_and_accounts_for_every_node(
     assert report.payload["audit"]["retries_performed"] is False
 
 
-def test_the_audit_changes_nothing_on_disk(executed_ordering_v3, tmp_path):
-    results_root = executed_ordering_v3["results_root"]
-    before = _snapshot(results_root)
+def test_the_audit_changes_nothing_except_the_canonical_descriptor_tables(
+    executed_ordering_v3, tmp_path
+):
+    """The audit ASSEMBLES; it never touches a scientific result.
+
+    Its one write is the deterministic merge of the per-group descriptor
+    artifacts into the canonical tables -- the step that exists so Stage-F
+    workers never have to share a file. Everything else on disk, every
+    node result and every produced structure and every GROUP artifact, is
+    byte-for-byte and mtime unchanged.
+    """
+    import shutil
+
+    from presage.ordering.extract import DESCRIPTORS_DIRNAME, GROUPS_DIRNAME
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    canonical = {
+        f"{DESCRIPTORS_DIRNAME}/descriptors.csv",
+        f"{DESCRIPTORS_DIRNAME}/descriptors.parquet",
+        f"{DESCRIPTORS_DIRNAME}/extraction_issues.csv",
+        f"{DESCRIPTORS_DIRNAME}/extraction_manifest.json",
+    }
+
+    def untouchable(root):
+        return {k: v for k, v in _snapshot(root).items() if k not in canonical}
+
+    before = untouchable(results_root)
     report = audit_execution(
         plan_root=executed_ordering_v3["plan_root"], results_root=results_root
     )
     write_report(report, tmp_path / "report")
-    after = _snapshot(results_root)
-    assert before == after
+    assert untouchable(results_root) == before
+
+    # In particular: no node result, and no per-group artifact, moved.
+    assert all(
+        not key.startswith(f"{DESCRIPTORS_DIRNAME}/{GROUPS_DIRNAME}/") or key in before
+        for key in untouchable(results_root)
+    )
+    assert report.payload["audit"]["repairs_performed"] is False
 
 
 def test_an_incomplete_campaign_is_reported_as_an_error_with_reasons(
@@ -397,3 +428,102 @@ def test_every_execution_command_refuses_a_root_without_a_plan(command, tmp_path
     result = runner.invoke(ordering_app, [command, "--root", str(tmp_path)])
     assert result.exit_code == 1
     assert "campaign_manifest.json" in result.output
+
+
+# --- The terminal audit assembles the canonical descriptor tables ---------
+
+
+def test_the_audit_assembles_group_artifacts_into_the_canonical_tables(
+    executed_ordering_v3, tmp_path
+):
+    """Stage-F workers leave only group artifacts; the audit merges them."""
+    import shutil
+
+    from presage.ordering.extract import (
+        DESCRIPTORS_DIRNAME,
+        OWNED_BY_GROUP,
+        extract_v3_descriptors,
+    )
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    shutil.rmtree(results_root / DESCRIPTORS_DIRNAME, ignore_errors=True)
+    # Exactly what the workers do: one group each, no shared-table write.
+    for group in sorted(OWNED_BY_GROUP):
+        extract_v3_descriptors(
+            plan_root=executed_ordering_v3["plan_root"],
+            results_root=results_root,
+            groups=(group,),
+            surface_config=executed_ordering_v3["surface_config"],
+            coordination_cutoff_factor=1.2,
+            aggregate=False,
+        )
+    canonical = results_root / DESCRIPTORS_DIRNAME / "descriptors.csv"
+    assert not canonical.exists()
+
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    extraction = report.payload["descriptor_extraction"]
+    assert extraction["aggregated_by_this_audit"] is True
+    assert extraction["aggregation_is_assembly_not_repair"] is True
+    assert set(extraction["groups_present"]) == set(OWNED_BY_GROUP)
+    assert extraction["groups_missing"] == []
+    assert extraction["groups_refused"] == {}
+    assert canonical.is_file()
+    assert extraction["n_rows"] > 0
+
+
+def test_the_audit_reports_a_descriptor_group_that_never_ran(
+    executed_ordering_v3, tmp_path
+):
+    import shutil
+
+    from presage.ordering.extract import (
+        DESCRIPTORS_DIRNAME,
+        OWNED_BY_GROUP,
+        extract_v3_descriptors,
+    )
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    shutil.rmtree(results_root / DESCRIPTORS_DIRNAME, ignore_errors=True)
+    groups = sorted(OWNED_BY_GROUP)
+    for group in groups[:-1]:
+        extract_v3_descriptors(
+            plan_root=executed_ordering_v3["plan_root"],
+            results_root=results_root,
+            groups=(group,),
+            surface_config=executed_ordering_v3["surface_config"],
+            coordination_cutoff_factor=1.2,
+            aggregate=False,
+        )
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    extraction = report.payload["descriptor_extraction"]
+    assert extraction["groups_missing"] == [groups[-1]]
+    assert "descriptor_groups_missing" in {f.code for f in report.warnings}
+    # A missing group is a visible hole, never a silently short table.
+    assert groups[-1] not in extraction["groups_present"]
+
+
+def test_the_audit_still_repairs_nothing_while_assembling(
+    executed_ordering_v3, tmp_path
+):
+    """Assembly touches the descriptor tables and NOTHING else."""
+    import shutil
+
+    from presage.ordering.extract import DESCRIPTORS_DIRNAME
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    nodes_before = _snapshot(results_root / "nodes")
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert report.payload["audit"]["repairs_performed"] is False
+    assert report.payload["audit"]["retries_performed"] is False
+    # Not one node result was rewritten.
+    assert _snapshot(results_root / "nodes") == nodes_before
+    assert (results_root / DESCRIPTORS_DIRNAME / "descriptors.csv").is_file()

@@ -50,6 +50,7 @@ class _FakeSbatch:
 
     def __init__(self, fail_at: int | None = None) -> None:
         self.calls: list[list[str]] = []
+        self.returned: list[str] = []
         self.fail_at = fail_at
         self._next = 1000
 
@@ -60,6 +61,7 @@ class _FakeSbatch:
                 command, 1, stdout="", stderr="synthetic sbatch rejection"
             )
         self._next += 1
+        self.returned.append(str(self._next))
         return subprocess.CompletedProcess(
             command, 0, stdout=f"{self._next}\n", stderr=""
         )
@@ -365,13 +367,44 @@ def test_a_scheduled_node_outside_the_frozen_plan_refuses(
     assert any("not in the frozen plan" in r for r in report.refusals)
 
 
-def test_an_incompatible_pre_existing_submission_manifest_refuses(
-    executed_ordering_v3, v3_profile, tmp_path
+@pytest.mark.parametrize(
+    "previous",
+    [
+        pytest.param(
+            {"state": "submitted", "complete": True, "slurm_job_ids": ["1", "2"]},
+            id="complete",
+        ),
+        pytest.param(
+            {"state": "partial", "complete": False, "slurm_job_ids": ["1"]},
+            id="partial",
+        ),
+        pytest.param(
+            {"state": "submitting", "complete": False, "slurm_job_ids": []},
+            id="still-submitting",
+        ),
+    ],
+)
+def test_any_prior_real_submission_refuses_a_second_one(
+    previous, executed_ordering_v3, v3_profile, tmp_path
 ):
+    """Matching plan and profile hashes are NOT permission to launch again."""
+    from presage.ingest.hashing import sha256_file
+    from presage.ordering import store
+
     output_root = tmp_path / "slurm"
     output_root.mkdir()
     (output_root / SUBMISSION_MANIFEST).write_text(
-        json.dumps({"plan_manifest_sha256": "0" * 64, "profile_sha256": "1" * 64})
+        json.dumps(
+            {
+                # Deliberately the SAME plan and profile: the old gate would
+                # have waved this straight through.
+                "plan_manifest_sha256": store.manifest_sha256(
+                    executed_ordering_v3["plan_root"]
+                ),
+                "profile_sha256": sha256_file(v3_profile),
+                **previous,
+            }
+        )
     )
     report = preflight(
         plan_root=executed_ordering_v3["plan_root"],
@@ -382,18 +415,19 @@ def test_an_incompatible_pre_existing_submission_manifest_refuses(
         results_root=tmp_path / "results",
         scheduled=set(),
     )
-    assert report.checks["no_incompatible_prior_submission"] is False
-    forced = preflight(
-        plan_root=executed_ordering_v3["plan_root"],
-        nodes=executed_ordering_v3["nodes"],
-        profile=load_slurm_profile(v3_profile),
-        profile_path=v3_profile,
-        output_root=output_root,
-        results_root=tmp_path / "results",
-        scheduled=set(),
-        force=True,
-    )
-    assert forced.checks["no_incompatible_prior_submission"] is True
+    assert report.checks["no_prior_submission"] is False
+    assert not report.ok
+    assert any("second" in r.lower() for r in report.refusals)
+
+
+def test_launch_no_longer_accepts_a_force_override(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    """`--force` was removed from real submission semantics entirely."""
+    import inspect
+
+    assert "force" not in inspect.signature(launch).parameters
+    assert "force" not in inspect.signature(preflight).parameters
 
 
 # --- Submission ------------------------------------------------------------
@@ -800,3 +834,333 @@ def test_cli_launch_accepts_a_v2_results_root_in_one_command(
     assert "every node accounted for exactly once: True" in result.stdout
     assert "final audit job id" in result.stdout
     assert fake.calls
+
+
+# --- Never submit the same campaign twice ---------------------------------
+
+
+def test_a_second_identical_launch_submits_nothing(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The exact operator mistake: running the same command twice."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+
+    first = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert first["sbatch_invoked"] is True
+    submitted_first = len(fake.calls)
+    assert submitted_first > 0
+    manifest_before = (output / SUBMISSION_MANIFEST).read_text()
+
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    # Not one extra job, and the first campaign's record is untouched.
+    assert len(fake.calls) == submitted_first
+    assert (output / SUBMISSION_MANIFEST).read_text() == manifest_before
+
+
+def test_a_prior_partial_submission_also_refuses(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch(fail_at=2)
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    with pytest.raises(SubmissionRefused, match="PARTIAL SUBMISSION"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    after_partial = len(fake.calls)
+    recorded = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    assert recorded["state"] == "partial"
+    assert recorded["slurm_job_ids"]
+
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert len(fake.calls) == after_partial
+    # The partial campaign's job ids are still the ones on disk.
+    assert json.loads((output / SUBMISSION_MANIFEST).read_text()) == recorded
+
+
+def test_the_refusal_names_the_recorded_jobs_so_they_can_be_cancelled(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    recorded = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    with pytest.raises(SubmissionRefused) as excinfo:
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    message = str(excinfo.value)
+    assert str(len(recorded["slurm_job_ids"])) in message
+    assert recorded["slurm_job_ids"][0] in message
+    assert "squeue" in message or "sacct" in message
+    assert "no resume command" in message
+
+
+def test_a_dry_run_leaves_no_submission_manifest_so_it_never_blocks_a_launch(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert fake.calls == []
+    assert not (output / SUBMISSION_MANIFEST).exists()
+    # A real launch into the same, already-rendered output root is fine.
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert summary["sbatch_invoked"] is True
+
+
+# --- Submission journaling -------------------------------------------------
+
+
+class _JournalWatchingSbatch(_FakeSbatch):
+    """Records what the manifest held at the moment of each sbatch call."""
+
+    def __init__(self, manifest_path, fail_at=None):
+        super().__init__(fail_at=fail_at)
+        self.manifest_path = manifest_path
+        self.snapshots: list[dict] = []
+
+    def __call__(self, command, **kwargs):
+        self.snapshots.append(
+            json.loads(self.manifest_path.read_text())
+            if self.manifest_path.is_file()
+            else {}
+        )
+        return super().__call__(command, **kwargs)
+
+
+def test_the_manifest_exists_before_the_first_sbatch(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    output, results = _pristine(tmp_path)
+    fake = _JournalWatchingSbatch(output / SUBMISSION_MANIFEST)
+    monkeypatch.setattr(subprocess, "run", fake)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+
+    first = fake.snapshots[0]
+    assert first, "the manifest must exist before the first sbatch"
+    assert first["state"] == "submitting"
+    assert first["slurm_job_ids"] == []
+    assert first["complete"] is False
+    assert first["plan_manifest_sha256"]
+    assert first["profile_sha256"]
+    assert first["script_sha256"]
+    assert first["wave_structure"]
+    assert first["safety_checks"]
+
+
+def test_after_job_n_the_manifest_already_holds_jobs_1_to_n(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    output, results = _pristine(tmp_path)
+    fake = _JournalWatchingSbatch(output / SUBMISSION_MANIFEST)
+    monkeypatch.setattr(subprocess, "run", fake)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+
+    # Snapshot k was taken just before sbatch k+1, so it must already hold
+    # every job up to k.
+    for index, snapshot in enumerate(fake.snapshots):
+        assert len(snapshot["slurm_job_ids"]) == index, index
+        assert snapshot["state"] == "submitting"
+    final = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    assert final["state"] == "submitted"
+    assert final["complete"] is True
+    assert len(final["slurm_job_ids"]) == len(fake.calls)
+
+
+def test_an_interruption_after_n_submissions_leaves_those_n_durable(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Simulates the process dying mid-launch, not an sbatch rejection."""
+    output, results = _pristine(tmp_path)
+    killed_after = 3
+
+    class _Interrupting(_FakeSbatch):
+        def __call__(self, command, **kwargs):
+            if len(self.calls) >= killed_after:
+                raise KeyboardInterrupt("simulated launcher death")
+            return super().__call__(command, **kwargs)
+
+    fake = _Interrupting()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(KeyboardInterrupt):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+
+    # The launcher never reached its final write, but the journal did.
+    recorded = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    assert recorded["state"] == "submitting"
+    assert len(recorded["slurm_job_ids"]) == killed_after
+    assert recorded["slurm_job_ids"] == fake.returned
+    assert recorded["complete"] is False
+
+    # And a later launch cannot duplicate them.
+    before = len(fake.calls)
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert len(fake.calls) == before
+
+
+def test_the_manifest_is_never_written_non_atomically(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Every observed state parses; no temp file survives."""
+    output, results = _pristine(tmp_path)
+    fake = _JournalWatchingSbatch(output / SUBMISSION_MANIFEST)
+    monkeypatch.setattr(subprocess, "run", fake)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert all(isinstance(s, dict) for s in fake.snapshots)
+    leftovers = list(output.glob(f".{SUBMISSION_MANIFEST}*"))
+    assert leftovers == []
+
+
+# --- production_v2 path-overlap safety ------------------------------------
+
+
+def _v2_tree(tmp_path):
+    v2 = tmp_path / "frozen_v2" / "results"
+    (v2 / "nodes").mkdir(parents=True)
+    (v2 / "sentinel.json").write_text('{"frozen": true}')
+    return v2
+
+
+def _snapshot(root):
+    return {
+        str(p.relative_to(root)): (p.stat().st_mtime_ns, p.read_bytes())
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+@pytest.mark.parametrize(
+    "placement",
+    ["results_is_v2", "results_inside_v2", "output_is_v2", "output_inside_v2"],
+)
+def test_a_writable_path_inside_the_v2_tree_is_refused(
+    placement, executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    v2 = _v2_tree(tmp_path)
+    before = _snapshot(v2)
+
+    roots = {
+        "results_is_v2": (tmp_path / "slurm", v2),
+        "results_inside_v2": (tmp_path / "slurm", v2 / "v3_results"),
+        "output_is_v2": (v2, tmp_path / "results"),
+        "output_inside_v2": (v2 / "v3_slurm", tmp_path / "results"),
+    }
+    output, results = roots[placement]
+
+    with pytest.raises(SubmissionRefused, match="READ ONLY"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            output,
+            results,
+            v2_results_root=v2,
+            submit=True,
+        )
+    assert fake.calls == []
+    assert _snapshot(v2) == before
+
+
+def test_an_overlapping_dry_run_is_refused_before_anything_is_rendered(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """A render writes too, so the gate cannot wait for --submit."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    v2 = _v2_tree(tmp_path)
+    before = _snapshot(v2)
+    with pytest.raises(SubmissionRefused, match="READ ONLY"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            v2 / "slurm",
+            tmp_path / "results",
+            v2_results_root=v2,
+            submit=False,
+        )
+    assert fake.calls == []
+    assert _snapshot(v2) == before
+    assert not (v2 / "slurm").exists()
+
+
+def test_a_report_root_inside_the_v2_tree_is_refused(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    v2 = _v2_tree(tmp_path)
+    before = _snapshot(v2)
+    with pytest.raises(SubmissionRefused, match="report_root"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            tmp_path / "slurm",
+            tmp_path / "results",
+            v2_results_root=v2,
+            report_root=v2 / "report",
+            submit=True,
+        )
+    assert fake.calls == []
+    assert _snapshot(v2) == before
+
+
+def test_prepare_reuse_itself_refuses_an_overlapping_results_root(tmp_path):
+    from presage.ordering.runtime_reuse import RuntimeReuseError, prepare_reuse
+
+    v2 = _v2_tree(tmp_path)
+    before = _snapshot(v2)
+    with pytest.raises(RuntimeReuseError, match="READ ONLY"):
+        prepare_reuse(
+            plan_root=tmp_path / "unused_plan",
+            results_root=v2 / "inside",
+            v2_results_root=v2,
+        )
+    assert _snapshot(v2) == before
+
+
+def test_a_v2_root_merely_sharing_a_scratch_parent_is_fine(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Only CONTAINMENT is refused, not a common ancestor."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    scratch = tmp_path / "scratch"
+    v2 = scratch / "production_v2" / "results"
+    (v2 / "nodes").mkdir(parents=True)
+    before = _snapshot(v2)
+    summary = _launch(
+        executed_ordering_v3,
+        v3_profile,
+        scratch / "v3" / "slurm",
+        scratch / "v3" / "results",
+        v2_results_root=v2,
+        submit=True,
+    )
+    assert summary["sbatch_invoked"] is True
+    assert _snapshot(v2) == before
+
+
+def test_symlinked_overlap_is_still_caught(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Paths are resolved before comparison."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    v2 = _v2_tree(tmp_path)
+    link = tmp_path / "v2_link"
+    link.symlink_to(v2, target_is_directory=True)
+    with pytest.raises(SubmissionRefused, match="READ ONLY"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            tmp_path / "slurm",
+            link / "sneaky_results",
+            v2_results_root=v2,
+            submit=True,
+        )
+    assert fake.calls == []

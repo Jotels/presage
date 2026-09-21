@@ -225,18 +225,32 @@ def run_all_v3_waves(
 
 
 def execute_small_v3(base: Path) -> dict[str, Any]:
-    """A complete small v3 campaign, executed end to end with fakes."""
+    """A complete small v3 campaign, executed end to end with fakes.
+
+    Includes the terminal ASSEMBLY step. Each Stage-F node writes only its
+    own immutable group artifact -- that is what makes concurrent
+    descriptor groups safe -- so the canonical tables exist only once
+    something merges them. In a real campaign that is the final
+    `execution-audit` job; here it is the same function, called the same
+    way, so the fixture reflects the state a finished campaign leaves.
+    """
+    from presage.ordering.extract import aggregate_group_artifacts
+
     built = build_executable_plan(base)
     results_root = base / "results"
     pool = fake_v3_pool()
     context = v3_context(built, results_root)
     summaries = run_all_v3_waves(built=built, context=context, pool=pool)
+    aggregated = aggregate_group_artifacts(
+        plan_root=built["plan_root"], results_root=results_root
+    )
     return {
         **built,
         "results_root": results_root,
         "context": context,
         "pool": pool,
         "summaries": summaries,
+        "aggregated_descriptors": aggregated,
     }
 
 
