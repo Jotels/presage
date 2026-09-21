@@ -252,6 +252,15 @@ def write_ordering_plan(
     return manifest
 
 
+def manifest_sha256(root: Path) -> str:
+    """Hash of the written plan's completion marker.
+
+    Recorded by every runtime artifact that claims to belong to this exact
+    frozen plan, so a report can never be read as describing another one.
+    """
+    return sha256_file(manifest_path(root))
+
+
 def read_manifest(root: Path) -> dict[str, Any]:
     payload: dict[str, Any] = json.loads(manifest_path(root).read_text())
     return payload

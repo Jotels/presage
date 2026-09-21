@@ -122,7 +122,7 @@ def _find_upstream_lattice(
     )
 
 
-def _find_parent_surface(
+def find_parent_surface(
     node: WorkflowNodeSpec, results_root: Path, read_structure: Any
 ) -> tuple[Atoms, str, str]:
     """The relaxed production parent surface this recipe builds on.
@@ -169,7 +169,7 @@ ROOT_TRACKED = "root_tracked"
 LEGACY_DETECTED = "legacy_detected_on_relaxed_parent"
 
 
-def _parent_layer_membership(
+def parent_layer_membership(
     *,
     node: WorkflowNodeSpec,
     parent_node_id: str,
@@ -270,7 +270,7 @@ def materialize_node(
     if kind == "ordered_root_slab":
         from pymatgen.io.ase import AseAtomsAdaptor
 
-        parent_atoms, parent_structure_id, _parent_node_id = _find_parent_surface(
+        parent_atoms, parent_structure_id, _parent_node_id = find_parent_surface(
             node, results_root, read_structure
         )
         diagnostics["relaxed_ordered_parent_structure_id"] = parent_structure_id
@@ -283,12 +283,12 @@ def materialize_node(
     if kind not in _PARENT_SURFACE_KINDS:
         raise mat.MaterializationBlocked(f"unsupported recipe kind {kind!r}")
 
-    parent, parent_structure_id, parent_node_id = _find_parent_surface(
+    parent, parent_structure_id, parent_node_id = find_parent_surface(
         node, results_root, read_structure
     )
     diagnostics["relaxed_parent_structure_id"] = parent_structure_id
 
-    membership = _parent_layer_membership(
+    membership = parent_layer_membership(
         node=node,
         parent_node_id=parent_node_id,
         parent_structure_id=parent_structure_id,

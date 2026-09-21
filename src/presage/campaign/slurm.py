@@ -174,7 +174,7 @@ def load_slurm_profile(path: Path) -> SlurmProfile:
     return SlurmProfile.model_validate(yaml.safe_load(path.read_text()))
 
 
-def _sbatch_lines(
+def sbatch_directives(
     *,
     profile: SlurmProfile,
     job_name: str,
@@ -246,7 +246,7 @@ def _sbatch_lines(
     return lines
 
 
-def _shell_quote(value: str) -> str:
+def shell_quote(value: str) -> str:
     """Quote `value` as a double-quoted shell string literal.
 
     Paths reach the generated scripts from a cluster profile and from
@@ -293,7 +293,7 @@ def render_stage_script(
         job_name = f"presage-g-after-w{gates_on_mandatory_wave:02d}-{resource_class}"
     else:
         job_name = f"presage-w{wave:02d}-{stage.lower()}-{resource_class}"
-    header = _sbatch_lines(
+    header = sbatch_directives(
         profile=profile,
         job_name=job_name,
         resource_class=resource_class,
@@ -374,7 +374,7 @@ def render_stage_script(
             "# REPOSITORY ROOT (repo-relative frozen config / ensemble paths",
             "# must resolve there), while the manifest lives beside the",
             "# rendered scripts, which may be out of tree.",
-            "BUNDLE_MANIFEST=" + _shell_quote(bundle_manifest_path),
+            "BUNDLE_MANIFEST=" + shell_quote(bundle_manifest_path),
             'TASK_ID="${SLURM_ARRAY_TASK_ID:-0}"',
             f'STAGE="{stage}"',
             f'RESOURCE_CLASS="{resource_class}"',
@@ -401,7 +401,7 @@ def render_stage_script(
             "WORKER_EXIT=$?",
             "set -e",
             "",
-            *_requeue_lines(profile),
+            *requeue_lines(profile),
             "",
             'exit "${WORKER_EXIT}"',
         ]
@@ -409,7 +409,7 @@ def render_stage_script(
     return "\n".join(body) + "\n"
 
 
-def _requeue_lines(profile: SlurmProfile) -> list[str]:
+def requeue_lines(profile: SlurmProfile) -> list[str]:
     """The explicit, honest requeue policy (see the module docstring).
 
     Fires ONLY when this script's own signal handler actually ran

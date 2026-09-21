@@ -42,6 +42,7 @@ wandb/
 
 # Local cluster profile: contains a real account/partition. Never commit.
 configs/slurm.local.yaml
+configs/slurm_ordering_v3.local.yaml
 
 # Secrets
 .env

@@ -31,8 +31,9 @@ time and none could enter even if it did.
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from dataclasses import dataclass
-from typing import Any
+from typing import Any, Protocol, runtime_checkable
 
 from ase import Atoms
 
@@ -74,6 +75,33 @@ _SEPARATION_DIGITS = 2
 class SwapConstructionError(ValueError):
     """The requested swap cannot be built on this structure. Never
     downgraded into a different class or an unchanged structure."""
+
+
+@runtime_checkable
+class SwapApplication(Protocol):
+    """What `apply_swap_events` actually needs to APPLY one swap.
+
+    A `SwapEvent` carries, besides these three fields, the structural
+    signature that drove ENERGY-BLIND REPRESENTATIVE SELECTION at planning
+    time. Selection is over; at execution time the frozen recipe records
+    only the class and the two indices, and re-deriving a signature on the
+    relaxed parent would invent provenance the recipe never claimed. This
+    protocol lets the v3 executor replay exactly what was frozen, without
+    fabricating selection metadata and without duplicating the fail-closed
+    invariants below. Typing only: no behaviour here changes.
+    """
+
+    @property
+    def swap_class(self) -> str: ...
+
+    @property
+    def ni_index(self) -> int: ...
+
+    @property
+    def mo_index(self) -> int: ...
+
+    @property
+    def atoms(self) -> tuple[int, int]: ...
 
 
 @dataclass(frozen=True)
@@ -234,7 +262,7 @@ def select_representatives(events: list[SwapEvent], limit: int) -> list[SwapEven
 
 
 def apply_swap_events(
-    atoms: Atoms, events: list[SwapEvent], *, fixed_indices: list[int]
+    atoms: Atoms, events: Sequence[SwapApplication], *, fixed_indices: list[int]
 ) -> Atoms:
     """Apply one or more swaps, failing closed on every invariant.
 
