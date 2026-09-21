@@ -121,6 +121,9 @@ module = [
     "presage.ordering.probes",
     "presage.ordering.migration",
     "presage.ordering.plan",
+    "presage.ordering.materialize",
+    "presage.ordering.execution",
+    "presage.ordering.extract",
 ]
 disallow_untyped_calls = false
 

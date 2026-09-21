@@ -1,0 +1,120 @@
+# PRESAGE v3 ordering-landscape Slurm profile -- EXAMPLE / TEMPLATE.
+#
+# Copy to configs/slurm_ordering_v3.local.yaml and fill in your cluster's
+# values:
+#
+#     cp configs/slurm_ordering_v3.example.yaml configs/slurm_ordering_v3.local.yaml
+#
+# configs/slurm_ordering_v3.local.yaml is gitignored. Never commit an
+# account code, a partition assumption, or any credential.
+#
+# NOTHING IN THIS FILE AFFECTS SCIENTIFIC IDENTITY. Partition, account,
+# QoS, GPU model, walltime, bundle size, results root and scratch paths are
+# execution provenance only: changing any of them leaves every one of the
+# 18,237 workflow node IDs and every CalculationSpec bit-for-bit unchanged.
+# `presage ordering launch` re-audits the frozen plan before it submits.
+
+schema_version: 1
+
+profile_name: example-ordering-v3-cluster
+
+# --- Cluster identity (REQUIRED: replace all of these) -------------------
+cluster:
+  partition: null        # REQUIRED, e.g. "gpu"
+  account: null          # REQUIRED on most clusters, else set to "" to skip
+  qos: null
+  constraint: null
+  reservation: null
+  gres: "gpu:1"
+  extra_sbatch_lines: []
+
+# --- Environment setup ----------------------------------------------------
+environment:
+  modules: []            # e.g. ["cuda/12.4", "python/3.11"]
+  pre_commands: []       # e.g. ["source /path/to/venv/bin/activate"]
+  env:
+    HF_HOME: null
+    HF_HUB_CACHE: null
+    TORCH_HOME: null
+    HF_HUB_OFFLINE: "1"
+    TOKENIZERS_PARALLELISM: "false"
+  # Set this to the REPOSITORY ROOT. The frozen v3 manifest records its
+  # inherited configs by repo-relative path and the worker verifies their
+  # SHA256 there before loading any model, so a job that starts anywhere
+  # else is refused before it computes anything.
+  working_directory: null
+  presage_command: "uv run presage"
+
+# --- Job arrays -----------------------------------------------------------
+# One array task == one worker process == ONE loaded UMA predictor, reused
+# strictly sequentially across the task's bundle. PRESAGE never shares a
+# predictor between threads or processes.
+arrays:
+  max_concurrent_tasks: 8
+  bundle_size:
+    cpu_materialize: 64
+    omat_small_relax: 8
+    oc25_surface_small: 6
+    oc25_interface_medium: 4
+  # NEB is one workflow per array element: a band owns its own worker.
+  one_workflow_per_task: [oc25_neb]
+
+# --- Per-resource-class requests -----------------------------------------
+# The five classes the frozen v3 plan actually uses, plus nothing else.
+# `walltime` is HH:MM:SS. Requests only; they never enter node identity.
+resource_classes:
+  # CPU-only: v3 materialization (5,927 nodes) and the seven Stage-F
+  # descriptor nodes, plus the terminal execution audit. These tasks must
+  # never load the UMA checkpoint, and the worker refuses if they try.
+  cpu_materialize:
+    gpu: false
+    cpus_per_task: 4
+    memory: "16G"
+    walltime: "04:00:00"
+    partition: null      # e.g. your site's CPU-only partition
+  omat_small_relax:
+    gpu: true
+    cpus_per_task: 8
+    memory: "32G"
+    walltime: "04:00:00"
+  oc25_surface_small:
+    gpu: true
+    cpus_per_task: 8
+    memory: "32G"
+    walltime: "06:00:00"
+  oc25_interface_medium:
+    gpu: true
+    cpus_per_task: 8
+    memory: "48G"
+    walltime: "08:00:00"
+  oc25_neb:
+    gpu: true
+    cpus_per_task: 8
+    memory: "64G"
+    walltime: "12:00:00"
+
+# --- Preemption / requeue -------------------------------------------------
+preemption:
+  requeue: true
+  signal: USR1
+  signal_seconds_before_end: 180
+  forward_signal_to_worker: true
+
+# --- Logs -----------------------------------------------------------------
+logs:
+  directory: "slurm_logs"
+  stdout_pattern: "v3_w{wave}_{stage}_{resource_class}_%A_%a.out"
+  stderr_pattern: "v3_w{wave}_{stage}_{resource_class}_%A_%a.err"
+
+# --- Runtime output roots -------------------------------------------------
+# NOT the source-controlled plan directory, and never inside the frozen
+# production_v2 tree: the v3 executor only ever READS production_v2.
+runtime:
+  results_root: ".presage_runtime/ordering_landscape_v3/results"
+  scratch_root: null
+
+# --- Telemetry override ---------------------------------------------------
+telemetry:
+  wandb:
+    mode: offline
+    directory: ".presage_runtime/ordering_landscape_v3/wandb"

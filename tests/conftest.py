@@ -444,3 +444,21 @@ def executed_campaign(small_bulk_ensemble, small_surface_ensemble, tmp_path_fact
         "bulk_root": small_bulk_ensemble["root"],
         "surface_root": small_surface_ensemble["root"],
     }
+
+
+@pytest.fixture(scope="session")
+def executed_ordering_v3(tmp_path_factory):
+    """A small but COMPLETE v3 ordering campaign, executed end to end.
+
+    No network, no Hugging Face, no real UMA, no GPU, no Slurm, and no
+    `.presage_runtime`. One chemically aware fake calculator is reused
+    across every wave, exactly as one array task reuses one loaded
+    predictor, and the descriptor tables are extracted from the results it
+    produced.
+
+    Session-scoped on purpose: it is the only fixture in the suite that
+    runs a whole campaign, and several modules assert against it.
+    """
+    from tests.ordering_execution_helpers import execute_small_v3
+
+    return execute_small_v3(tmp_path_factory.mktemp("ordering_v3"))

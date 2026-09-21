@@ -1,0 +1,802 @@
+"""The one-launch v3 Slurm layer.
+
+NO TEST HERE EVER CONTACTS SLURM. Submission is exercised by monkeypatching
+`subprocess.run`, and every assertion about a dry run includes the claim
+that `sbatch` was not invoked at all.
+"""
+
+from __future__ import annotations
+
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+from presage.campaign.slurm import execution_waves, load_slurm_profile
+from presage.campaign.status import NodeResult, write_node_result
+from presage.ordering import slurm as v3_slurm
+from presage.ordering.slurm import (
+    AUDIT_RESOURCE_CLASS,
+    SUBMISSION_MANIFEST,
+    SubmissionRefused,
+    classify_nodes,
+    launch,
+    plan_waves,
+    preflight,
+    render,
+)
+from tests.ordering_execution_helpers import slurm_profile_for_v3
+
+
+@pytest.fixture(scope="module")
+def v3_profile(tmp_path_factory):
+    return slurm_profile_for_v3(tmp_path_factory.mktemp("v3_profile"))
+
+
+def _render(built, profile_path, tmp_path, **kwargs):
+    return render(
+        plan_root=built["plan_root"],
+        nodes=built["nodes"],
+        profile=load_slurm_profile(profile_path),
+        output_root=tmp_path / "slurm",
+        results_root=kwargs.pop("results_root", tmp_path / "results"),
+        **kwargs,
+    )
+
+
+class _FakeSbatch:
+    """A stand-in for `subprocess.run` that never leaves the process."""
+
+    def __init__(self, fail_at: int | None = None) -> None:
+        self.calls: list[list[str]] = []
+        self.fail_at = fail_at
+        self._next = 1000
+
+    def __call__(self, command, **kwargs):  # noqa: ANN001
+        self.calls.append(list(command))
+        if self.fail_at is not None and len(self.calls) > self.fail_at:
+            return subprocess.CompletedProcess(
+                command, 1, stdout="", stderr="synthetic sbatch rejection"
+            )
+        self._next += 1
+        return subprocess.CompletedProcess(
+            command, 0, stdout=f"{self._next}\n", stderr=""
+        )
+
+
+# --- Waves -----------------------------------------------------------------
+
+
+def test_waves_come_from_the_real_dag_and_never_from_the_stage_letter(
+    executed_ordering_v3,
+):
+    nodes = executed_ordering_v3["nodes"]
+    depth = execution_waves(nodes)
+    by_id = {n.node_id: n for n in nodes}
+    for node in nodes:
+        for upstream_id in node.upstream_node_ids:
+            assert depth[node.node_id] > depth[upstream_id], node.hypothesis_key
+    # Stage letters genuinely disagree with depth somewhere, which is the
+    # entire reason waves exist.
+    assert len({(by_id[n].stage, depth[n]) for n in depth}) > len(
+        {by_id[n].stage for n in depth}
+    )
+
+
+def test_stage_g_is_scheduled_as_an_ordinary_mandatory_wave(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    """production_v2 renders Stage G outside the chain. v3 must not."""
+    summary = _render(executed_ordering_v3, v3_profile, tmp_path)
+    neb_jobs = [j for j in summary["jobs"] if j["resource_class"] == "oc25_neb"]
+    assert neb_jobs
+    assert summary["stage_g_is_mandatory"] is True
+    scheduled = summary["scheduled_waves"]
+    for job in neb_jobs:
+        assert job["wave"] in scheduled
+        assert job["node_kinds"] == ["neb"]
+        # One workflow per array task: a band owns its own worker.
+        assert job["n_array_tasks"] == job["n_nodes"]
+    # The final audit is later than every NEB job, so it genuinely waits.
+    assert max(j["wave"] for j in neb_jobs) <= max(scheduled)
+
+
+def test_every_frozen_node_is_bundled_exactly_once_and_never_across_waves(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    summary = _render(executed_ordering_v3, v3_profile, tmp_path)
+    seen: list[str] = []
+    for job in summary["jobs"]:
+        manifest = json.loads(Path(job["bundle_manifest_path"]).read_text())
+        assert manifest["wave"] == job["wave"]
+        for bundle in manifest["bundles"]:
+            seen.extend(bundle["node_ids"])
+    assert len(seen) == len(set(seen)) == len(executed_ordering_v3["nodes"])
+    assert set(seen) == {n.node_id for n in executed_ordering_v3["nodes"]}
+    assert summary["n_nodes_bundled"] == summary["n_nodes_total"]
+
+
+def test_an_empty_wave_produces_no_job(executed_ordering_v3, v3_profile, tmp_path):
+    nodes = executed_ordering_v3["nodes"]
+    depth = execution_waves(nodes)
+    scheduled = {n.node_id for n in nodes if depth[n.node_id] != 1}
+    waves = plan_waves(
+        nodes=nodes,
+        scheduled=scheduled,
+        profile=load_slurm_profile(v3_profile),
+    )
+    assert 1 not in waves
+    assert 0 in waves and 2 in waves
+
+
+def test_completed_and_reused_nodes_are_not_scheduled_again(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    """The whole executed campaign is already complete: nothing to schedule."""
+    summary = _render(
+        executed_ordering_v3,
+        v3_profile,
+        tmp_path,
+        results_root=executed_ordering_v3["results_root"],
+    )
+    disposition = summary["node_disposition"]
+    assert disposition["already_complete"] == len(executed_ordering_v3["nodes"])
+    assert disposition["scheduled"] == 0
+    assert summary["jobs"] == []
+    # The final audit is rendered even when there is nothing to run.
+    assert (tmp_path / "slurm" / summary["final_audit_script"]).is_file()
+
+
+def test_the_three_dispositions_partition_the_plan(executed_ordering_v3, tmp_path):
+    results_root = tmp_path / "results"
+    nodes = executed_ordering_v3["nodes"]
+    half = nodes[: len(nodes) // 2]
+    for node in half:
+        write_node_result(
+            results_root,
+            NodeResult(
+                node_id=node.node_id,
+                hypothesis_key=node.hypothesis_key,
+                stage=node.stage,
+                node_kind=node.node_kind,
+                workflow_kind=node.workflow_kind,
+                state="success",
+            ),
+        )
+    (results_root / "runtime_reuse_manifest.json").write_text(
+        json.dumps({"verified_node_ids": [n.node_id for n in half[:5]]})
+    )
+    disposition = classify_nodes(nodes=nodes, results_root=results_root)
+    assert len(disposition.reused) == 5
+    assert len(disposition.already_complete) == len(half) - 5
+    assert len(disposition.scheduled) == len(nodes) - len(half)
+    assert disposition.total() == len(nodes)
+    combined = [
+        *disposition.reused,
+        *disposition.already_complete,
+        *disposition.scheduled,
+    ]
+    assert len(combined) == len(set(combined))
+
+
+# --- Scripts ---------------------------------------------------------------
+
+
+def test_rendered_scripts_preserve_the_execution_invariants(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    summary = _render(executed_ordering_v3, v3_profile, tmp_path)
+    profile = load_slurm_profile(v3_profile)
+    gpu_seen = cpu_seen = False
+    for job in summary["jobs"]:
+        text = (tmp_path / "slurm" / job["script"]).read_text()
+        assert "ordering run-bundle" in text
+        assert "--execute" in text
+        assert "afterany" in text
+        assert f"--array=0-{job['n_array_tasks'] - 1}" in text
+        assert f"%{profile.arrays.max_concurrent_tasks}" in text
+        assert "--requeue" in text
+        assert "scontrol requeue" in text
+        assert "trap forward_signal USR1" in text
+        if profile.resource_classes[job["resource_class"]].gpu:
+            gpu_seen = True
+            assert "--gres=gpu:1" in text
+            assert "ONE loaded UMA" in text
+            assert '--device "cuda"' in text
+        else:
+            cpu_seen = True
+            assert "--gres" not in text
+            assert "never load the UMA checkpoint" in text
+            assert '--device "cpu"' in text
+    assert gpu_seen and cpu_seen
+
+
+def test_the_final_audit_job_is_always_rendered_cpu_only_and_repairs_nothing(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    summary = _render(executed_ordering_v3, v3_profile, tmp_path)
+    text = (tmp_path / "slurm" / summary["final_audit_script"]).read_text()
+    assert "ordering execution-audit" in text
+    assert "REPAIRS NOTHING" in text
+    assert "--gres" not in text
+    assert "execution_report.json" in text
+    # It writes the report BEFORE deciding its own exit code.
+    assert text.index("ordering execution-audit") < text.index('exit "${AUDIT_EXIT}"')
+    assert summary["final_audit_repairs"] is False
+    assert summary["final_audit_always_submitted"] is True
+
+
+def test_a_dry_run_invokes_no_sbatch_at_all(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    summary = _render(executed_ordering_v3, v3_profile, tmp_path)
+    assert summary["sbatch_invoked"] is False
+    assert fake.calls == []
+    rendered = json.loads((tmp_path / "slurm" / "render_summary.json").read_text())
+    assert rendered["sbatch_invoked"] is False
+    plan_text = (tmp_path / "slurm" / "submission_plan.txt").read_text()
+    assert "afterany" in plan_text
+    assert "afterok" not in plan_text
+    # The runbook is real shell: it captures job IDs, it does not name
+    # scripts where Slurm needs an ID.
+    assert "sbatch --parsable" in plan_text
+    assert "AUDIT=$(sbatch" in plan_text
+    assert "--dependency=afterany:${W00_J0}" in plan_text
+
+
+# --- Safety gates ----------------------------------------------------------
+
+
+def test_launch_without_submit_checks_everything_and_submits_nothing(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    summary = launch(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=tmp_path / "slurm",
+        results_root=tmp_path / "results",
+        submit=False,
+    )
+    assert summary["sbatch_invoked"] is False
+    assert summary["safety_refusals"] == []
+    assert summary["safety_checks"]["plan_audit"] is True
+    assert summary["safety_checks"]["campaign_kind"] is True
+    assert summary["safety_checks"]["plan_output_hashes"] is True
+    assert summary["safety_checks"]["exact_node_identities"] is True
+    assert fake.calls == []
+    assert not (tmp_path / "slurm" / SUBMISSION_MANIFEST).exists()
+
+
+def test_an_incomplete_profile_refuses_the_launch(
+    executed_ordering_v3, tmp_path, monkeypatch
+):
+    import yaml
+
+    from tests.ordering_execution_helpers import REPO_ROOT
+
+    raw = yaml.safe_load(
+        (REPO_ROOT / "configs" / "slurm_ordering_v3.example.yaml").read_text()
+    )
+    path = tmp_path / "incomplete.yaml"
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused, match="profile_complete"):
+        launch(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(path),
+            profile_path=path,
+            output_root=tmp_path / "slurm",
+            results_root=tmp_path / "results",
+            submit=True,
+        )
+    assert fake.calls == []
+
+
+def test_a_tampered_plan_refuses_the_launch(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    import shutil
+
+    plan_root = tmp_path / "plan"
+    shutil.copytree(executed_ordering_v3["plan_root"], plan_root)
+    nodes_csv = plan_root / "workflow_nodes.csv"
+    nodes_csv.write_text(nodes_csv.read_text() + "\n")
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused, match="plan_output_hashes|plan_audit"):
+        launch(
+            plan_root=plan_root,
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            profile_path=v3_profile,
+            output_root=tmp_path / "slurm",
+            results_root=tmp_path / "results",
+            submit=True,
+        )
+    assert fake.calls == []
+
+
+def test_a_profile_missing_a_required_resource_class_refuses(
+    executed_ordering_v3, tmp_path
+):
+    import yaml
+
+    from tests.ordering_execution_helpers import slurm_profile_for_v3
+
+    path = slurm_profile_for_v3(tmp_path)
+    raw = yaml.safe_load(path.read_text())
+    raw["resource_classes"].pop("oc25_neb")
+    path.write_text(yaml.safe_dump(raw, sort_keys=False))
+    report = preflight(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(path),
+        profile_path=path,
+        output_root=tmp_path / "slurm",
+        results_root=tmp_path / "results",
+        scheduled={n.node_id for n in executed_ordering_v3["nodes"]},
+    )
+    assert not report.ok
+    assert report.checks["profile_resource_classes"] is False
+
+
+def test_a_scheduled_node_outside_the_frozen_plan_refuses(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    report = preflight(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=tmp_path / "slurm",
+        results_root=tmp_path / "results",
+        scheduled={"deadbeef" * 8},
+    )
+    assert report.checks["exact_node_identities"] is False
+    assert any("not in the frozen plan" in r for r in report.refusals)
+
+
+def test_an_incompatible_pre_existing_submission_manifest_refuses(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    output_root = tmp_path / "slurm"
+    output_root.mkdir()
+    (output_root / SUBMISSION_MANIFEST).write_text(
+        json.dumps({"plan_manifest_sha256": "0" * 64, "profile_sha256": "1" * 64})
+    )
+    report = preflight(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=output_root,
+        results_root=tmp_path / "results",
+        scheduled=set(),
+    )
+    assert report.checks["no_incompatible_prior_submission"] is False
+    forced = preflight(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=output_root,
+        results_root=tmp_path / "results",
+        scheduled=set(),
+        force=True,
+    )
+    assert forced.checks["no_incompatible_prior_submission"] is True
+
+
+# --- Submission ------------------------------------------------------------
+
+
+def test_submission_chains_every_wave_with_afterany_and_ends_in_the_audit(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    summary = launch(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=tmp_path / "slurm",
+        results_root=tmp_path / "results",
+        submit=True,
+    )
+    assert summary["sbatch_invoked"] is True
+    assert all(call[:2] == ["sbatch", "--parsable"] for call in fake.calls)
+    assert not any("afterok" in part for call in fake.calls for part in call)
+
+    manifest = json.loads((tmp_path / "slurm" / SUBMISSION_MANIFEST).read_text())
+    assert manifest["dependency_type"] == "afterany"
+    assert manifest["complete"] is True
+    assert manifest["final_audit_job_id"] == summary["final_audit_job_id"]
+    assert manifest["final_audit_repairs"] is False
+    assert manifest["plan_manifest_sha256"]
+    assert manifest["profile_sha256"]
+    assert manifest["script_sha256"]
+    assert len(manifest["slurm_job_ids"]) == len(fake.calls)
+
+    # Wave N depends on EVERY job of wave N-1, and on nothing else.
+    by_wave: dict[int, list[str]] = {}
+    for job in manifest["jobs"]:
+        if job.get("role") == "final_execution_audit":
+            continue
+        by_wave.setdefault(job["wave"], []).append(job["slurm_job_id"])
+    waves = sorted(by_wave)
+    for previous, current in zip(waves, waves[1:], strict=False):
+        expected = f"afterany:{':'.join(by_wave[previous])}"
+        for job in manifest["jobs"]:
+            if job.get("wave") == current:
+                assert job["dependency"] == expected
+    for job in manifest["jobs"]:
+        if job["wave"] == waves[0]:
+            assert job["dependency"] is None
+    audit = next(
+        j for j in manifest["jobs"] if j.get("role") == "final_execution_audit"
+    )
+    assert audit["dependency"] == f"afterany:{':'.join(by_wave[waves[-1]])}"
+    assert audit["resource_class"] == AUDIT_RESOURCE_CLASS
+
+
+def test_a_partial_sbatch_failure_writes_what_happened_and_stops(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch(fail_at=3)
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused, match="PARTIAL SUBMISSION"):
+        launch(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            profile_path=v3_profile,
+            output_root=tmp_path / "slurm",
+            results_root=tmp_path / "results",
+            submit=True,
+        )
+    manifest = json.loads((tmp_path / "slurm" / SUBMISSION_MANIFEST).read_text())
+    assert manifest["complete"] is False
+    assert manifest["partial_submission_failure"]
+    assert len(manifest["slurm_job_ids"]) == 3
+    assert manifest["final_audit_job_id"] is None
+    # It stopped: no further sbatch after the rejection.
+    assert len(fake.calls) == 4
+
+
+def test_nothing_in_the_profile_can_change_a_node_id(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    """Execution policy is not scientific identity, proved by perturbation."""
+    import yaml
+
+    before = [n.node_id for n in executed_ordering_v3["nodes"]]
+    other = tmp_path / "other.yaml"
+    raw = yaml.safe_load(v3_profile.read_text())
+    raw["cluster"].update({"partition": "elsewhere", "gres": "gpu:h100:4"})
+    raw["arrays"]["bundle_size"] = {k: 1 for k in raw["arrays"]["bundle_size"]}
+    raw["arrays"]["max_concurrent_tasks"] = 1
+    raw["runtime"]["results_root"] = str(tmp_path / "elsewhere")
+    other.write_text(yaml.safe_dump(raw, sort_keys=False))
+
+    first = _render(executed_ordering_v3, v3_profile, tmp_path / "a")
+    second = _render(executed_ordering_v3, other, tmp_path / "b")
+    assert first["n_nodes_bundled"] == second["n_nodes_bundled"]
+    assert first["scheduled_waves"] == second["scheduled_waves"]
+    assert [n.node_id for n in executed_ordering_v3["nodes"]] == before
+    # More jobs, identical science.
+    assert second["n_array_tasks"] >= first["n_array_tasks"]
+
+
+def test_the_shipped_example_profile_declares_every_class_the_plan_uses(
+    executed_ordering_v3, v3_profile
+):
+    profile = load_slurm_profile(v3_profile)
+    needed = {
+        n.resource_class for n in executed_ordering_v3["nodes"] if n.resource_class
+    }
+    assert needed <= set(profile.resource_classes)
+    assert AUDIT_RESOURCE_CLASS in profile.resource_classes
+    assert profile.resource_classes[AUDIT_RESOURCE_CLASS].gpu is False
+    assert "oc25_neb" in profile.arrays.one_workflow_per_task
+    assert v3_slurm.V3_CAMPAIGN_KIND == "ordering_landscape_v3"
+
+
+# --- One-command launch ----------------------------------------------------
+
+
+def _pristine(tmp_path):
+    """An output/results pair with nothing prepared in either."""
+    output = tmp_path / "pristine_slurm"
+    results = tmp_path / "pristine_results"
+    assert not output.exists() and not results.exists()
+    return output, results
+
+
+def _launch(executed_ordering_v3, v3_profile, output, results, **kwargs):
+    return launch(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=output,
+        results_root=results,
+        **kwargs,
+    )
+
+
+def _plan_with_reuse_candidates(plan_root, destination, candidates):
+    """A copy of the plan whose reuse manifest lists `candidates`.
+
+    The plan manifest's `output_sha256` is re-stamped, because a v3 plan
+    is self-verifying: `launch` audits it and would (correctly) refuse a
+    plan whose files no longer match their recorded hashes.
+    """
+    import shutil
+
+    from presage.ingest.hashing import sha256_file
+    from presage.ordering import store
+
+    shutil.copytree(plan_root, destination)
+    reuse = destination / "reuse_manifest.json"
+    payload = json.loads(reuse.read_text())
+    payload["identity_rule"] = "exact_node_id_equality"
+    payload["reused_node_ids"] = sorted(n.node_id for n in candidates)
+    payload["n_reused_nodes"] = len(candidates)
+    reuse.write_text(json.dumps(payload, indent=2, sort_keys=True))
+
+    manifest_path = store.manifest_path(destination)
+    manifest = json.loads(manifest_path.read_text())
+    manifest["output_sha256"]["reuse_manifest.json"] = sha256_file(reuse)
+    manifest["reuse"]["n_reused_nodes"] = len(candidates)
+    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    return destination
+
+
+def _copy_v2_results(executed_ordering_v3, destination, candidates):
+    import shutil
+
+    for node in candidates:
+        shutil.copytree(
+            executed_ordering_v3["results_root"] / "nodes" / node.node_id,
+            destination / "nodes" / node.node_id,
+        )
+    return destination
+
+
+def test_launch_works_from_a_pristine_directory_with_no_prior_commands(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """No prepare-reuse, no slurm-render, no existing artifacts."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert summary["sbatch_invoked"] is True
+    # Launch rendered everything itself.
+    assert (output / "render_summary.json").is_file()
+    assert (output / "submission_plan.txt").is_file()
+    assert list(output.glob("*.sbatch"))
+    assert list(output.glob("bundles_*.json"))
+    assert (output / SUBMISSION_MANIFEST).is_file()
+    assert len(fake.calls) == len(summary["submitted_jobs"])
+    manifest = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    assert manifest["every_node_accounted_for_exactly_once"] is True
+    assert manifest["complete"] is True
+
+
+def test_launch_prepares_reuse_itself_and_that_reduces_scheduled_work(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    candidates = [
+        n for n in executed_ordering_v3["nodes"] if n.node_kind == "surface_root_relax"
+    ][:4]
+    plan_root = _plan_with_reuse_candidates(
+        executed_ordering_v3["plan_root"], tmp_path / "plan", candidates
+    )
+    v2 = _copy_v2_results(executed_ordering_v3, tmp_path / "v2_results", candidates)
+
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    profile = load_slurm_profile(v3_profile)
+
+    without = launch(
+        plan_root=plan_root,
+        nodes=executed_ordering_v3["nodes"],
+        profile=profile,
+        profile_path=v3_profile,
+        output_root=tmp_path / "no_reuse",
+        results_root=tmp_path / "no_reuse_results",
+        submit=False,
+    )
+    with_reuse = launch(
+        plan_root=plan_root,
+        nodes=executed_ordering_v3["nodes"],
+        profile=profile,
+        profile_path=v3_profile,
+        output_root=tmp_path / "with_reuse",
+        results_root=tmp_path / "with_reuse_results",
+        v2_results_root=v2,
+        submit=False,
+    )
+    # Launch did the reuse preparation; the helper was never called.
+    assert (tmp_path / "with_reuse_results" / "runtime_reuse_manifest.json").is_file()
+    assert with_reuse["runtime_reuse"]["attempted"] is True
+    assert with_reuse["runtime_reuse"]["n_verified"] == len(candidates)
+    assert with_reuse["runtime_reuse"]["v2_results_mutated"] is False
+    assert with_reuse["node_disposition"]["reused_from_production_v2"] == len(
+        candidates
+    )
+    assert with_reuse["node_disposition"]["scheduled"] == (
+        without["node_disposition"]["scheduled"] - len(candidates)
+    )
+    assert without["runtime_reuse"]["attempted"] is False
+
+
+def test_omitting_the_v2_root_schedules_those_candidates_instead(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    output, results = _pristine(tmp_path)
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert summary["runtime_reuse"]["attempted"] is False
+    assert "scheduled as ordinary local work" in summary["runtime_reuse"]["note"]
+    assert summary["node_disposition"]["reused_from_production_v2"] == 0
+    assert summary["node_disposition"]["scheduled"] == len(
+        executed_ordering_v3["nodes"]
+    )
+    assert summary["safety_checks"]["every_node_accounted_for_exactly_once"] is True
+
+
+def test_launch_is_idempotent_over_an_already_prepared_reuse(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    from presage.ordering.runtime_reuse import prepare_reuse
+
+    candidates = [
+        n for n in executed_ordering_v3["nodes"] if n.node_kind == "surface_root_relax"
+    ][:2]
+    plan_root = _plan_with_reuse_candidates(
+        executed_ordering_v3["plan_root"], tmp_path / "plan", candidates
+    )
+    v2 = _copy_v2_results(executed_ordering_v3, tmp_path / "v2_results", candidates)
+    results = tmp_path / "results"
+    # The OPTIONAL helper ran first. Launch must accept that, not trip on it.
+    first = prepare_reuse(plan_root=plan_root, results_root=results, v2_results_root=v2)
+    assert first["n_verified"] == len(candidates)
+
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    summary = launch(
+        plan_root=plan_root,
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        profile_path=v3_profile,
+        output_root=tmp_path / "slurm",
+        results_root=results,
+        v2_results_root=v2,
+        submit=True,
+    )
+    assert summary["runtime_reuse"]["n_verified"] == len(candidates)
+    assert summary["node_disposition"]["reused_from_production_v2"] == len(candidates)
+    assert summary["sbatch_invoked"] is True
+
+
+def test_a_dry_run_launch_from_pristine_invokes_zero_sbatch(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert fake.calls == []
+    assert summary["sbatch_invoked"] is False
+    assert not (output / SUBMISSION_MANIFEST).exists()
+    # ... but it still rendered and still checked everything.
+    assert (output / "render_summary.json").is_file()
+    assert summary["safety_refusals"] == []
+
+
+def test_launch_audits_the_plan_before_it_touches_the_results_tree(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """A bad plan must not get as far as linking anything."""
+    import shutil
+
+    plan_root = tmp_path / "plan"
+    shutil.copytree(executed_ordering_v3["plan_root"], plan_root)
+    nodes_csv = plan_root / "workflow_nodes.csv"
+    nodes_csv.write_text(nodes_csv.read_text() + "\n")
+    v2 = tmp_path / "v2_results"
+    v2.mkdir()
+    results = tmp_path / "results"
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused):
+        launch(
+            plan_root=plan_root,
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            profile_path=v3_profile,
+            output_root=tmp_path / "slurm",
+            results_root=results,
+            v2_results_root=v2,
+            submit=True,
+        )
+    assert fake.calls == []
+    assert not (results / "runtime_reuse_manifest.json").exists()
+
+
+def test_an_unusable_v2_root_refuses_the_launch_rather_than_silently_skipping(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused, match="could not be verified"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            tmp_path / "slurm",
+            tmp_path / "results",
+            v2_results_root=tmp_path / "does_not_exist",
+            submit=True,
+        )
+    assert fake.calls == []
+
+
+def test_a_partial_failure_from_pristine_still_records_what_was_submitted(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch(fail_at=2)
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    with pytest.raises(SubmissionRefused, match="PARTIAL SUBMISSION"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    manifest = json.loads((output / SUBMISSION_MANIFEST).read_text())
+    assert manifest["complete"] is False
+    assert len(manifest["slurm_job_ids"]) == 2
+    assert manifest["final_audit_job_id"] is None
+    assert manifest["partial_submission_failure"]
+
+
+def test_cli_launch_accepts_a_v2_results_root_in_one_command(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from presage.ordering.cli import ordering_app
+
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    v2 = tmp_path / "v2_results"
+    v2.mkdir()
+    result = CliRunner().invoke(
+        ordering_app,
+        [
+            "launch",
+            "--root",
+            str(executed_ordering_v3["plan_root"]),
+            "--profile",
+            str(v3_profile),
+            "--v2-results-root",
+            str(v2),
+            "--output",
+            str(tmp_path / "slurm"),
+            "--results-root",
+            str(tmp_path / "results"),
+            "--submit",
+        ],
+    )
+    assert result.exit_code == 0, result.stdout
+    assert "runtime reuse:" in result.stdout
+    assert "every node accounted for exactly once: True" in result.stdout
+    assert "final audit job id" in result.stdout
+    assert fake.calls

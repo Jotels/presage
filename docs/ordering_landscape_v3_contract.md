@@ -363,44 +363,131 @@ BLOCKED when its own prerequisite failed. `node_provenance.csv` marks every
 reused v2 node so a launcher can skip completed work and verify it against
 the v2 result tree at run time -- the planner itself never reads that tree.
 
-## 10b. Execution boundary -- NOT implemented in this phase
+## 10b. Execution boundary -- the v3 execution layer
 
-**The static v3 plan is not yet executable by the existing generic
-production runner, and none of this changes that.** Stated explicitly so
-nobody infers execution support that does not exist:
+The frozen v3 plan is executed by a **v3-specific execution layer** under
+`presage.ordering`, not by the production_v1/v2 runner. The plan itself is
+unchanged by any of it: partition, walltime, bundle size, results root,
+scratch path, Slurm job IDs and reuse paths are execution policy and reach
+no node ID, no `CalculationSpec` and no recipe.
 
-- **`presage campaign slurm-render`, `materialize-stage` and `run-bundle`
-  MUST NOT be used for a v3 plan.** They are the production_v1/v2 runner.
-  `presage.campaign.materialize` implements handlers for the v1/v2 recipe
-  kinds only (`disordered_root_slab`, `stepped_root_slab`,
-  `ordered_root_slab`, `segregation_variant`, `surface_vacancy`,
-  `oxygen_coverage`, `dry_volmer_pair`, `explicit_water_precursor`); it has
-  **no handler** for v3's new `materialization_recipe` kinds (`sqs_cell`,
-  `bulk_distortion`, `ordering_swap`, `ordering_double_swap`,
-  `vacancy_migration_pair`, `oxygen_conditioned_migration_pair`), and
-  `presage.campaign.nodes` has no v3-aware dispatch for the two new v3 node
-  kinds (`bulk_sqs_materialize`, `bulk_distort_materialize`). Pointing the
-  v1/v2 runner at a v3 plan would fail closed on the first v3-specific
-  recipe it met, at best -- and at worst would run production_v1/v2's
-  Stage-G semantics against v3 nodes that do not share them (see below).
-- **A forthcoming v3 execution/launcher layer must add, at minimum:**
-  materializers for every new recipe kind listed above; a v3-aware
-  descriptor extractor that reads `descriptor_contract_v3.json`'s
-  `matching_policy` (not the frozen v1/v2 `descriptor_contract.json`) and
-  the separate `presage.ordering.recipe_bridge` declarations; and
-  full-DAG dependency submission across every stage.
-- **Migration NEBs are MANDATORY v3 scientific work, not an optional
-  follow-up.** `presage.campaign.slurm._mandatory_submission_plan` covers
-  only Stages A-F and is explicitly "complete and self-contained... without
-  [Stage G]"; `_stage_g_submission_plan` labels the dry-Volmer NEB stage
-  "OPTIONAL, TERMINAL" and says a caller "may submit some, all, or none of
-  the jobs below." Both the 52 clean and the 12 oxygen-conditioned v3
-  migration NEBs are core v3 hypotheses (`presage.ordering.plan._Planner
-  .plan_migration` / `.plan_oxygen_conditioned_migration`), so a v3
-  launcher must submit Stage G as part of the ordinary dependency graph,
-  never behind an "optional, may be skipped" gate. Reusing the v1/v2
-  submission plan's mandatory/optional split for v3 would misrepresent
-  mandatory work as skippable.
+**Do not point `presage campaign slurm-render` / `materialize-stage` /
+`run-bundle` at a v3 plan.** They are the production_v1/v2 runner: their
+materializer has no handler for v3's recipe kinds, their NEB dispatch
+resolves endpoint roles by parsing `/volmer:` out of a hypothesis key
+(which matches nothing in v3), and their submission plan labels Stage G
+"OPTIONAL, TERMINAL", which would misrepresent 64 mandatory v3 NEBs as
+skippable. Use the v3 commands below.
+
+| module | what it adds |
+| --- | --- |
+| `presage.ordering.materialize` | the six v3 recipe kinds (`sqs_cell`, `bulk_distortion`, `ordering_swap`, `ordering_double_swap`, `vacancy_migration_pair`, `oxygen_conditioned_migration_pair`); every frozen v1/v2 kind is DELEGATED to `presage.campaign.produce` unchanged |
+| `presage.ordering.execution` | the worker: v3 dispatch, endpoint-role resolution from frozen node metadata, upstream-failure semantics, a CPU-only pool that refuses to load UMA |
+| `presage.ordering.runtime_reuse` | exact-identity reuse of frozen production_v2 RESULTS, verified node by node and linked read-only |
+| `presage.ordering.extract` | the v3 descriptor extractor: all 105 computable declarations, with `descriptor_contract_v3.json`'s `matching_policy` applied mechanically |
+| `presage.ordering.slurm` | full-DAG wave submission with `afterany`, Stage G included, plus the terminal audit job |
+| `presage.ordering.execution_audit` | the report. Describes; repairs nothing |
+
+Everything else -- loading the UMA checkpoint once per worker process,
+relaxations, single points, NEB bands and their compatibility gate, result
+serialization, the preemption trap and explicit requeue, structure IO and
+telemetry -- is `presage.campaign`'s, reused unchanged.
+
+Four execution rules are load-bearing.
+
+- **Endpoint roles come from frozen node metadata.** A v3 NEB resolves its
+  two endpoints from `reaction_role`, `reaction_pair_id` and the declared
+  `path_family`, requiring exactly one `migration_initial` and one
+  `migration_final` of its OWN pair. A duplicate role, a missing role, an
+  upstream from another pair, or endpoints that disagree in composition,
+  cell, atom ordering, fixed-atom set or environmental stoichiometry is a
+  BLOCKED node with a reason. `run_neb_node`'s `check_endpoints` remains
+  the final physical gate.
+- **Stage G is mandatory.** All 64 migration NEBs are ordinary nodes of
+  their own DAG wave, and the final audit waits for them.
+- **Waves chain with `afterany`, never `afterok`.** A wave starts even when
+  part of the wave before it failed; each node then decides for itself
+  whether its own prerequisites permit execution and records `blocked` (or
+  `waiting`) with a precise reason. Two declared aggregate exceptions: a
+  `production_lattice_resolve` node may resolve from its configured
+  minimum number of successful SQS replicates, and a `descriptor_extract`
+  node runs over whatever its source domain produced, turning a failed
+  member into an `unavailable` row rather than skipping the group.
+- **The final audit always runs and never repairs.** It is submitted with
+  `afterany` on the last scheduled wave, writes `execution_report.json` /
+  `.md`, and only then may exit nonzero. Repair and retry are a separate
+  human decision taken after reading it.
+
+Two extraction rules follow from the frozen contract rather than from
+convenience.
+
+- **Mobility aggregates keep the planned migration axes.** Median, minimum,
+  decade spread and rate-limiting barrier pool ONLY within one
+  `(facet, x_Mo, migrating species, mechanism, environment, direction)`
+  group. A Ni hop is never averaged with a Mo hop and a `surface_lateral`
+  hop is never averaged with a `subsurface_to_surface` one. A clean vs
+  oxygen-conditioned comparison additionally verifies the full atomic
+  event identity -- same parent, same migrating atom index, same vacancy
+  index -- rather than trusting the recorded counterpart key.
+- **The transferring hydrogen is an atom identity, not a distance.** The
+  frozen joint Volmer construction appends the reactive triad last, in the
+  order (reactive O, hydroxyl/non-transferring H, transferring H), and
+  `presage.ordering.materialize` records those atom indices in the
+  materialization diagnostics. The extractor reads that record and carries
+  the SAME atom through both members of a pair. Relaxation is never
+  allowed to change which hydrogen is deemed to transfer.
+
+**Runtime reuse of production_v2 is READ-ONLY and exact.** The v2 results
+root is named on the command line, never in the plan. For each of the
+1,037 candidates the plan listed by node-ID equality, reuse requires that
+the v2 result on disk records that same `node_id`, has state `success`,
+and still has every structure it claims to have produced; anything weaker
+is refused, recorded in `runtime_reuse_manifest.json`, and recomputed
+locally. Reuse is materialized as a read-only symlink into the v3 results
+root, so nothing ever writes to the production_v2 tree.
+
+### Running it
+
+**ONE command submits the campaign.** `presage ordering launch --submit`
+performs, in this order: the frozen-plan audit; profile and safe-root
+validation; exact-identity production_v2 reuse preparation and
+verification (when `--v2-results-root` is given); classification of every
+node as reused / already complete / scheduled; the full DAG render; the
+check that every frozen node is accounted for exactly once; the
+pre-submission artifacts; every scheduled wave on `afterany`; the terminal
+audit job on `afterany`; and the persistence of every returned job ID.
+
+`prepare-reuse` and `slurm-render` remain as OPTIONAL inspection commands.
+Neither is a prerequisite. Launch is idempotent with respect to both: if
+reuse was already prepared, it verifies and keeps that state.
+
+Omitting `--v2-results-root` is not an error — those reuse candidates are
+simply scheduled as ordinary local work.
+
+`--results-root` defaults to the profile's own `runtime.results_root` on
+every command that takes a profile, so the tree a render classifies
+against is always the tree its jobs write to.
+
+```bash
+# ONE command. --submit is the only thing in this layer that calls sbatch.
+presage ordering launch \
+  --root .presage_runtime/ordering_landscape_v3/plan \
+  --profile configs/slurm_ordering_v3.local.yaml \
+  --v2-results-root <frozen production_v2 results> \
+  --output .presage_runtime/ordering_landscape_v3/slurm \
+  --submit
+
+# later, at any point
+presage ordering status
+presage ordering execution-audit     # also submitted automatically, last
+
+# OPTIONAL inspection, never required:
+presage ordering slurm-render --profile configs/slurm_ordering_v3.local.yaml
+presage ordering prepare-reuse --profile ... --v2-results-root ...
+```
+
+Profile editing and the login-node checkpoint preflight are environment
+setup, done once; they are not part of scientific wave submission.
 
 ## 11. Regenerating and auditing the plan
 

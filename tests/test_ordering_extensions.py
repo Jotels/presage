@@ -1228,13 +1228,27 @@ def test_the_contract_doc_does_not_claim_blanket_outcome_blindness():
 
 
 def test_the_docs_state_the_execution_boundary_explicitly():
+    """The boundary MOVED when the v3 execution layer landed; it must still
+    be stated, and stated as it now is rather than as it once was."""
     doc = (REPO_ROOT / "docs" / "ordering_landscape_v3_contract.md").read_text().lower()
-    assert "must not be used for v3" in doc or "must not be used" in doc
-    assert "slurm-render" in doc
-    assert "mandatory" in doc and "optional" in doc
-    assert "no execution" in doc or "not yet executable" in doc
+    # The v1/v2 runner is still the wrong tool for a v3 plan, and the doc
+    # still says so and still names what it cannot rebuild.
+    assert "do not point" in doc
+    assert "campaign slurm-render" in doc
     assert "vacancy_migration_pair" in doc
     assert "sqs_cell" in doc
+    # The v3 commands that replace it.
+    assert "presage ordering launch" in doc
+    assert "presage ordering slurm-render" in doc
+    assert "presage ordering execution-audit" in doc
+    # The four load-bearing execution rules.
+    assert "stage g is mandatory" in doc
+    assert "optional" in doc  # only ever as what production_v2 does, not v3
+    assert "`afterany`, never `afterok`" in doc
+    assert "repairs nothing" in doc or "repair" in doc
+    assert "read-only" in doc and "production_v2" in doc
+    # And the phase claim it replaced must be gone: this plan IS executable.
+    assert "not yet executable" not in doc
 
 
 def test_audit_is_clean_apart_from_explicit_scientific_omissions(plan):
