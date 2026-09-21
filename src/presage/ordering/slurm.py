@@ -44,6 +44,7 @@ import os
 import socket
 import stat
 import subprocess
+import uuid
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -413,6 +414,7 @@ def render(
     device: str = "cuda",
     report_root: Path | None = None,
     reuse: dict[str, Any] | None = None,
+    claim_id: str | None = None,
 ) -> dict[str, Any]:
     """Write every wave script, bundle manifest, the audit job and a plan.
 
@@ -428,14 +430,23 @@ def render(
     dry-run launch and a standalone `slurm-render` are covered by the same
     rule as a second `launch --submit`.
 
+    REFUSES equally while another launch holds the output root's claim.
+    That window -- claim taken, manifest not yet written -- is exactly
+    when a live launcher is rendering what it is about to submit.
+    `claim_id` is the internal ownership capability that `launch` passes
+    to its OWN render; it is never a CLI flag and never a bypass.
+
     `results_root` is the ONE results tree: it is what the node disposition
     is computed against AND what every rendered script writes to. Letting
     the caller classify against one path while the jobs wrote to the
     profile's would silently schedule work that was already done, or skip
     work that was not.
     """
+    # Every gate here is read-only and runs BEFORE the first mkdir: a
+    # refused render must leave the output root exactly as it found it.
     assert_safe_output_root(output_root)
     _refuse_rendering_over_a_submitted_campaign(output_root)
+    _refuse_rendering_under_a_foreign_claim(output_root, claim_id)
     output_root.mkdir(parents=True, exist_ok=True)
     manifest_root = output_root.resolve()
     reports = report_root or (results_root / "execution_report")
@@ -780,9 +791,112 @@ def _refuse_rendering_over_a_submitted_campaign(output_root: Path) -> None:
     )
 
 
+def execution_report_root(results_root: Path, report_root: Path | None) -> Path:
+    """The one place the report root default is decided."""
+    return report_root or (results_root / "execution_report")
+
+
+def _require_no_v2_overlap(
+    *,
+    v2_results_root: Path | None,
+    results_root: Path,
+    output_root: Path,
+    report_root: Path,
+) -> None:
+    """READ-ONLY: every writable root must lie outside the frozen v2 tree.
+
+    Pure path resolution, so it can and must run before anything at all is
+    created -- including the launch claim, which is itself a file written
+    into `output_root`.
+    """
+    if v2_results_root is None:
+        return
+    from presage.ordering.runtime_reuse import RuntimeReuseError, assert_no_v2_overlap
+
+    try:
+        assert_no_v2_overlap(
+            v2_results_root=v2_results_root,
+            writable={
+                "results_root": results_root,
+                "output_root": output_root,
+                "report_root": report_root,
+            },
+        )
+    except RuntimeReuseError as exc:
+        raise SubmissionRefused(str(exc)) from exc
+
+
+def _refuse_rendering_under_a_foreign_claim(
+    output_root: Path, claim_id: str | None
+) -> None:
+    """Only the launcher HOLDING the claim may rewrite the output root.
+
+    The submission manifest freezes the directory from the first `sbatch`
+    onwards, but a real launch starts preparing long before that: it
+    verifies reuse, links results and renders every script and bundle
+    manifest first. During that window another process running
+    `slurm-render`, or `launch --no-submit`, would see no manifest and
+    happily rewrite the very files the live launcher is about to submit.
+
+    So an active claim freezes the directory too, for everyone except the
+    holder of its `claim_id`. That identity is generated at acquisition,
+    lives in the claim file and in the acquiring process, and is passed
+    inward by `launch` alone -- it is deliberately not a CLI flag, because
+    it is proof of ownership rather than permission to override.
+    """
+    existing = read_launch_claim(output_root)
+    if existing is None:
+        return
+    if claim_id is not None and claim_id == existing.get("claim_id"):
+        return
+    raise SubmissionRefused(
+        f"a launch currently holds the claim on {output_root} "
+        f"({LAUNCH_CLAIM}: host={existing.get('hostname')}, "
+        f"pid={existing.get('pid')}, claimed_at={existing.get('claimed_at')}), "
+        "so its rendered scripts and bundle manifests are IMMUTABLE to every "
+        "other process. That launch is preparing or submitting this campaign "
+        "right now, and re-rendering underneath it would change the workload "
+        "it is about to queue. Nothing was written. Render into a different "
+        "--output directory, or wait for that launch to finish; if it died, "
+        f"check `squeue` and remove {LAUNCH_CLAIM} deliberately."
+    )
+
+
+@dataclass(frozen=True)
+class LaunchClaim:
+    """An acquired claim, and the capability to render under it.
+
+    `claim_id` is unguessable and exists only in the acquiring process and
+    in the claim file. Holding it is what distinguishes the launcher that
+    owns this output root from every other renderer, which is why it is
+    never surfaced as a CLI flag: it is a capability, not an override.
+    """
+
+    path: Path
+    claim_id: str
+
+    def is_file(self) -> bool:
+        return self.path.is_file()
+
+    def read_text(self) -> str:
+        return self.path.read_text()
+
+
+def read_launch_claim(output_root: Path) -> dict[str, Any] | None:
+    """The ACTIVE launch claim in this output root, if one is held."""
+    path = output_root / LAUNCH_CLAIM
+    if not path.is_file():
+        return None
+    try:
+        payload: dict[str, Any] = json.loads(path.read_text())
+    except (OSError, ValueError):  # pragma: no cover - a corrupt claim
+        return {"claim_id": None, "state": "unreadable"}
+    return payload
+
+
 def acquire_launch_claim(
     output_root: Path, *, plan_root: Path, profile_path: Path
-) -> Path:
+) -> LaunchClaim:
     """Take an EXCLUSIVE claim on this output root, atomically.
 
     The submission manifest is the DURABLE duplicate guard, but it only
@@ -792,6 +906,11 @@ def acquire_launch_claim(
     `O_CREAT | O_EXCL` closes that window: the filesystem decides which
     process wins, and the loser never reaches any mutable preparation.
 
+    This CREATES the output root and writes a file, so every read-only
+    gate that could reject the claim's own location -- a forbidden output
+    root, an output/results/report path inside the frozen production_v2
+    tree, a prior submission -- must already have passed. See `launch`.
+
     A claim left behind by a launcher that DIED is deliberately not
     cleaned up automatically. Blocking the next launch and making a human
     check `squeue` is the safe failure; guessing that the previous attempt
@@ -799,7 +918,9 @@ def acquire_launch_claim(
     """
     output_root.mkdir(parents=True, exist_ok=True)
     path = output_root / LAUNCH_CLAIM
+    claim_id = uuid.uuid4().hex
     payload = {
+        "claim_id": claim_id,
         "purpose": "exclusive claim held while a real v3 launch prepares and submits",
         "state": "claimed",
         "hostname": socket.gethostname(),
@@ -840,7 +961,7 @@ def acquire_launch_claim(
         json.dump(payload, stream, indent=2, sort_keys=True)
         stream.flush()
         os.fsync(stream.fileno())
-    return path
+    return LaunchClaim(path=path, claim_id=claim_id)
 
 
 def release_launch_claim(output_root: Path) -> None:
@@ -1014,7 +1135,10 @@ def launch(
     to remember, in this order:
 
       1. audit the frozen plan;
-      2. validate the profile and the output/results roots;
+      2. validate the profile, the output/results/report roots and the
+         prior-submission guard -- all of it READ-ONLY;
+      2b. for a real launch, take the exclusive launch claim, which is the
+         first thing that writes anything;
       3. prepare and verify exact-identity production_v2 reuse, if a v2
          results root was supplied;
       4. classify every frozen node as reused / already complete /
@@ -1028,8 +1152,13 @@ def launch(
 
     `prepare-reuse` and `slurm-render` remain available for inspection but
     are NOT prerequisites: steps 3 and 5 happen here. Steps 1-2 run before
-    step 3 on purpose -- a plan that fails its own audit must not get as
-    far as linking results into a tree.
+    step 2b on purpose, and they read without writing: the claim is a file
+    inside `output_root`, so a plan that fails its own audit, a protected
+    output root, an output/results/report path inside the frozen
+    production_v2 tree or an already-submitted campaign must all be
+    refused BEFORE anything -- the claim included -- is created. Step 2b
+    then runs before step 3 so no reuse symlink, no rendered script and no
+    `sbatch` can happen without the claim in hand.
 
     Omitting `v2_results_root` is not an error: those reuse candidates are
     simply scheduled as ordinary local work.
@@ -1039,25 +1168,56 @@ def launch(
     half-launched campaign that nobody can see is far worse than one that
     is recorded.
     """
-    # --- 0: for a REAL launch, take the exclusive claim FIRST.
+    # --- 0: READ-ONLY validation, then the exclusive claim.
     #
-    # Before any mutable preparation, so two launchers racing the window
-    # between "no submission manifest yet" and "manifest written" cannot
-    # both proceed. A dry run mutates nothing irreversible and needs none.
+    # NOTHING is created or written until every gate that could reject
+    # this location has passed -- because the claim itself is a file
+    # inside `output_root`. Writing it first would mean an operator who
+    # pointed `--output` into the frozen production_v2 tree got a claim
+    # written INTO v2 before PRESAGE noticed the path was forbidden.
+    #
+    # The order is: the frozen plan and the profile; the output and
+    # results roots; the durable prior-submission guard (all of which
+    # `preflight` covers, and all of which only read); then the v2
+    # path-containment gate over every writable root, which is pure path
+    # resolution. Only then may the claim be created.
+    reports_to = execution_report_root(results_root, report_root)
+    safety = preflight(
+        plan_root=plan_root,
+        nodes=nodes,
+        profile=profile,
+        profile_path=profile_path,
+        output_root=output_root,
+        results_root=results_root,
+    )
+    if submit and not safety.ok:
+        raise SubmissionRefused(
+            "refusing to submit the v3 campaign:\n  - " + "\n  - ".join(safety.refusals)
+        )
+    # Unconditional, dry run included: a render writes scripts and bundle
+    # manifests, so an output root inside the frozen v2 tree would mutate
+    # it even without `--submit`.
+    _require_no_v2_overlap(
+        v2_results_root=v2_results_root,
+        results_root=results_root,
+        output_root=output_root,
+        report_root=reports_to,
+    )
+
+    claim: LaunchClaim | None = None
     if submit:
-        # The DURABLE guard is checked before the transient one, so a
-        # second launch is refused for the right reason and never leaves a
-        # claim file inside an output root that is already frozen.
-        guard = SafetyReport()
-        _require_no_prior_submission(guard, output_root=output_root)
-        if not guard.ok:
-            raise SubmissionRefused(
-                "refusing to submit the v3 campaign:\n  - "
-                + "\n  - ".join(guard.refusals)
-            )
-        acquire_launch_claim(
+        # Before any mutable preparation, so two launchers racing the
+        # window between "no submission manifest yet" and "manifest
+        # written" cannot both proceed.
+        claim = acquire_launch_claim(
             output_root, plan_root=plan_root, profile_path=profile_path
         )
+    else:
+        # A dry run takes no claim, so it must not race one: re-rendering
+        # underneath a live launcher would change what that launcher is
+        # about to queue.
+        _refuse_rendering_under_a_foreign_claim(output_root, None)
+
     state = _LaunchState()
     try:
         result = _run_launch(
@@ -1069,9 +1229,12 @@ def launch(
             results_root=results_root,
             device=device,
             report_root=report_root,
+            reports_to=reports_to,
             v2_results_root=v2_results_root,
             reuse_mode=reuse_mode,
             submit=submit,
+            safety=safety,
+            claim=claim,
             state=state,
         )
     except Exception:
@@ -1108,50 +1271,25 @@ def _run_launch(
     results_root: Path,
     device: str,
     report_root: Path | None,
+    reports_to: Path,
     v2_results_root: Path | None,
     reuse_mode: str,
     submit: bool,
+    safety: SafetyReport,
+    claim: LaunchClaim | None,
     state: _LaunchState,
 ) -> dict[str, Any]:
-    # --- 1 + 2: the plan and the environment, before anything is touched.
-    safety = preflight(
-        plan_root=plan_root,
-        nodes=nodes,
-        profile=profile,
-        profile_path=profile_path,
-        output_root=output_root,
-        results_root=results_root,
-    )
-    if submit and not safety.ok:
-        raise SubmissionRefused(
-            "refusing to submit the v3 campaign:\n  - " + "\n  - ".join(safety.refusals)
-        )
+    """Steps 3-10: everything that WRITES.
+
+    Steps 1 and 2 -- the frozen plan, the profile, the safe roots, the
+    prior-submission guard and the v2 path-containment gate -- already ran
+    in `launch`, read-only, before the claim was taken. `safety` is that
+    report, carried forward so the render summary reports one set of
+    checks and nothing is audited twice.
+    """
+    from presage.ordering.runtime_reuse import RuntimeReuseError
 
     # --- 3: exact-identity runtime reuse, idempotently.
-    #
-    # The overlap gate is checked FIRST and refuses unconditionally, dry
-    # run included: a render writes scripts and bundle manifests, so an
-    # output root pointed inside the frozen production_v2 tree would
-    # mutate it even without `--submit`.
-    reports_to = report_root or (results_root / "execution_report")
-    if v2_results_root is not None:
-        from presage.ordering.runtime_reuse import (
-            RuntimeReuseError,
-            assert_no_v2_overlap,
-        )
-
-        try:
-            assert_no_v2_overlap(
-                v2_results_root=v2_results_root,
-                writable={
-                    "results_root": results_root,
-                    "output_root": output_root,
-                    "report_root": reports_to,
-                },
-            )
-        except RuntimeReuseError as exc:
-            raise SubmissionRefused(str(exc)) from exc
-
     reuse_summary: dict[str, Any] = {
         "attempted": v2_results_root is not None,
         "v2_results_root": str(v2_results_root) if v2_results_root else None,
@@ -1208,6 +1346,9 @@ def _run_launch(
         device=device,
         report_root=report_root,
         reuse=reuse_summary,
+        # Proof that THIS process holds the claim. Every other renderer
+        # sees the claim and refuses.
+        claim_id=claim.claim_id if claim is not None else None,
     )
     jobs: list[WaveJob] = rendered.pop("_jobs")
     audit_script: str = rendered.pop("_audit_script")

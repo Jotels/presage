@@ -504,27 +504,55 @@ but it only exists from just before the first `sbatch`; between "no
 manifest yet" and "manifest written" two launchers could each look, each
 see nothing, and each submit the whole campaign. For `--submit`, launch
 therefore takes an exclusive `.launch_claim.json` in the output root with
-`O_CREAT | O_EXCL` BEFORE any mutable preparation, recording purpose,
-state, hostname, pid, timestamp, plan manifest hash and profile hash. The
-loser of the race submits nothing and never touches the winner's claim.
-The durable guard is consulted first, so a second launch into an already
-submitted root is refused for the right reason and drops no claim into it.
-The claim is released only once `submission_manifest.json` is safely on
-disk (the durable guard has taken over) or journaling never started
-(nothing is in flight). A launcher that DIES before the manifest leaves a
-stale claim behind, deliberately: PRESAGE never deletes it and never
-guesses that the dead attempt submitted nothing. Blocking the next launch
-until a human has checked `squeue` is the safe failure. Dry runs take no
-claim.
+`O_CREAT | O_EXCL` BEFORE any mutable preparation, recording a random
+`claim_id`, purpose, state, hostname, pid, timestamp, plan manifest hash
+and profile hash. The loser of the race submits nothing and never touches
+the winner's claim. The claim is released only once
+`submission_manifest.json` is safely on disk (the durable guard has taken
+over) or journaling never started (nothing is in flight). A launcher that
+DIES before the manifest leaves a stale claim behind, deliberately:
+PRESAGE never deletes it and never guesses that the dead attempt
+submitted nothing. Blocking the next launch until a human has checked
+`squeue` is the safe failure. Dry runs take no claim.
+
+**The claim is written only after READ-ONLY validation.** Taking the claim
+creates the output root and writes a file into it, so every gate that
+could reject that very location must already have passed, and must have
+passed by reading only. `launch` therefore runs, in order and before the
+claim exists: the frozen-plan audit and output-hash check; the descriptor
+and recipe-bridge contract checks; the profile completeness and
+resource-class checks; `assert_safe_output_root` on the output and results
+roots; the prior-submission guard; and then, by pure path resolution, the
+production_v2 containment gate over `results_root`, `output_root` AND
+`report_root`. Only then may `acquire_launch_claim` create anything. This
+is what stops an operator who points `--output` inside the frozen v2 tree
+from getting a claim file written INTO production_v2 before PRESAGE
+notices the path is forbidden — a transient write that a before/after
+snapshot would miss, because an ordinary caught refusal releases the claim
+on its way out.
+
+**An ACTIVE claim freezes the output root too.** The submission manifest
+covers the directory from the first `sbatch` onwards, but a real launch
+prepares reuse and renders every script and bundle manifest before that.
+During that window another process running `slurm-render`, or `launch
+--no-submit`, would see no manifest and rewrite the very files the live
+launcher is about to submit. So `render()` also refuses whenever a claim
+is held, unless the caller presents that claim's exact `claim_id`.
+`acquire_launch_claim` generates that id, stores it in the claim file and
+returns it to `launch`, which passes it inward to its OWN `render` call
+alone. It is an ownership capability, never a CLI flag and never a bypass:
+standalone `slurm-render` owns no real-launch claim and therefore refuses,
+`launch --no-submit` takes no claim and therefore refuses, and a wrong or
+absent id refuses before a single file is touched.
 
 **Once submitted, the output directory is IMMUTABLE.** Queued array tasks
 read their bundle manifests from disk when they start, which can be hours
 after submission, so rewriting `bundles_*.json`, the `.sbatch` scripts,
 `render_summary.json` or `submission_plan.txt` would change the workload
 of jobs that are already in the queue. `render()` itself refuses when the
-output root records a real submission — which covers `launch --submit`,
-`launch --no-submit` and the standalone `presage ordering slurm-render`
-alike. Render into a different `--output`, or cancel the recorded jobs and
+output root records a real submission, or while another launch holds its
+claim — which covers `launch --submit`, `launch --no-submit` and the
+standalone `presage ordering slurm-render` alike. Render into a different `--output`, or cancel the recorded jobs and
 move the campaign aside deliberately. A previous DRY RUN writes no
 submission manifest and so freezes nothing.
 

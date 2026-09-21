@@ -1446,3 +1446,344 @@ def test_the_slurm_render_cli_refuses_over_a_submitted_output_root(
     assert "RENDER REFUSED" in result.output
     assert "IMMUTABLE" in result.output
     assert _byte_snapshot(output) == before
+
+
+# --- The claim is written only after read-only validation ------------------
+#
+# `acquire_launch_claim` mkdirs the output root and writes a file into it.
+# So every gate that could reject that very location -- a protected output
+# root, a writable path inside the frozen production_v2 tree, a prior
+# submission -- must already have passed, and must have passed by READING
+# only. Asserting the final state is not enough: an ordinary caught failure
+# releases the claim on the way out, so the test has to prove the claim was
+# never taken at all.
+
+
+class _ClaimSpy:
+    """Stands in for `acquire_launch_claim` and records every call."""
+
+    def __init__(self, real=None):
+        self.calls: list[Path] = []
+        self._real = real
+
+    def __call__(self, output_root, **kwargs):
+        self.calls.append(Path(output_root))
+        if self._real is None:
+            raise AssertionError(
+                f"acquire_launch_claim was called on {output_root} although "
+                "read-only validation should have refused first"
+            )
+        return self._real(output_root, **kwargs)
+
+
+def _tree(root):
+    """Every path under `root`, so a transient file cannot hide."""
+    return sorted(str(p.relative_to(root)) for p in root.rglob("*"))
+
+
+@pytest.mark.parametrize(
+    "placement",
+    ["results_is_v2", "results_inside_v2", "output_is_v2", "output_inside_v2"],
+)
+def test_no_claim_is_written_when_a_writable_path_overlaps_v2(
+    placement, executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The claim would otherwise land INSIDE the frozen v2 tree."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    spy = _ClaimSpy()
+    monkeypatch.setattr(v3_slurm, "acquire_launch_claim", spy)
+
+    v2 = _v2_tree(tmp_path)
+    before_files = _snapshot(v2)
+    before_tree = _tree(v2)
+    roots = {
+        "results_is_v2": (tmp_path / "slurm", v2),
+        "results_inside_v2": (tmp_path / "slurm", v2 / "v3_results"),
+        "output_is_v2": (v2, tmp_path / "results"),
+        "output_inside_v2": (v2 / "v3_slurm", tmp_path / "results"),
+    }
+    output, results = roots[placement]
+
+    with pytest.raises(SubmissionRefused, match="READ ONLY"):
+        _launch(
+            executed_ordering_v3,
+            v3_profile,
+            output,
+            results,
+            v2_results_root=v2,
+            submit=True,
+        )
+    assert spy.calls == [], "a claim was taken before the overlap gate"
+    assert fake.calls == []
+    # Not even transiently: no new path of any kind appeared under v2.
+    assert _tree(v2) == before_tree
+    assert _snapshot(v2) == before_files
+    assert not (v2 / v3_slurm.LAUNCH_CLAIM).exists()
+
+
+def test_no_claim_is_written_when_the_report_root_overlaps_v2(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The report root is writable too, and is checked before the claim."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    spy = _ClaimSpy()
+    monkeypatch.setattr(v3_slurm, "acquire_launch_claim", spy)
+
+    v2 = _v2_tree(tmp_path)
+    before_tree = _tree(v2)
+    with pytest.raises(SubmissionRefused, match="READ ONLY"):
+        launch(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            profile_path=v3_profile,
+            output_root=tmp_path / "slurm",
+            results_root=tmp_path / "results",
+            report_root=v2 / "report",
+            v2_results_root=v2,
+            submit=True,
+        )
+    assert spy.calls == []
+    assert fake.calls == []
+    assert _tree(v2) == before_tree
+
+
+def test_no_claim_is_written_into_an_unsafe_output_root(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    spy = _ClaimSpy()
+    monkeypatch.setattr(v3_slurm, "acquire_launch_claim", spy)
+
+    unsafe = tmp_path / "catbot_legacy_data" / "slurm"
+    with pytest.raises(SubmissionRefused, match="safe_output_root"):
+        _launch(
+            executed_ordering_v3, v3_profile, unsafe, tmp_path / "results", submit=True
+        )
+    assert spy.calls == []
+    assert fake.calls == []
+    assert not unsafe.exists()
+
+
+def test_no_claim_is_written_into_an_already_submitted_output_root(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The durable guard is read-only and runs first."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    submitted = len(fake.calls)
+
+    spy = _ClaimSpy()
+    monkeypatch.setattr(v3_slurm, "acquire_launch_claim", spy)
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert spy.calls == []
+    assert len(fake.calls) == submitted
+    assert not (output / v3_slurm.LAUNCH_CLAIM).exists()
+
+
+def test_the_claim_is_taken_before_any_reuse_or_render_write(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Validation first, then the claim, then everything that writes."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+
+    order: list[str] = []
+    real_acquire = v3_slurm.acquire_launch_claim
+    real_render = v3_slurm.render
+
+    def acquire(output_root, **kwargs):
+        order.append("claim")
+        return real_acquire(output_root, **kwargs)
+
+    def rendering(**kwargs):
+        order.append("render")
+        return real_render(**kwargs)
+
+    monkeypatch.setattr(v3_slurm, "acquire_launch_claim", acquire)
+    monkeypatch.setattr(v3_slurm, "render", rendering)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert order == ["claim", "render"]
+
+
+# --- An active claim freezes the output root for everyone else -------------
+
+
+def _held_claim(executed_ordering_v3, v3_profile, tmp_path):
+    """A rendered output root with a claim held by 'another launcher'."""
+    output, results = _pristine(tmp_path)
+    render(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        output_root=output,
+        results_root=results,
+    )
+    claim = v3_slurm.acquire_launch_claim(
+        output, plan_root=executed_ordering_v3["plan_root"], profile_path=v3_profile
+    )
+    return output, results, claim
+
+
+def test_a_standalone_render_under_an_active_claim_is_refused(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    output, results, _claim = _held_claim(executed_ordering_v3, v3_profile, tmp_path)
+    before = _byte_snapshot(output)
+    assert not (output / SUBMISSION_MANIFEST).exists()
+
+    with pytest.raises(SubmissionRefused, match="currently holds the claim"):
+        render(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            output_root=output,
+            results_root=results,
+        )
+    assert _byte_snapshot(output) == before
+
+
+def test_a_dry_launch_cannot_race_a_real_launch_that_holds_the_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results, _claim = _held_claim(executed_ordering_v3, v3_profile, tmp_path)
+    before = _byte_snapshot(output)
+
+    with pytest.raises(SubmissionRefused, match="currently holds the claim"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert fake.calls == []
+    assert _byte_snapshot(output) == before
+
+
+def test_the_slurm_render_cli_refuses_under_an_active_claim(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    from typer.testing import CliRunner
+
+    from presage.ordering.cli import ordering_app
+
+    output, results, _claim = _held_claim(executed_ordering_v3, v3_profile, tmp_path)
+    before = _byte_snapshot(output)
+    result = CliRunner().invoke(
+        ordering_app,
+        [
+            "slurm-render",
+            "--root",
+            str(executed_ordering_v3["plan_root"]),
+            "--profile",
+            str(v3_profile),
+            "--output",
+            str(output),
+            "--results-root",
+            str(results),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "RENDER REFUSED" in result.output
+    assert "currently holds the claim" in result.output
+    assert _byte_snapshot(output) == before
+
+
+def test_the_claim_holder_may_render_and_a_wrong_token_may_not(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    """The token is an ownership capability, not a bypass flag."""
+    output, results, claim = _held_claim(executed_ordering_v3, v3_profile, tmp_path)
+    assert json.loads(claim.read_text())["claim_id"] == claim.claim_id
+    assert len(claim.claim_id) == 32
+
+    def attempt(claim_id):
+        return render(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            output_root=output,
+            results_root=results,
+            claim_id=claim_id,
+        )
+
+    for wrong in ("", "0" * 32, claim.claim_id[:-1] + "x"):
+        before = _byte_snapshot(output)
+        with pytest.raises(SubmissionRefused, match="currently holds the claim"):
+            attempt(wrong)
+        assert _byte_snapshot(output) == before
+
+    # The owner renders normally.
+    summary = attempt(claim.claim_id)
+    assert summary["n_nodes_total"] == len(executed_ordering_v3["nodes"])
+    assert summary["sbatch_invoked"] is False
+
+
+def test_the_claim_id_is_unique_per_acquisition(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    seen = set()
+    for index in range(3):
+        output = tmp_path / f"claim{index}"
+        claim = v3_slurm.acquire_launch_claim(
+            output,
+            plan_root=executed_ordering_v3["plan_root"],
+            profile_path=v3_profile,
+        )
+        seen.add(claim.claim_id)
+    assert len(seen) == 3
+
+
+def test_a_real_launch_renders_under_its_own_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The owner's render must see its own claim_id, not None."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+
+    seen: dict[str, object] = {}
+    real_render = v3_slurm.render
+
+    def watching(**kwargs):
+        seen["claim_id"] = kwargs.get("claim_id")
+        seen["claim_on_disk"] = json.loads(
+            (kwargs["output_root"] / v3_slurm.LAUNCH_CLAIM).read_text()
+        )["claim_id"]
+        return real_render(**kwargs)
+
+    monkeypatch.setattr(v3_slurm, "render", watching)
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert summary["sbatch_invoked"] is True
+    assert seen["claim_id"] is not None
+    assert seen["claim_id"] == seen["claim_on_disk"]
+    assert not (output / v3_slurm.LAUNCH_CLAIM).exists()
+    assert (output / SUBMISSION_MANIFEST).is_file()
+
+
+def test_the_loser_of_a_claim_race_prepares_nothing(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Two real launchers: the loser must not reuse, render or submit."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    winner = v3_slurm.acquire_launch_claim(
+        output, plan_root=executed_ordering_v3["plan_root"], profile_path=v3_profile
+    )
+    before = _byte_snapshot(output)
+
+    def never(**_kwargs):
+        raise AssertionError("the loser reached render")
+
+    monkeypatch.setattr(v3_slurm, "render", never)
+    with pytest.raises(SubmissionRefused, match="already holds the claim"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert fake.calls == []
+    assert _byte_snapshot(output) == before
+    assert json.loads(winner.read_text())["claim_id"] == winner.claim_id
+    assert not (output / SUBMISSION_MANIFEST).exists()
