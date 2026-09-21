@@ -751,3 +751,121 @@ def test_the_frozen_v3_plan_contains_only_workflow_kinds_the_executor_handles(
 ):
     handled = {"materialize", "descriptor", "neb", "single_point", "relaxation"}
     assert {n.workflow_kind for n in executed_ordering_v3["nodes"]} <= handled
+
+
+# --- Forcing a reused node would write THROUGH the symlink -----------------
+#
+# A verified reuse is `<v3 results>/nodes/<id> -> <production_v2
+# results>/nodes/<id>`. Recomputing such a node writes into the frozen v2
+# tree, because that is where the path leads. There is no repair workflow
+# yet that could detach the node first, so v3 workers never force: the
+# option does not exist on `presage ordering run-bundle` at all.
+
+
+def _v2_snapshot(root):
+    return {
+        str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+        if p.is_file() and not p.is_symlink()
+    }
+
+
+def _prepared_reuse(executed_ordering_v3, tmp_path):
+    from presage.ordering.runtime_reuse import prepare_reuse
+
+    candidates = [
+        n for n in executed_ordering_v3["nodes"] if n.node_kind == "surface_root_relax"
+    ][:3]
+    plan_root, v2_results = _reuse_fixture(executed_ordering_v3, tmp_path, candidates)
+    results_root = tmp_path / "results"
+    payload = prepare_reuse(
+        plan_root=plan_root, results_root=results_root, v2_results_root=v2_results
+    )
+    assert payload["n_verified"] == len(candidates)
+    for node in candidates:
+        link = results_root / "nodes" / node.node_id
+        assert link.is_symlink()
+        assert link.resolve() == (v2_results / "nodes" / node.node_id).resolve()
+    return plan_root, v2_results, results_root, candidates
+
+
+def test_a_worker_skips_a_reused_node_and_never_writes_into_production_v2(
+    executed_ordering_v3, tmp_path
+):
+    from tests.ordering_execution_helpers import v3_context
+
+    _plan, v2_results, results_root, candidates = _prepared_reuse(
+        executed_ordering_v3, tmp_path
+    )
+    before = _v2_snapshot(v2_results)
+    context = v3_context(executed_ordering_v3, results_root)
+    assert context.force is False
+
+    summary = execute_v3_bundle(
+        nodes=candidates,
+        context=context,
+        pool=cpu_only_pool(),
+        plan_root=executed_ordering_v3["plan_root"],
+        plan_nodes=_by_id(executed_ordering_v3),
+        bulk_config=executed_ordering_v3["bulk_config"],
+    )
+    assert summary["n_skipped"] == len(candidates)
+    assert summary["n_executed"] == 0
+    assert summary["by_state"] == {}
+    assert summary["calculators_created"] == 0
+    # The frozen v2 tree is byte- and mtime-identical.
+    assert _v2_snapshot(v2_results) == before
+
+
+def test_run_bundle_exposes_no_force_override(executed_ordering_v3, tmp_path):
+    """The dangerous option is absent from the CLI, not merely defaulted off."""
+    import inspect
+
+    import typer.main
+    from typer.testing import CliRunner
+
+    from presage.ordering.cli import ordering_app, run_bundle
+
+    assert "force" not in inspect.signature(run_bundle).parameters
+    command = typer.main.get_command(ordering_app).commands["run-bundle"]
+    assert not [p for p in command.params if "--force" in p.opts]
+
+    runner = CliRunner()
+    rejected = runner.invoke(
+        ordering_app,
+        [
+            "run-bundle",
+            "--root",
+            str(executed_ordering_v3["plan_root"]),
+            "--results-root",
+            str(tmp_path / "results"),
+            "--force",
+        ],
+    )
+    assert rejected.exit_code != 0
+
+
+def test_forcing_a_reused_node_is_what_the_removed_option_would_have_done(
+    executed_ordering_v3, tmp_path
+):
+    """Why the option is gone: force=True writes through the symlink.
+
+    This asserts the hazard directly against the generic runner, whose own
+    force semantics are deliberately unchanged. v3 simply never asks for
+    them.
+    """
+    from tests.ordering_execution_helpers import v3_context
+
+    _plan, v2_results, results_root, candidates = _prepared_reuse(
+        executed_ordering_v3, tmp_path
+    )
+    from presage.campaign.runner import should_skip
+
+    node = candidates[0]
+    safe = v3_context(executed_ordering_v3, results_root)
+    forced = v3_context(executed_ordering_v3, results_root, force=True)
+    assert should_skip(node, safe) is True
+    assert should_skip(node, forced) is False
+    # The path a forced recomputation would write to is inside production_v2.
+    target = (results_root / "nodes" / node.node_id).resolve()
+    assert target == (v2_results / "nodes" / node.node_id).resolve()

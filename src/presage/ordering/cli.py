@@ -281,14 +281,19 @@ def slurm_render(
 
     nodes = _load_plan(root)
     loaded = _load_profile(profile)
-    summary = v3_slurm.render(
-        plan_root=root,
-        nodes=nodes,
-        profile=loaded,
-        output_root=output,
-        results_root=_results_root(results_root, loaded),
-        device=device,
-    )
+    try:
+        summary = v3_slurm.render(
+            plan_root=root,
+            nodes=nodes,
+            profile=loaded,
+            output_root=output,
+            results_root=_results_root(results_root, loaded),
+            device=device,
+        )
+    except v3_slurm.SubmissionRefused as exc:
+        # An output root that has really been submitted into is frozen:
+        # queued tasks read these bundle manifests when they start.
+        raise _fail(f"RENDER REFUSED\n{exc}") from exc
     for private in ("_jobs", "_audit_script", "_disposition"):
         summary.pop(private, None)
     _echo_plan_summary(summary, output)
@@ -440,9 +445,18 @@ def run_bundle(
     telemetry_mode: Annotated[str, typer.Option("--telemetry-mode")] = "disabled",
     telemetry_dir: Annotated[str | None, typer.Option("--telemetry-dir")] = None,
     execute: Annotated[bool, typer.Option("--execute/--dry-run")] = False,
-    force: Annotated[bool, typer.Option("--force")] = False,
 ) -> None:
-    """Execute one array task's bundle of v3 nodes, sequentially, in one process."""
+    """Execute one array task's bundle of v3 nodes, sequentially, in one process.
+
+    There is deliberately no `--force`. A v3 node that exactly matches a
+    production_v2 node is reused as a read-only symlink into the frozen v2
+    results tree, so recomputing an already-successful node would write
+    *through* that symlink and mutate production_v2. Workers therefore always
+    run with ``force=False`` and skip nodes that already succeeded. A future
+    explicit repair workflow would first have to detach such a node into a
+    local v3 directory; until then, refusing to recompute is the only safe
+    rule.
+    """
     from presage.campaign.runner import (
         ExecutionContext,
         StopRequested,
@@ -531,7 +545,10 @@ def run_bundle(
         resource_class=resource_class,
         requested_device=device,
         resolved_device=pool.resolved_device,
-        force=force,
+        # Never force: see the command docstring. Re-running a successful node
+        # that is a symlink into production_v2 would write into the frozen
+        # v2 tree.
+        force=False,
         stop=stop,
         telemetry=telemetry,
         campaign_manifest_sha256=store.manifest_sha256(root),

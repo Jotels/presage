@@ -503,7 +503,10 @@ def test_the_audit_reports_a_descriptor_group_that_never_ran(
     )
     extraction = report.payload["descriptor_extraction"]
     assert extraction["groups_missing"] == [groups[-1]]
-    assert "descriptor_groups_missing" in {f.code for f in report.warnings}
+    # A missing declared group is a missing mandatory execution output, so
+    # the campaign is NOT complete.
+    assert "descriptor_groups_missing" in {f.code for f in report.errors}
+    assert report.complete is False
     # A missing group is a visible hole, never a silently short table.
     assert groups[-1] not in extraction["groups_present"]
 
@@ -527,3 +530,167 @@ def test_the_audit_still_repairs_nothing_while_assembling(
     # Not one node result was rewritten.
     assert _snapshot(results_root / "nodes") == nodes_before
     assert (results_root / DESCRIPTORS_DIRNAME / "descriptors.csv").is_file()
+
+
+# --- The descriptor product is part of "complete" --------------------------
+#
+# The seven frozen descriptor groups are MANDATORY execution outputs. A
+# campaign whose every node succeeded but whose descriptor product could
+# not be assembled has not delivered what it was asked for, and must not
+# call itself complete. This is about the group ARTIFACTS: a row whose
+# status is `unavailable` or `refused` is a legitimate scientific result
+# and never makes the campaign incomplete.
+
+
+def _all_groups_extracted(executed_ordering_v3, tmp_path):
+    """A results tree with one artifact per group and nothing merged yet."""
+    import shutil
+
+    from presage.ordering.extract import (
+        DESCRIPTORS_DIRNAME,
+        OWNED_BY_GROUP,
+        extract_v3_descriptors,
+    )
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    shutil.rmtree(results_root / DESCRIPTORS_DIRNAME, ignore_errors=True)
+    for group in sorted(OWNED_BY_GROUP):
+        extract_v3_descriptors(
+            plan_root=executed_ordering_v3["plan_root"],
+            results_root=results_root,
+            groups=(group,),
+            surface_config=executed_ordering_v3["surface_config"],
+            coordination_cutoff_factor=1.2,
+            aggregate=False,
+        )
+    return results_root
+
+
+def _group_directory(results_root, group):
+    from presage.ordering.extract import (
+        DESCRIPTORS_DIRNAME,
+        GROUPS_DIRNAME,
+        group_slug,
+    )
+
+    return results_root / DESCRIPTORS_DIRNAME / GROUPS_DIRNAME / group_slug(group)
+
+
+def test_every_node_succeeding_is_not_enough_if_a_group_artifact_is_gone(
+    executed_ordering_v3, tmp_path
+):
+    """All nodes green, one descriptor group deleted: NOT complete."""
+    import shutil
+
+    from presage.ordering.extract import OWNED_BY_GROUP
+
+    results_root = _all_groups_extracted(executed_ordering_v3, tmp_path)
+    victim = sorted(OWNED_BY_GROUP)[3]
+    shutil.rmtree(_group_directory(results_root, victim))
+
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert report.payload["node_outcomes"]["by_state"] == {
+        "success": len(executed_ordering_v3["nodes"])
+    }
+    assert report.complete is False
+    codes = {f.code for f in report.errors}
+    assert "descriptor_groups_missing" in codes
+    assert victim in report.payload["descriptor_extraction"]["groups_missing"]
+
+
+def test_a_refused_group_artifact_makes_the_campaign_incomplete(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ordering.extract import OWNED_BY_GROUP
+
+    results_root = _all_groups_extracted(executed_ordering_v3, tmp_path)
+    victim = sorted(OWNED_BY_GROUP)[2]
+    table = _group_directory(results_root, victim) / "descriptors.csv"
+    table.write_text(table.read_text() + "\n")
+
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert report.complete is False
+    assert "descriptor_group_artifact_refused" in {f.code for f in report.errors}
+    assert victim in report.payload["descriptor_extraction"]["groups_refused"]
+
+
+def test_an_aggregation_failure_is_an_error_not_a_footnote(
+    executed_ordering_v3, tmp_path, monkeypatch
+):
+    """If assembly throws, the audit says so and refuses to call it done."""
+    from presage.ordering import execution_audit as audit_module
+
+    results_root = _all_groups_extracted(executed_ordering_v3, tmp_path)
+
+    def explode(**_kwargs):
+        raise RuntimeError("disk went away mid-merge")
+
+    monkeypatch.setattr(audit_module, "aggregate_group_artifacts", explode)
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert report.complete is False
+    finding = next(
+        f for f in report.errors if f.code == "descriptor_aggregation_failed"
+    )
+    assert "disk went away mid-merge" in finding.message
+    extraction = report.payload["descriptor_extraction"]
+    assert extraction["aggregated_by_this_audit"] is False
+    assert "RuntimeError" in extraction["aggregation_error"]
+
+
+def test_no_descriptor_artifacts_at_all_is_an_error(executed_ordering_v3, tmp_path):
+    import shutil
+
+    from presage.ordering.extract import DESCRIPTORS_DIRNAME
+
+    results_root = tmp_path / "results"
+    shutil.copytree(executed_ordering_v3["results_root"], results_root)
+    shutil.rmtree(results_root / DESCRIPTORS_DIRNAME, ignore_errors=True)
+
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    assert report.complete is False
+    codes = {f.code for f in report.errors}
+    assert codes & {"no_descriptor_extraction", "descriptor_groups_missing"}
+
+
+def test_all_seven_valid_group_artifacts_raise_no_descriptor_error(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ordering.extract import OWNED_BY_GROUP
+
+    results_root = _all_groups_extracted(executed_ordering_v3, tmp_path)
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+    gate = {
+        "descriptor_aggregation_failed",
+        "no_descriptor_extraction",
+        "descriptor_groups_missing",
+        "descriptor_group_artifact_refused",
+    }
+    assert not gate & {f.code for f in report.errors}
+    assert set(report.payload["descriptor_extraction"]["groups_present"]) == set(
+        OWNED_BY_GROUP
+    )
+
+
+def test_unavailable_and_refused_descriptor_rows_do_not_make_it_incomplete(
+    executed_ordering_v3,
+):
+    """Row-level science statuses are results, not execution failures."""
+    report = audit_execution(
+        plan_root=executed_ordering_v3["plan_root"],
+        results_root=executed_ordering_v3["results_root"],
+    )
+    extraction = report.payload["descriptor_extraction"]
+    assert extraction["n_unavailable"] > 0
+    assert report.complete is True
+    assert not report.errors

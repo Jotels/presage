@@ -393,7 +393,7 @@ relaxations, single points, NEB bands and their compatibility gate, result
 serialization, the preemption trap and explicit requeue, structure IO and
 telemetry -- is `presage.campaign`'s, reused unchanged.
 
-Four execution rules are load-bearing.
+Five execution rules are load-bearing.
 
 - **Endpoint roles come from frozen node metadata.** A v3 NEB resolves its
   two endpoints from `reaction_role`, `reaction_pair_id` and the declared
@@ -417,8 +417,17 @@ Four execution rules are load-bearing.
   `afterany` on the last scheduled wave, writes `execution_report.json` /
   `.md`, and only then may exit nonzero. Repair and retry are a separate
   human decision taken after reading it.
+- **The descriptor product is part of "complete".** The seven frozen
+  descriptor groups are MANDATORY execution outputs, so the audit raises an
+  ERROR — and the campaign is not complete — when aggregation throws, when
+  no group artifact exists at all although the plan declares
+  `descriptor_extract` nodes, when a declared group produced no artifact,
+  or when a group artifact failed its integrity checks and was refused.
+  This is about the group ARTIFACTS, never about the science in them: a row
+  whose status is `computed`, `unavailable` or `refused` is a legitimate
+  result and never makes the campaign incomplete.
 
-Two extraction rules follow from the frozen contract rather than from
+Three extraction rules follow from the frozen contract rather than from
 convenience.
 
 - **Mobility aggregates keep the planned migration axes.** Median, minimum,
@@ -451,10 +460,17 @@ convenience.
   the terminal execution audit (or by a full manual extraction), merges
   the group artifacts in stable group order into the canonical
   `descriptors.csv` / `.parquet` / `extraction_issues.csv` /
-  `extraction_manifest.json`, via temp-file + `os.replace`. A group
-  artifact whose plan hash or contract version does not match is refused,
-  not merged, and the manifest records which of the seven groups were
-  present, missing or refused.
+  `extraction_manifest.json`, via temp-file + `os.replace`. A group counts
+  as PRESENT only if its whole artifact is coherent: the manifest exists
+  and parses, it names THIS group and no other, its plan manifest hash and
+  descriptor contract version match, all three data files exist, each
+  one's SHA256 still equals the hash the manifest recorded at write time,
+  and every row in the table carries exactly this group. Anything short of
+  that is REFUSED — named in `groups_refused`, never half-merged and never
+  counted as present, because a canonical table that is quietly missing a
+  group's rows is indistinguishable from one where that group had nothing
+  to say. The aggregate manifest records which of the seven groups were
+  present, missing or refused, and the per-group hashes it verified.
 
 **Runtime reuse of production_v2 is READ-ONLY and exact.** The v2 results
 root is named on the command line, never in the plan. For each of the
@@ -482,6 +498,52 @@ overrides this: read the recorded job IDs, cancel them with
 `scancel`/`sacct` if the campaign is to be restarted, and move the
 manifest aside deliberately. A dry run writes no submission manifest, so
 it never blocks a later launch.
+
+**Acquisition is atomic.** The submission manifest is the DURABLE guard,
+but it only exists from just before the first `sbatch`; between "no
+manifest yet" and "manifest written" two launchers could each look, each
+see nothing, and each submit the whole campaign. For `--submit`, launch
+therefore takes an exclusive `.launch_claim.json` in the output root with
+`O_CREAT | O_EXCL` BEFORE any mutable preparation, recording purpose,
+state, hostname, pid, timestamp, plan manifest hash and profile hash. The
+loser of the race submits nothing and never touches the winner's claim.
+The durable guard is consulted first, so a second launch into an already
+submitted root is refused for the right reason and drops no claim into it.
+The claim is released only once `submission_manifest.json` is safely on
+disk (the durable guard has taken over) or journaling never started
+(nothing is in flight). A launcher that DIES before the manifest leaves a
+stale claim behind, deliberately: PRESAGE never deletes it and never
+guesses that the dead attempt submitted nothing. Blocking the next launch
+until a human has checked `squeue` is the safe failure. Dry runs take no
+claim.
+
+**Once submitted, the output directory is IMMUTABLE.** Queued array tasks
+read their bundle manifests from disk when they start, which can be hours
+after submission, so rewriting `bundles_*.json`, the `.sbatch` scripts,
+`render_summary.json` or `submission_plan.txt` would change the workload
+of jobs that are already in the queue. `render()` itself refuses when the
+output root records a real submission — which covers `launch --submit`,
+`launch --no-submit` and the standalone `presage ordering slurm-render`
+alike. Render into a different `--output`, or cancel the recorded jobs and
+move the campaign aside deliberately. A previous DRY RUN writes no
+submission manifest and so freezes nothing.
+
+**There is exactly one submission route.** `submission_plan.txt` describes
+the wave/dependency plan and what `launch --submit` will submit; it is an
+inspection and runbook artifact and emits no runnable `sbatch`. A
+copy-pastable shell equivalent would bypass the launch claim, the
+submission journal and the duplicate guard all at once, so it is not
+offered. Real submission goes through `presage ordering launch --submit`.
+
+**`presage ordering run-bundle` has no `--force`.** A verified reuse is a
+read-only symlink `<v3 results>/nodes/<id> -> <production_v2
+results>/nodes/<id>`, so recomputing an already-successful reused node
+would write THROUGH the symlink into the frozen v2 tree. v3 execution
+workers therefore always run with `force=False` and skip nodes that
+already succeeded. A future explicit repair workflow would first have to
+detach such a node into a local v3 directory; until it exists, refusing to
+recompute is the only safe rule. The generic production_v1/v2 runner's own
+force semantics are unchanged.
 
 ### Running it
 

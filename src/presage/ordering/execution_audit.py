@@ -301,28 +301,46 @@ def audit_execution(
             "recipe_bridge_values_computed", False
         ),
     }
-    if extraction is None:
+    # THE SEVEN DESCRIPTOR GROUPS ARE MANDATORY EXECUTION OUTPUTS.
+    #
+    # A campaign that computed every structure but could not assemble its
+    # descriptor product is NOT complete, and must not report itself as
+    # such. This is about producing the declared group ARTIFACT, not about
+    # the scientific status of individual rows: a `computed`, `unavailable`
+    # or `refused` descriptor VALUE is a legitimate result and never makes
+    # the campaign incomplete. A group that never wrote its artifact, or
+    # wrote one that cannot be trusted, is a hole in the deliverable.
+    if aggregation_error is not None:
+        add(
+            "descriptor_aggregation_failed",
+            "error",
+            "the canonical descriptor tables could not be assembled from the "
+            f"per-group artifacts: {aggregation_error}. The campaign has no "
+            "usable descriptor product until this is resolved.",
+        )
+    if declared_groups and extraction is None:
         add(
             "no_descriptor_extraction",
-            "warning",
-            "no v3 descriptor group artifact was found; the descriptor tables "
-            "were never written",
+            "error",
+            f"the frozen plan declares {len(declared_groups)} descriptor "
+            "group(s) but no group artifact was found at all; the descriptor "
+            "tables were never written",
         )
     elif missing:
         add(
             "descriptor_groups_missing",
-            "warning",
-            f"{len(missing)} of {len(declared_groups)} descriptor group(s) "
-            f"produced no artifact and are absent from the canonical table: "
-            f"{missing}",
+            "error",
+            f"{len(missing)} of {len(declared_groups)} MANDATORY descriptor "
+            f"group(s) produced no artifact and are absent from the canonical "
+            f"table: {missing}",
         )
     if (extraction or {}).get("groups_refused"):
         add(
             "descriptor_group_artifact_refused",
             "error",
-            "one or more descriptor group artifacts were extracted against a "
-            "different plan or contract version and were refused rather than "
-            f"merged: {(extraction or {}).get('groups_refused')}",
+            "one or more descriptor group artifacts failed their integrity "
+            "checks and were refused rather than merged: "
+            f"{(extraction or {}).get('groups_refused')}",
         )
 
     # --- Runtime reuse ------------------------------------------------------

@@ -41,6 +41,7 @@ from __future__ import annotations
 
 import json
 import os
+import socket
 import stat
 import subprocess
 from collections import Counter
@@ -65,7 +66,13 @@ from presage.ordering import store
 from presage.ordering.runtime_reuse import RUNTIME_REUSE_MANIFEST
 
 SUBMISSION_MANIFEST = "submission_manifest.json"
+# A transient, exclusively-created claim held for the duration of a real
+# launch. See `acquire_launch_claim`.
+LAUNCH_CLAIM = ".launch_claim.json"
 RENDER_SUMMARY = "render_summary.json"
+# A human-readable description of the wave/dependency plan. It is an
+# inspection artifact only: `presage ordering launch --submit` is the one
+# supported submission route, so this file emits no runnable sbatch.
 SUBMISSION_PLAN = "submission_plan.txt"
 EXECUTION_REPORT_JSON = "execution_report.json"
 
@@ -412,6 +419,15 @@ def render(
     Submits nothing. `sbatch_invoked` is recorded false so a dry run can be
     proven to have been a dry run.
 
+    REFUSES once the output root has been submitted. Queued array tasks
+    read their bundle manifest from this directory at RUN time, so
+    re-rendering after a real submission would silently change the
+    workload of jobs already sitting in Slurm -- a task could wake up and
+    execute a different set of nodes than the one it was queued for. This
+    guard lives here, in the one function that writes those files, so a
+    dry-run launch and a standalone `slurm-render` are covered by the same
+    rule as a second `launch --submit`.
+
     `results_root` is the ONE results tree: it is what the node disposition
     is computed against AND what every rendered script writes to. Letting
     the caller classify against one path while the jobs wrote to the
@@ -419,6 +435,7 @@ def render(
     work that was not.
     """
     assert_safe_output_root(output_root)
+    _refuse_rendering_over_a_submitted_campaign(output_root)
     output_root.mkdir(parents=True, exist_ok=True)
     manifest_root = output_root.resolve()
     reports = report_root or (results_root / "execution_report")
@@ -552,67 +569,77 @@ def _write_script(path: Path, text: str) -> None:
 def _submission_plan_text(
     jobs: list[WaveJob], audit_script: str, disposition: NodeDisposition
 ) -> str:
-    """A runbook for the MANUAL path, in real shell.
+    """A human-readable description of what `launch --submit` will submit.
 
-    `presage ordering launch --submit` does exactly this and records every
-    job ID in `submission_manifest.json`; this file exists so a human can
-    read what that would do, and submit it by hand if they prefer. The
-    dependency strings below capture real job IDs from `sbatch --parsable`
-    rather than naming scripts, because that is what Slurm needs.
+    This is deliberately NOT a script and deliberately emits no `sbatch`
+    commands. There is exactly one supported submission route, and it is
+    `presage ordering launch --submit`: it holds the exclusive launch claim,
+    journals every job ID to `submission_manifest.json` before and during
+    submission, and refuses to submit twice into the same output root. A
+    copy-pastable shell equivalent would bypass all three protections, so
+    this file describes the plan instead of offering a second way to run it.
     """
     lines = [
-        "#!/bin/bash",
-        "# PRESAGE v3 ordering-landscape submission plan",
-        "#",
-        "# `presage ordering launch --submit` performs exactly this and",
-        "# records every job ID in submission_manifest.json. This script is",
-        "# the manual equivalent, for reading or for submitting by hand.",
-        "#",
-        "# Every dependency is `afterany`, deliberately: a wave starts even",
-        "# when part of the wave before it failed, and each node then decides",
-        "# for itself whether its own prerequisites permit execution.",
-        "#",
-        f"# nodes reused from production_v2: {len(disposition.reused)}",
-        f"# nodes already complete:          {len(disposition.already_complete)}",
-        f"# nodes scheduled:                 {len(disposition.scheduled)}",
-        "set -euo pipefail",
+        "PRESAGE v3 ordering-landscape submission plan",
+        "=============================================",
+        "",
+        "This file describes the submission that `presage ordering launch",
+        "--submit` will perform. It is an inspection artifact, not a script:",
+        "it is not a supported way to submit this campaign by hand.",
+        "",
+        "Real submission goes through exactly one command:",
+        "",
+        "    presage ordering launch --submit",
+        "",
+        "Only that command takes the exclusive launch claim, journals every",
+        "job ID to submission_manifest.json before and during submission, and",
+        "refuses to submit a second time into this output root. Submitting",
+        "the .sbatch scripts by hand bypasses all three protections and can",
+        "queue this campaign twice.",
+        "",
+        "Node disposition",
+        "----------------",
+        f"  reused from production_v2: {len(disposition.reused)}",
+        f"  already complete:          {len(disposition.already_complete)}",
+        f"  scheduled:                 {len(disposition.scheduled)}",
+        "",
+        "Wave plan",
+        "---------",
+        "Every dependency is `afterany`, deliberately: a wave starts even",
+        "when part of the wave before it failed, and each node then decides",
+        "for itself whether its own prerequisites permit execution.",
         "",
     ]
     previous: list[str] = []
     for wave in sorted({job.wave for job in jobs}):
         wave_jobs = [job for job in jobs if job.wave == wave]
-        dependency = (
-            f" --dependency=afterany:{':'.join('${' + v + '}' for v in previous)}"
-            if previous
-            else ""
-        )
         lines.append(
-            f"# --- wave {wave}: {len(wave_jobs)} job(s), "
+            f"wave {wave:02d}: {len(wave_jobs)} job(s), "
             f"{sum(j.n_array_tasks for j in wave_jobs)} array task(s), "
-            f"{sum(j.n_nodes for j in wave_jobs)} node(s) ---"
+            f"{sum(j.n_nodes for j in wave_jobs)} node(s)"
         )
-        names: list[str] = []
-        for index, job in enumerate(wave_jobs):
-            variable = f"W{wave:02d}_J{index}"
-            names.append(variable)
+        depends = (
+            "starts immediately" if not previous else "afterany: " + ", ".join(previous)
+        )
+        lines.append(f"  waits on: {depends}")
+        for job in wave_jobs:
             lines.append(
-                f"{variable}=$(sbatch --parsable{dependency} {job.script_name})"
+                f"  {job.script_name}  "
+                f"[{job.stage} / {job.resource_class}] "
+                f"{job.n_array_tasks} array task(s), {job.n_nodes} node(s)"
             )
-        previous = names
+        previous = [job.script_name for job in wave_jobs]
         lines.append("")
-    audit_dependency = (
-        f" --dependency=afterany:{':'.join('${' + v + '}' for v in previous)}"
-        if previous
-        else ""
-    )
     lines.extend(
         [
-            "# --- final execution audit: ALWAYS submitted ---",
-            "# It repairs nothing. It writes execution_report.json and",
-            "# execution_report.md, and only then exits nonzero if the",
-            "# campaign is incomplete.",
-            f"AUDIT=$(sbatch --parsable{audit_dependency} {audit_script})",
-            'echo "final execution audit job: ${AUDIT}"',
+            "Final execution audit",
+            "---------------------",
+            f"  {audit_script}",
+            "  waits on: "
+            + ("afterany: " + ", ".join(previous) if previous else "nothing"),
+            "It is ALWAYS submitted, it repairs nothing, it writes",
+            "execution_report.json and execution_report.md, and only then",
+            "exits nonzero if the campaign is incomplete.",
         ]
     )
     return "\n".join(lines) + "\n"
@@ -730,6 +757,111 @@ def preflight(
 
     _require_no_prior_submission(report, output_root=output_root)
     return report
+
+
+def _refuse_rendering_over_a_submitted_campaign(output_root: Path) -> None:
+    """Refuse to rewrite the rendered artifacts of a submitted campaign.
+
+    A dry run leaves no submission manifest, so it never trips this; only
+    an output root that has really been submitted into is frozen.
+    """
+    previous = prior_submission(output_root)
+    if previous is None:
+        return
+    job_ids = [j for j in (previous.get("slurm_job_ids") or []) if j]
+    raise SubmissionRefused(
+        f"{output_root} has already been submitted "
+        f"(state={str(previous.get('state', 'unknown'))!r}, {len(job_ids)} "
+        "Slurm job id(s)), so its rendered scripts and bundle manifests are "
+        "IMMUTABLE. Queued array tasks read those bundle manifests at run "
+        "time: rewriting them would change the workload of jobs that are "
+        "already in the queue. Render into a different --output directory, "
+        "or cancel the recorded jobs and move this one aside deliberately."
+    )
+
+
+def acquire_launch_claim(
+    output_root: Path, *, plan_root: Path, profile_path: Path
+) -> Path:
+    """Take an EXCLUSIVE claim on this output root, atomically.
+
+    The submission manifest is the DURABLE duplicate guard, but it only
+    exists from just before the first `sbatch`. Between "no manifest yet"
+    and "manifest written" two launchers could each look, each see
+    nothing, and each submit the whole campaign -- 12,310 GPU nodes twice.
+    `O_CREAT | O_EXCL` closes that window: the filesystem decides which
+    process wins, and the loser never reaches any mutable preparation.
+
+    A claim left behind by a launcher that DIED is deliberately not
+    cleaned up automatically. Blocking the next launch and making a human
+    check `squeue` is the safe failure; guessing that the previous attempt
+    submitted nothing is not.
+    """
+    output_root.mkdir(parents=True, exist_ok=True)
+    path = output_root / LAUNCH_CLAIM
+    payload = {
+        "purpose": "exclusive claim held while a real v3 launch prepares and submits",
+        "state": "claimed",
+        "hostname": socket.gethostname(),
+        "pid": os.getpid(),
+        "claimed_at": datetime.now(UTC).isoformat(),
+        "plan_manifest_sha256": store.manifest_sha256(plan_root),
+        "profile_sha256": sha256_file(profile_path),
+        "note": (
+            "If this file is present and no launch is running, a previous "
+            "launcher died. Check the recorded plan/profile and `squeue` "
+            "before removing it: PRESAGE will not delete it for you."
+        ),
+    }
+    try:
+        handle = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o644)
+    except FileExistsError as exc:
+        existing: dict[str, Any] = {}
+        try:
+            existing = json.loads(path.read_text())
+        except (OSError, ValueError):  # pragma: no cover - unreadable claim
+            pass
+        submitted = prior_submission(output_root)
+        raise SubmissionRefused(
+            f"another launch already holds the claim on {output_root} "
+            f"({path.name}: host={existing.get('hostname')}, "
+            f"pid={existing.get('pid')}, claimed_at={existing.get('claimed_at')})."
+            + (
+                " A submission manifest is also present, so that launch "
+                "reached the point of submitting."
+                if submitted is not None
+                else " No submission manifest exists yet, so that launch "
+                "either is still preparing or died before submitting."
+            )
+            + " Nothing was submitted by this invocation. Check `squeue` and "
+            "remove the claim deliberately if it is stale."
+        ) from exc
+    with os.fdopen(handle, "w") as stream:
+        json.dump(payload, stream, indent=2, sort_keys=True)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return path
+
+
+def release_launch_claim(output_root: Path) -> None:
+    """Drop the transient claim. Only ever called when it is safe to."""
+    path = output_root / LAUNCH_CLAIM
+    try:
+        path.unlink()
+    except FileNotFoundError:  # pragma: no cover - already gone
+        pass
+
+
+def _finish_launch_claim(output_root: Path, *, started_journaling: bool) -> None:
+    """Release the claim once something durable has taken over, or nothing has.
+
+    Two safe cases: the submission manifest exists, so it is now the
+    duplicate guard; or journaling never began, so this invocation
+    submitted nothing and left nothing in flight. Anything else keeps the
+    claim.
+    """
+    if (output_root / SUBMISSION_MANIFEST).is_file() or not started_journaling:
+        release_launch_claim(output_root)
 
 
 def prior_submission(output_root: Path) -> dict[str, Any] | None:
@@ -907,6 +1039,80 @@ def launch(
     half-launched campaign that nobody can see is far worse than one that
     is recorded.
     """
+    # --- 0: for a REAL launch, take the exclusive claim FIRST.
+    #
+    # Before any mutable preparation, so two launchers racing the window
+    # between "no submission manifest yet" and "manifest written" cannot
+    # both proceed. A dry run mutates nothing irreversible and needs none.
+    if submit:
+        # The DURABLE guard is checked before the transient one, so a
+        # second launch is refused for the right reason and never leaves a
+        # claim file inside an output root that is already frozen.
+        guard = SafetyReport()
+        _require_no_prior_submission(guard, output_root=output_root)
+        if not guard.ok:
+            raise SubmissionRefused(
+                "refusing to submit the v3 campaign:\n  - "
+                + "\n  - ".join(guard.refusals)
+            )
+        acquire_launch_claim(
+            output_root, plan_root=plan_root, profile_path=profile_path
+        )
+    state = _LaunchState()
+    try:
+        result = _run_launch(
+            plan_root=plan_root,
+            nodes=nodes,
+            profile=profile,
+            profile_path=profile_path,
+            output_root=output_root,
+            results_root=results_root,
+            device=device,
+            report_root=report_root,
+            v2_results_root=v2_results_root,
+            reuse_mode=reuse_mode,
+            submit=submit,
+            state=state,
+        )
+    except Exception:
+        # An ORDINARY failure: validation, an unusable reuse source, a
+        # refused render, a partial submission. Whether the claim may go
+        # depends only on whether something durable now exists.
+        if submit:
+            _finish_launch_claim(
+                output_root, started_journaling=state.started_journaling
+            )
+        raise
+    # A BaseException (KeyboardInterrupt, SystemExit) deliberately does NOT
+    # release the claim: we no longer know what is in flight, and a claim
+    # that blocks the next launch is the safe answer.
+    if submit:
+        _finish_launch_claim(output_root, started_journaling=state.started_journaling)
+    return result
+
+
+@dataclass
+class _LaunchState:
+    """Whether this launch got far enough to write a submission manifest."""
+
+    started_journaling: bool = False
+
+
+def _run_launch(
+    *,
+    plan_root: Path,
+    nodes: list[WorkflowNodeSpec],
+    profile: SlurmProfile,
+    profile_path: Path,
+    output_root: Path,
+    results_root: Path,
+    device: str,
+    report_root: Path | None,
+    v2_results_root: Path | None,
+    reuse_mode: str,
+    submit: bool,
+    state: _LaunchState,
+) -> dict[str, Any]:
     # --- 1 + 2: the plan and the environment, before anything is touched.
     safety = preflight(
         plan_root=plan_root,
@@ -1057,6 +1263,7 @@ def launch(
 
     # Written BEFORE the first sbatch: from this instant on, a crash still
     # leaves evidence that this output root attempted a real submission.
+    state.started_journaling = True
     journal("submitting")
     try:
         for wave in sorted({job.wave for job in jobs}):

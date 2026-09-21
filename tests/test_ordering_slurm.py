@@ -8,6 +8,7 @@ that `sbatch` was not invoked at all.
 from __future__ import annotations
 
 import json
+import re
 import subprocess
 from pathlib import Path
 
@@ -242,11 +243,11 @@ def test_a_dry_run_invokes_no_sbatch_at_all(
     plan_text = (tmp_path / "slurm" / "submission_plan.txt").read_text()
     assert "afterany" in plan_text
     assert "afterok" not in plan_text
-    # The runbook is real shell: it captures job IDs, it does not name
-    # scripts where Slurm needs an ID.
-    assert "sbatch --parsable" in plan_text
-    assert "AUDIT=$(sbatch" in plan_text
-    assert "--dependency=afterany:${W00_J0}" in plan_text
+    # The plan describes the waves; it is NOT a second submission route.
+    # Script names still end in `.sbatch`, but no token *invokes* sbatch.
+    assert "sbatch" not in re.findall(r"[\w./-]+", plan_text)
+    assert "#!/bin/bash" not in plan_text
+    assert "presage ordering launch --submit" in plan_text
 
 
 # --- Safety gates ----------------------------------------------------------
@@ -1164,3 +1165,284 @@ def test_symlinked_overlap_is_still_caught(
             submit=True,
         )
     assert fake.calls == []
+
+
+# --- A submitted output root is immutable ----------------------------------
+#
+# Queued array tasks read their bundle manifests from disk when they start,
+# which can be hours after submission. Re-rendering into the same output
+# root would change the workload of jobs that are ALREADY in the queue, so
+# `render` itself refuses -- not just `launch`.
+
+
+def _byte_snapshot(root):
+    return {
+        str(p.relative_to(root)): (p.read_bytes(), p.stat().st_mtime_ns)
+        for p in sorted(root.rglob("*"))
+        if p.is_file()
+    }
+
+
+def _submitted_output(executed_ordering_v3, v3_profile, tmp_path, fake):
+    output, results = _pristine(tmp_path)
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert summary["sbatch_invoked"] is True
+    assert fake.calls
+    return output, results
+
+
+def test_a_render_over_a_submitted_output_root_is_refused(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _submitted_output(
+        executed_ordering_v3, v3_profile, tmp_path, fake
+    )
+    before = _byte_snapshot(output)
+    submitted = len(fake.calls)
+
+    with pytest.raises(SubmissionRefused, match="IMMUTABLE"):
+        render(
+            plan_root=executed_ordering_v3["plan_root"],
+            nodes=executed_ordering_v3["nodes"],
+            profile=load_slurm_profile(v3_profile),
+            output_root=output,
+            results_root=results,
+        )
+    assert _byte_snapshot(output) == before
+    assert len(fake.calls) == submitted
+
+
+def test_a_no_submit_launch_over_a_submitted_output_root_is_refused(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """`--no-submit` is not a safe way to "just re-render" a live campaign."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _submitted_output(
+        executed_ordering_v3, v3_profile, tmp_path, fake
+    )
+    before = _byte_snapshot(output)
+    submitted = len(fake.calls)
+
+    with pytest.raises(SubmissionRefused, match="IMMUTABLE"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert _byte_snapshot(output) == before
+    assert len(fake.calls) == submitted
+
+
+def test_rendering_after_a_dry_run_is_still_allowed(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """A dry run writes no submission manifest, so it freezes nothing."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert fake.calls == []
+    render(
+        plan_root=executed_ordering_v3["plan_root"],
+        nodes=executed_ordering_v3["nodes"],
+        profile=load_slurm_profile(v3_profile),
+        output_root=output,
+        results_root=results,
+    )
+    summary = _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert summary["sbatch_invoked"] is True
+
+
+# --- The exclusive launch claim --------------------------------------------
+#
+# The submission manifest is the DURABLE guard, but it only exists from
+# just before the first sbatch. The claim closes the window before it.
+
+
+def _claim(output):
+    return output / v3_slurm.LAUNCH_CLAIM
+
+
+def test_only_one_process_can_take_the_launch_claim(
+    executed_ordering_v3, v3_profile, tmp_path
+):
+    output, _results = _pristine(tmp_path)
+    first = v3_slurm.acquire_launch_claim(
+        output, plan_root=executed_ordering_v3["plan_root"], profile_path=v3_profile
+    )
+    assert first.is_file()
+    payload = json.loads(first.read_text())
+    assert payload["state"] == "claimed"
+    assert payload["pid"] and payload["hostname"]
+    assert payload["plan_manifest_sha256"] and payload["profile_sha256"]
+
+    with pytest.raises(SubmissionRefused, match="already holds the claim"):
+        v3_slurm.acquire_launch_claim(
+            output,
+            plan_root=executed_ordering_v3["plan_root"],
+            profile_path=v3_profile,
+        )
+    assert json.loads(first.read_text()) == payload
+
+
+def test_a_pre_existing_claim_refuses_the_launch_with_zero_sbatch(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    output.mkdir(parents=True)
+    _claim(output).write_text(json.dumps({"hostname": "gpu042", "pid": 4242}))
+
+    with pytest.raises(SubmissionRefused, match="already holds the claim"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert fake.calls == []
+    assert not (output / SUBMISSION_MANIFEST).exists()
+    # The loser never removes the winner's claim.
+    assert json.loads(_claim(output).read_text())["pid"] == 4242
+
+
+def test_a_normal_launch_leaves_a_manifest_and_no_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert (output / SUBMISSION_MANIFEST).is_file()
+    assert not _claim(output).exists()
+
+
+def test_a_partial_launch_leaves_a_manifest_and_no_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The durable guard exists, so the transient one has done its job."""
+    fake = _FakeSbatch(fail_at=2)
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    with pytest.raises(SubmissionRefused, match="PARTIAL SUBMISSION"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert json.loads((output / SUBMISSION_MANIFEST).read_text())["state"] == "partial"
+    assert not _claim(output).exists()
+
+
+def test_a_validation_failure_before_any_sbatch_releases_the_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Nothing was submitted and nothing is in flight: do not block forever."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+
+    def boom(**_kwargs):
+        raise SubmissionRefused("synthetic render refusal")
+
+    monkeypatch.setattr(v3_slurm, "render", boom)
+    with pytest.raises(SubmissionRefused, match="synthetic render refusal"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert fake.calls == []
+    assert not (output / SUBMISSION_MANIFEST).exists()
+    assert not _claim(output).exists()
+
+
+def test_a_launcher_that_dies_before_journaling_leaves_a_blocking_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """A stale claim is the SAFE outcome: block, never guess."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+
+    def die(**_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(v3_slurm, "render", die)
+    with pytest.raises(KeyboardInterrupt):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert fake.calls == []
+    assert not (output / SUBMISSION_MANIFEST).exists()
+    assert _claim(output).is_file()
+
+    # And it blocks the next launch rather than silently re-submitting.
+    monkeypatch.undo()
+    monkeypatch.setattr(subprocess, "run", fake)
+    with pytest.raises(SubmissionRefused, match="already holds the claim"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert fake.calls == []
+    assert _claim(output).is_file()
+
+
+def test_a_crash_after_journaling_is_guarded_by_the_manifest(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """Once the manifest is durable it owns the guard; the claim may go."""
+    fake = _FakeSbatch(fail_at=1)
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    with pytest.raises(SubmissionRefused, match="PARTIAL SUBMISSION"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert (output / SUBMISSION_MANIFEST).is_file()
+    assert not _claim(output).exists()
+    submitted = len(fake.calls)
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert len(fake.calls) == submitted
+
+
+def test_a_dry_run_needs_no_claim_and_leaves_none(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=False)
+    assert fake.calls == []
+    assert not _claim(output).exists()
+
+
+def test_a_second_launch_is_refused_by_the_manifest_not_left_a_claim(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    """The durable guard is consulted BEFORE the claim is ever created."""
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _pristine(tmp_path)
+    _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    assert not _claim(output).exists()
+    with pytest.raises(SubmissionRefused, match="already records a real submission"):
+        _launch(executed_ordering_v3, v3_profile, output, results, submit=True)
+    # No claim was dropped into an output root that is already frozen.
+    assert not _claim(output).exists()
+
+
+def test_the_slurm_render_cli_refuses_over_a_submitted_output_root(
+    executed_ordering_v3, v3_profile, tmp_path, monkeypatch
+):
+    from typer.testing import CliRunner
+
+    from presage.ordering.cli import ordering_app
+
+    fake = _FakeSbatch()
+    monkeypatch.setattr(subprocess, "run", fake)
+    output, results = _submitted_output(
+        executed_ordering_v3, v3_profile, tmp_path, fake
+    )
+    before = _byte_snapshot(output)
+
+    result = CliRunner().invoke(
+        ordering_app,
+        [
+            "slurm-render",
+            "--root",
+            str(executed_ordering_v3["plan_root"]),
+            "--profile",
+            str(v3_profile),
+            "--output",
+            str(output),
+            "--results-root",
+            str(results),
+        ],
+    )
+    assert result.exit_code == 1
+    assert "RENDER REFUSED" in result.output
+    assert "IMMUTABLE" in result.output
+    assert _byte_snapshot(output) == before

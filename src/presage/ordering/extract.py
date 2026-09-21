@@ -4302,6 +4302,109 @@ def _write_tables(root: Path, frame: pd.DataFrame, issue_frame: pd.DataFrame) ->
     _atomic_replace(root / ISSUES_CSV, lambda p: issue_frame.to_csv(p, index=False))
 
 
+# The three data files a group artifact must carry, hashed at write time
+# and re-verified at aggregation so "immutable artifact" is an integrity
+# statement rather than a directory convention.
+ARTIFACT_DATA_FILES: tuple[str, ...] = (
+    DESCRIPTORS_CSV,
+    DESCRIPTORS_PARQUET,
+    ISSUES_CSV,
+)
+
+
+class GroupArtifactRefused(Exception):
+    """This group's artifact is not trustworthy and is not merged."""
+
+
+def _artifact_hashes(directory: Path) -> dict[str, str]:
+    from presage.ingest.hashing import sha256_file
+
+    return {
+        name: sha256_file(directory / name)
+        for name in ARTIFACT_DATA_FILES
+        if (directory / name).is_file()
+    }
+
+
+def _load_group_artifact(
+    *,
+    directory: Path,
+    group: str,
+    plan_hash: str,
+    contract_version: int,
+) -> tuple[dict[str, Any], pd.DataFrame, pd.DataFrame]:
+    """One group's artifact, or a refusal explaining why it is not usable.
+
+    A group counts as PRESENT only when its artifact is internally
+    coherent: the manifest parses and names this very group, it was
+    produced against this plan and this contract version, all three data
+    files exist with the content hashes the manifest recorded, and every
+    row in the table really belongs to this group. Anything short of that
+    is refused rather than half-merged, because a canonical table that is
+    quietly missing a group's rows is indistinguishable from one where
+    that group had nothing to say.
+    """
+    from presage.ingest.hashing import sha256_file
+
+    manifest_path = directory / EXTRACTION_MANIFEST
+    if not manifest_path.is_file():
+        raise GroupArtifactRefused(f"no {EXTRACTION_MANIFEST} under {directory}")
+    try:
+        payload: dict[str, Any] = json.loads(manifest_path.read_text())
+    except ValueError as exc:
+        raise GroupArtifactRefused(f"unreadable group manifest: {exc}") from exc
+
+    recorded_group = payload.get("descriptor_group")
+    if recorded_group != group:
+        raise GroupArtifactRefused(
+            f"the manifest in {directory.name}/ names descriptor group "
+            f"{recorded_group!r}, not {group!r}"
+        )
+    if payload.get("plan_manifest_sha256") != plan_hash:
+        raise GroupArtifactRefused(
+            "the group artifact was extracted against a different frozen "
+            f"plan ({payload.get('plan_manifest_sha256')} != {plan_hash})"
+        )
+    if int(payload.get("descriptor_contract_version", -1)) != contract_version:
+        raise GroupArtifactRefused(
+            "the group artifact was extracted against descriptor contract "
+            f"version {payload.get('descriptor_contract_version')}, not "
+            f"{contract_version}"
+        )
+    absent = [n for n in ARTIFACT_DATA_FILES if not (directory / n).is_file()]
+    if absent:
+        raise GroupArtifactRefused(
+            f"the group artifact is missing {absent}; a manifest without its "
+            "tables is not a usable artifact"
+        )
+    expected = payload.get("artifact_sha256")
+    if not isinstance(expected, dict) or set(expected) != set(ARTIFACT_DATA_FILES):
+        raise GroupArtifactRefused(
+            "the group manifest records no content hashes for its data "
+            "files, so the artifact cannot be shown to be intact"
+        )
+    drifted = [
+        name
+        for name in ARTIFACT_DATA_FILES
+        if sha256_file(directory / name) != expected[name]
+    ]
+    if drifted:
+        raise GroupArtifactRefused(
+            f"these group artifact files changed after they were written: {drifted}"
+        )
+
+    rows = pd.read_csv(directory / DESCRIPTORS_CSV)
+    if not rows.empty:
+        foreign = sorted(set(rows["descriptor_group"]) - {group})
+        if foreign:
+            raise GroupArtifactRefused(
+                f"the artifact of group {group!r} contains rows belonging to "
+                f"{foreign}; a group artifact must hold only its own rows"
+            )
+    issues = pd.read_csv(directory / ISSUES_CSV)
+    return payload, rows, issues
+
+
 def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[str, Any]:
     """Merge every per-group artifact into the canonical tables. ONCE.
 
@@ -4311,10 +4414,10 @@ def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[st
     same set of group artifacts produces byte-identical canonical output.
 
     This ASSEMBLES; it computes no descriptor and repairs no science,
-    which is why the terminal execution audit is allowed to run it. A
-    group artifact whose plan hash or contract version does not match the
-    plan being aggregated against is REFUSED rather than merged, so a
-    stale directory cannot quietly contaminate the table.
+    which is why the terminal execution audit is allowed to run it. Every
+    group artifact is validated for internal coherence first (see
+    `_load_group_artifact`); anything that fails is REFUSED and named,
+    never merged and never silently counted as present.
     """
     output_root = results_root / DESCRIPTORS_DIRNAME
     groups_root = output_root / GROUPS_DIRNAME
@@ -4337,33 +4440,24 @@ def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[st
 
     for group in declared:
         directory = groups_root / group_slug(group)
-        manifest_path = directory / EXTRACTION_MANIFEST
-        if not manifest_path.is_file():
+        if not directory.exists():
+            # Never ran. Reported as MISSING, which is distinct from a
+            # group that ran and produced something untrustworthy.
             continue
-        payload = json.loads(manifest_path.read_text())
-        if payload.get("plan_manifest_sha256") != plan_hash:
-            refused[group] = (
-                "the group artifact was extracted against a different frozen "
-                f"plan ({payload.get('plan_manifest_sha256')} != {plan_hash})"
+        try:
+            payload, rows, issues = _load_group_artifact(
+                directory=directory,
+                group=group,
+                plan_hash=plan_hash,
+                contract_version=contract_version,
             )
+        except GroupArtifactRefused as exc:
+            refused[group] = str(exc)
             continue
-        if int(payload.get("descriptor_contract_version", -1)) != contract_version:
-            refused[group] = (
-                "the group artifact was extracted against descriptor contract "
-                f"version {payload.get('descriptor_contract_version')}, not "
-                f"{contract_version}"
-            )
-            continue
-        table = directory / DESCRIPTORS_CSV
-        if table.is_file():
-            rows = pd.read_csv(table)
-            if not rows.empty:
-                frames.append(rows)
-        issues_path = directory / ISSUES_CSV
-        if issues_path.is_file():
-            recorded = pd.read_csv(issues_path)
-            if not recorded.empty:
-                issue_frames.append(recorded)
+        if not rows.empty:
+            frames.append(rows)
+        if not issues.empty:
+            issue_frames.append(issues)
         present.append(group)
         group_manifests[group] = payload
 
@@ -4389,12 +4483,18 @@ def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[st
         for key, value in base.items()
         if key
         not in {
+            # Per-GROUP identity and integrity fields: meaningless, and
+            # actively misleading, on the merged canonical manifest.
             "descriptor_group",
+            "descriptor_group_slug",
+            "artifact_sha256",
+            "artifact_data_files",
             "groups_extracted_this_pass",
             "n_rows",
             "n_computed",
             "n_unavailable",
             "n_refused",
+            "n_issues",
             "by_contract_descriptor",
             "extracted_at",
             "output_root",
@@ -4416,6 +4516,10 @@ def aggregate_group_artifacts(*, plan_root: Path, results_root: Path) -> dict[st
             ),
             "groups_declared": declared,
             "groups_present": present,
+            "group_artifact_sha256": {
+                group: payload.get("artifact_sha256")
+                for group, payload in sorted(group_manifests.items())
+            },
             "groups_missing": [g for g in declared if g not in present],
             "groups_refused": refused,
             "n_groups_declared": len(declared),
@@ -4486,6 +4590,9 @@ def _write(
             if "descriptor_group" in issue_frame.columns
             else issue_frame
         )
+        # Tables first, THEN the manifest that hashes them: the manifest
+        # is the artifact's completion marker, and it can only claim
+        # hashes for bytes that are already on disk.
         _write_tables(directory, rows_here, issues_here)
         written.append(
             _group_manifest(
@@ -4550,6 +4657,11 @@ def _group_manifest(
         # which is the only thing allowed to touch the shared tables.
         "descriptor_group": group,
         "descriptor_group_slug": group_slug(group),
+        # Content hashes of the three data files written just above, so
+        # aggregation can prove the artifact is the one this manifest
+        # describes rather than trusting the directory.
+        "artifact_sha256": _artifact_hashes(directory),
+        "artifact_data_files": list(ARTIFACT_DATA_FILES),
         "groups_extracted_this_pass": [group],
         "groups_extracted": [group],
         "n_issues": int(len(issue_frame)),

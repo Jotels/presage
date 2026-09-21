@@ -1452,3 +1452,155 @@ def test_a_full_manual_extraction_still_produces_the_canonical_tables(
     assert (root / "extraction_manifest.json").is_file()
     assert report["n_groups_present"] == len(OWNED_BY_GROUP)
     assert set(report["groups_present"]) == set(OWNED_BY_GROUP)
+
+
+# --- Per-group artifact integrity ------------------------------------------
+#
+# A group directory is only trusted if it is internally coherent: the right
+# manifest, for the right plan, for the right contract, for THIS group, with
+# all three data files present and byte-identical to what the manifest
+# recorded when it was written. Anything else is REFUSED, never merged and
+# never counted as present, because a silently short canonical table is
+# indistinguishable from a correct one.
+
+
+def _merge(executed_ordering_v3, results_root):
+    from presage.ordering.extract import aggregate_group_artifacts
+
+    return aggregate_group_artifacts(
+        plan_root=executed_ordering_v3["plan_root"], results_root=results_root
+    )
+
+
+def _one_group(executed_ordering_v3, tmp_path):
+    results_root = tmp_path / "results"
+    group = sorted(OWNED_BY_GROUP)[0]
+    _extract_group(executed_ordering_v3, results_root, group)
+    return results_root, group, _group_dir(results_root, group)
+
+
+def _rewrite_manifest(directory, **changes):
+    path = directory / "extraction_manifest.json"
+    payload = json.loads(path.read_text())
+    payload.update(changes)
+    path.write_text(json.dumps(payload))
+    return payload
+
+
+@pytest.mark.parametrize(
+    "missing", ["descriptors.csv", "descriptors.parquet", "extraction_issues.csv"]
+)
+def test_a_group_missing_a_data_file_is_refused_not_present(
+    executed_ordering_v3, tmp_path, missing
+):
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    (directory / missing).unlink()
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert missing in merged["groups_refused"][group]
+    assert merged["groups_present"] == []
+    assert merged["n_rows"] == 0
+
+
+def test_a_group_with_no_manifest_is_refused(executed_ordering_v3, tmp_path):
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    (directory / "extraction_manifest.json").unlink()
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_with_an_unparseable_manifest_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    (directory / "extraction_manifest.json").write_text("{not json")
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_manifest_naming_a_different_group_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    """A directory-vs-manifest disagreement means the artifact is misfiled."""
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    other = sorted(OWNED_BY_GROUP)[1]
+    _rewrite_manifest(directory, descriptor_group=other)
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_from_a_different_contract_version_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    _rewrite_manifest(directory, descriptor_contract_version=999)
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_whose_table_changed_after_writing_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    """Content hashes recorded at write time catch post-hoc edits."""
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    table = directory / "descriptors.csv"
+    table.write_text(table.read_text() + "\n")
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert "changed after they were written" in merged["groups_refused"][group]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_manifest_without_recorded_hashes_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    _rewrite_manifest(directory, artifact_sha256={})
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert merged["groups_present"] == []
+
+
+def test_a_group_carrying_a_foreign_groups_rows_is_refused(
+    executed_ordering_v3, tmp_path
+):
+    """Even with consistent hashes, rows must all belong to this group."""
+    from presage.ingest.hashing import sha256_file
+
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    other = sorted(OWNED_BY_GROUP)[1]
+    frame = pd.read_csv(directory / "descriptors.csv")
+    frame.loc[frame.index[0], "descriptor_group"] = other
+    frame.to_csv(directory / "descriptors.csv", index=False)
+    frame.to_parquet(directory / "descriptors.parquet", index=False)
+    payload = json.loads((directory / "extraction_manifest.json").read_text())
+    payload["artifact_sha256"] = {
+        name: sha256_file(directory / name) for name in payload["artifact_sha256"]
+    }
+    (directory / "extraction_manifest.json").write_text(json.dumps(payload))
+
+    merged = _merge(executed_ordering_v3, results_root)
+    assert group in merged["groups_refused"]
+    assert other in merged["groups_refused"][group]
+    assert merged["groups_present"] == []
+
+
+def test_a_healthy_group_records_hashes_for_all_three_data_files(
+    executed_ordering_v3, tmp_path
+):
+    from presage.ingest.hashing import sha256_file
+    from presage.ordering.extract import ARTIFACT_DATA_FILES
+
+    results_root, group, directory = _one_group(executed_ordering_v3, tmp_path)
+    payload = json.loads((directory / "extraction_manifest.json").read_text())
+    assert set(payload["artifact_sha256"]) == set(ARTIFACT_DATA_FILES)
+    for name in ARTIFACT_DATA_FILES:
+        assert payload["artifact_sha256"][name] == sha256_file(directory / name)
+    merged = _merge(executed_ordering_v3, results_root)
+    assert merged["groups_present"] == [group]
+    assert merged["groups_refused"] == {}
+    assert merged["group_artifact_sha256"][group] == payload["artifact_sha256"]
