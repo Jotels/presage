@@ -25,12 +25,19 @@ from typing import Any
 
 import yaml
 
+from presage.campaign import keys as campaign_keys
 from presage.campaign.nodes import build_node
 from presage.campaign.plan import CampaignPlan, relax_params
 from presage.ordering.caps import CampaignCapExceeded, enforce_caps
 from presage.ordering.config import load_ordering_config
+from presage.ensemble.surface.disordered import (
+    build_disordered_candidate,
+    facet_label,
+    resolve_layers,
+)
+from presage.ordering.geometry import pair_distance
 from presage.ordering.inputs import ForbiddenInputError, InputLedger
-from presage.ordering.parents import build_all_parents
+from presage.ordering.parents import ParentSpec, PreviewParent, build_all_parents
 from presage.ordering.plan import (
     HypothesisRecord,
     OrderingPlan,
@@ -86,6 +93,7 @@ class RumplingResponsePlanner(_Planner):
             probe_spec.get("environment_on_all_probe_states", True)
         )
         self.single_adsorbates = dict(probe_spec.get("single_adsorbates") or {})
+        self.deep_arm = dict(probe_spec.get("deep_slab_arm") or {})
 
         bad = [c for c in self.probe_classes if c not in self.config.single_swaps.classes]
         if bad:
@@ -94,6 +102,273 @@ class RumplingResponsePlanner(_Planner):
             )
         if self.probe_rep < 0:
             raise ValueError("probe_representative_index must be >= 0")
+
+    def build_deep_slab_parents(self) -> list[PreviewParent]:
+        """Build an explicit extended-depth structural arm.
+
+        The inherited production slabs have five metal layers with the bottom
+        two fixed.  This arm uses the same deterministic builder and
+        substitution rules but a taller frozen recipe, so production can
+        rematerialize it on the same relaxed bulk lattice constants.
+        """
+        spec = self.deep_arm
+        if not spec.get("enabled", False):
+            return []
+
+        size = tuple(int(v) for v in spec.get("size", [4, 4, 10]))
+        if len(size) != 3 or size[2] < 6:
+            raise ValueError("deep_slab_arm.size must define at least 6 layers")
+        expected = int(spec.get("expected_metal_atoms", size[0] * size[1] * size[2]))
+        fixed_count = int(spec.get("fixed_layer_count", 2))
+        if fixed_count != int(self.surface.constraints.disordered_fixed_layer_count):
+            raise ValueError(
+                "deep_slab_arm.fixed_layer_count must match the inherited "
+                "surface constraint so preview and production semantics agree"
+            )
+
+        layouts = int(spec.get("layouts", 1))
+        xs = [float(x) for x in spec.get("x_Mo", [])]
+        facets = list(spec.get("facets") or [])
+        parents: list[PreviewParent] = []
+
+        for facet in facets:
+            lattice = str(facet["lattice"])
+            miller = tuple(int(v) for v in facet["miller"])
+            if lattice not in ("fcc", "bcc"):
+                raise ValueError(f"deep slab lattice must be fcc/bcc, got {lattice!r}")
+
+            base_cfg = (
+                self.surface.disordered_fcc
+                if lattice == "fcc"
+                else self.surface.disordered_bcc
+            )
+            deep_cfg = base_cfg.model_copy(
+                update={
+                    "size": size,
+                    "expected_metal_atoms": expected,
+                }
+            )
+
+            for x in xs:
+                for layout in range(layouts):
+                    candidate = build_disordered_candidate(
+                        lattice=lattice,
+                        miller=miller,
+                        x_Mo=x,
+                        replicate=layout,
+                        config=self.surface,
+                        bulk_config=self.bulk,
+                        surface_config=deep_cfg,
+                        layout_attempt=0,
+                    )
+                    layers = resolve_layers(
+                        candidate.atoms,
+                        self.surface,
+                        n_expected=size[2],
+                    )
+                    sid = portable_from_ase(candidate.atoms).structure_id
+                    label = f"{lattice}({facet_label(miller)})"
+                    row = {
+                        "family": candidate.family,
+                        "facet_label": label,
+                        "lattice_family": lattice,
+                        "generator_config_json": json.dumps(candidate.config_payload),
+                        "fixed_layer_count": fixed_count,
+                        "termination_index": None,
+                        "parent_bulk_structure_id": None,
+                    }
+                    # Root keys in production_v2 do not encode slab depth.
+                    # Prefix this arm explicitly so a 10-layer hypothesis can
+                    # never alias the inherited 5-layer root at the same
+                    # lattice/facet/composition/layout.
+                    root_key = (
+                        f"surface/deep10/{label}/x{x:.4f}/"
+                        f"rep{layout}/bulk_like"
+                    )
+                    parents.append(
+                        PreviewParent(
+                            spec=ParentSpec(
+                                tier="depth_arm",
+                                lattice=lattice,
+                                facet_label=label,
+                                miller=miller,
+                                x_Mo=x,
+                                layout=layout,
+                                stepped=False,
+                            ),
+                            atoms=candidate.atoms,
+                            layers=layers,
+                            fixed_layer_count=fixed_count,
+                            root_key=root_key,
+                            root_recipe=campaign_keys.root_materialization_recipe(row),
+                            preview_structure_id=sid,
+                            layout_attempt=0,
+                            n_layers=size[2],
+                            config_payload=dict(candidate.config_payload),
+                        )
+                    )
+        return parents
+
+    def plan_depth_resolved_swaps(
+        self,
+        parent: PreviewParent,
+        parent_relax: str,
+    ) -> None:
+        """Swap every mobile-layer pair explicitly, plus lateral controls.
+
+        Surface depth d=0 is the top metal layer, d=1 the second layer, etc.
+        For each pair d1<d2 we retain both Mo-up and Mo-down perturbations.
+        Within each layer we also retain lateral Ni/Mo reordering.  When many
+        atom pairs realize the same depth/direction hypothesis, the nearest
+        and farthest pairs are kept to span local versus nonlocal perturbation.
+        """
+        if parent.spec.tier != "depth_arm":
+            return
+
+        requested = int(
+            self.deep_arm.get("representatives_per_layer_pair_direction", 2)
+        )
+        if requested not in (1, 2):
+            raise ValueError(
+                "deep_slab_arm currently supports 1 or 2 representatives "
+                "(nearest, or nearest+farthest)"
+            )
+
+        symbols = parent.atoms.get_chemical_symbols()
+        depth_layers = list(reversed(parent.mobile_layers))
+
+        def choose_pairs(
+            ni_pool: list[int],
+            mo_pool: list[int],
+        ) -> list[tuple[int, int, float, str]]:
+            pairs = [
+                (ni, mo, float(pair_distance(parent.atoms, ni, mo)))
+                for ni in ni_pool
+                for mo in mo_pool
+                if ni != mo and symbols[ni] == "Ni" and symbols[mo] == "Mo"
+            ]
+            if not pairs:
+                return []
+            pairs.sort(key=lambda p: (round(p[2], 8), p[0], p[1]))
+            chosen = [(pairs[0][0], pairs[0][1], pairs[0][2], "near")]
+            if requested == 2:
+                far = pairs[-1]
+                if far[:2] != pairs[0][:2]:
+                    chosen.append((far[0], far[1], far[2], "far"))
+            return chosen
+
+        jobs: list[
+            tuple[int, int, str, list[tuple[int, int, float, str]]]
+        ] = []
+
+        # Lateral chemical ordering at each exact depth.
+        for d, layer in enumerate(depth_layers):
+            jobs.append((d, d, "lateral", choose_pairs(layer, layer)))
+
+        # Every vertical pair in both directions.
+        for shallow in range(len(depth_layers)):
+            for deep in range(shallow + 1, len(depth_layers)):
+                upper = depth_layers[shallow]
+                lower = depth_layers[deep]
+                jobs.append(
+                    (
+                        shallow,
+                        deep,
+                        "Mo_up",
+                        choose_pairs(upper, lower),
+                    )
+                )
+                # For Mo-down, Ni starts deeper and Mo starts shallower.
+                jobs.append(
+                    (
+                        shallow,
+                        deep,
+                        "Mo_down",
+                        choose_pairs(lower, upper),
+                    )
+                )
+
+        for shallow, deep, direction, reps in jobs:
+            if not reps:
+                self.omit(
+                    "depth_swap_not_constructible",
+                    f"{parent.spec.label}: depth d{shallow}-d{deep} "
+                    f"{direction} has no valid Ni/Mo pair",
+                    facet_label=parent.spec.facet_label,
+                    x_Mo=parent.spec.x_Mo,
+                    role=f"d{shallow}_d{deep}_{direction}",
+                )
+                continue
+
+            for rep_index, (ni, mo, separation, locality) in enumerate(reps):
+                class_label = f"depth_d{shallow}_d{deep}_{direction}"
+                key = (
+                    f"{parent.root_key}/depthswap:"
+                    f"d{shallow}-d{deep}:{direction}:r{rep_index}"
+                )
+                recipe = {
+                    "kind": "ordering_swap",
+                    "swap_class": class_label,
+                    "swap_kind": (
+                        "lateral_depth_resolved"
+                        if direction == "lateral"
+                        else "vertical_depth_resolved"
+                    ),
+                    "swaps": [
+                        {
+                            "ni_index": ni,
+                            "mo_index": mo,
+                            "ni_layer_role": f"surface_depth_{(
+                                shallow if direction != 'Mo_down' else deep
+                            )}",
+                            "mo_layer_role": f"surface_depth_{(
+                                deep if direction != 'Mo_down' else shallow
+                            )}",
+                        }
+                    ],
+                    "preserve_total_composition": True,
+                    "preserve_fixed_substrate_chemistry": True,
+                    "require_recorded_species_at_indices": True,
+                    "derive_from": "relaxed_production_parent",
+                    "selection": "depth_pair_nearest_farthest_v4",
+                    "representative_index": rep_index,
+                }
+                record = self.hypothesis(
+                    HypothesisRecord(
+                        hypothesis_key=key,
+                        tier=parent.spec.tier,
+                        purpose="single_swap_landscape",
+                        family="ordering_swap",
+                        parent_key=parent.root_key,
+                        **self._parent_record_fields(parent),
+                        swap_class=class_label,
+                        swap_kind=recipe["swap_kind"],
+                        representative_index=rep_index,
+                        role=f"d{shallow}_d{deep}_{direction}_{locality}",
+                        control_hypothesis_key=parent.root_key,
+                        structural_json=json.dumps(
+                            {
+                                "surface_depth_shallow": shallow,
+                                "surface_depth_deep": deep,
+                                "direction": direction,
+                                "locality": locality,
+                                "ni_index": ni,
+                                "mo_index": mo,
+                                "pair_separation_A": round(separation, 6),
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                )
+                self._derived_triplet(
+                    key=key,
+                    recipe=recipe,
+                    parent=parent,
+                    parent_relax=parent_relax,
+                    record=record,
+                    family="ordering_swap",
+                    subtype=class_label,
+                )
 
     def comprehensive_probe_states(
         self,
@@ -316,6 +591,7 @@ class RumplingResponsePlanner(_Planner):
                         "facet_label": issue.facet_label,
                     }
                 )
+        parents.extend(self.build_deep_slab_parents())
         parents.sort(key=lambda p: p.root_key)
 
         upstream_for = self.plan_bulk(parents)
@@ -329,6 +605,7 @@ class RumplingResponsePlanner(_Planner):
 
             enumerations = self.plan_single_swaps(parent, parent_relax)
             self.plan_double_swaps(parent, parent_relax, enumerations)
+            self.plan_depth_resolved_swaps(parent, parent_relax)
 
             if parent.spec.tier in self.probe_tiers:
                 states = self.comprehensive_probe_states(parent, enumerations)
