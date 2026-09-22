@@ -1,0 +1,47 @@
+# Companion scientific scope for scripts/build_rumpling_response_v4.py.
+#
+# This file is read through the same anti-leakage InputLedger as the main
+# ordering config and its SHA256 is therefore frozen in campaign provenance.
+schema_version: 1
+
+probe_tiers: [core]
+
+# The expensive catalytic arm uses the canonical structurally selected
+# representative (rep0) from every A-H class. The clean ordering landscape in
+# the main config separately keeps three representatives/class.
+probe_swap_classes: [A, B, C, D, E, F, G, H]
+probe_representative_index: 0
+include_parent: true
+
+# Dry Volmer uses the inherited PR4 pair selector:
+#   initial = adsorbed intact H2O*
+#   final   = co-adsorbed H* + OH*
+# Two dry pairs/state are requested in the main campaign config.
+
+# Add isolated H* and OH* at the SAME first Volmer pair's sites so later
+# structural analysis can separate H, OH, coadsorption and H2O effects.
+single_adsorbates:
+  enabled: true
+  volmer_pair_index: 0
+  species:
+    H: h_site
+    OH: water_site
+
+# Apply O-covered + explicit-water environment arms to every probed state,
+# rather than only parent / enriched / depleted representatives.
+environment_on_all_probe_states: true
+
+# Scientific analysis axes that this one-shot raw-data campaign is intended
+# to support after execution. They do not affect node construction.
+intended_posthoc_axes:
+  - composition_resolved_rumpling_landscape
+  - vertical_vs_lateral_ordering_susceptibility
+  - depth_resolved_top_second_deeper_response
+  - local_vs_global_rumpling_and_displacement_fields
+  - ordering_energy_vs_rumpling_coupling
+  - dry_H2O_vs_H_plus_OH_rumpling
+  - isolated_H_vs_isolated_OH_rumpling
+  - oxygen_coverage_dependence
+  - explicit_water_packing_dependence
+  - solvated_volmer_initial_vs_final_response
+  - lattice_and_facet_generalization
