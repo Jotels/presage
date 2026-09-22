@@ -1,0 +1,493 @@
+#!/usr/bin/env python3
+"""Build the one-shot rumpling-response v4 campaign.
+
+This deliberately leaves the frozen v3 planner untouched. It subclasses the
+existing planner only to broaden WHICH already-planned A-H ordering states
+receive catalytic/environment probes, and to add isolated H*/OH* controls.
+Every calculation still uses the frozen v3/v2 node, materialization and UMA
+execution machinery.
+
+Scientific choices live in:
+  configs/rumpling_response_v4.yaml
+  configs/rumpling_response_v4_probe.yaml
+
+Neither file may read outcomes/results; both are recorded by the same
+anti-leakage InputLedger used by v3.
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+from collections import Counter
+from pathlib import Path
+from typing import Any
+
+import yaml
+
+from presage.campaign.nodes import build_node
+from presage.campaign.plan import CampaignPlan, relax_params
+from presage.ordering.caps import CampaignCapExceeded, enforce_caps
+from presage.ordering.config import load_ordering_config
+from presage.ordering.inputs import ForbiddenInputError, InputLedger
+from presage.ordering.parents import build_all_parents
+from presage.ordering.plan import (
+    HypothesisRecord,
+    OrderingPlan,
+    _Planner,
+    load_plan_inputs,
+)
+from presage.ordering.probes import OrderingState, parent_state, plan_volmer_pairs
+from presage.ordering.reuse import classify_reuse
+from presage.ordering.store import OrderingPlanExistsError, write_ordering_plan
+from presage.ordering.swaps import apply_swap_events
+from presage.structures.model import portable_from_ase
+
+
+def _resolve(base: Path, path: Path) -> Path:
+    return path if path.is_absolute() else base / path
+
+
+def _load_probe_spec(
+    path: Path,
+    *,
+    ledger: InputLedger,
+    base: Path,
+) -> dict[str, Any]:
+    resolved = _resolve(base, path)
+    recorded = ledger.record(resolved, "rumpling_response_v4_probe_config")
+    payload = yaml.safe_load(recorded.read_text())
+    if not isinstance(payload, dict):
+        raise ValueError(f"{path} did not contain a YAML mapping")
+    if int(payload.get("schema_version", -1)) != 1:
+        raise ValueError("rumpling-response probe schema_version must be 1")
+    return payload
+
+
+class RumplingResponsePlanner(_Planner):
+    """v3 execution semantics with comprehensive A-H interface coverage."""
+
+    def __init__(
+        self,
+        inputs: Any,
+        ledger: InputLedger,
+        probe_spec: dict[str, Any],
+    ) -> None:
+        super().__init__(inputs, ledger)
+        self.probe_spec = probe_spec
+
+        self.probe_tiers = set(map(str, probe_spec.get("probe_tiers", ["core"])))
+        self.probe_classes = list(
+            map(str, probe_spec.get("probe_swap_classes", self.config.single_swaps.classes))
+        )
+        self.probe_rep = int(probe_spec.get("probe_representative_index", 0))
+        self.include_parent = bool(probe_spec.get("include_parent", True))
+        self.environment_all = bool(
+            probe_spec.get("environment_on_all_probe_states", True)
+        )
+        self.single_adsorbates = dict(probe_spec.get("single_adsorbates") or {})
+
+        bad = [c for c in self.probe_classes if c not in self.config.single_swaps.classes]
+        if bad:
+            raise ValueError(
+                f"probe_swap_classes contains classes absent from single_swaps: {bad}"
+            )
+        if self.probe_rep < 0:
+            raise ValueError("probe_representative_index must be >= 0")
+
+    def comprehensive_probe_states(
+        self,
+        parent: Any,
+        enumerations: dict[str, Any],
+    ) -> list[OrderingState]:
+        states: list[OrderingState] = []
+        if self.include_parent:
+            states.append(parent_state(parent))
+
+        for swap_class in self.probe_classes:
+            enumeration = enumerations.get(swap_class)
+            reps = [] if enumeration is None else list(enumeration.representatives)
+            if len(reps) <= self.probe_rep:
+                reason = (
+                    f"class {swap_class} has {len(reps)} structurally distinct "
+                    f"representative(s); probe requested index {self.probe_rep}"
+                )
+                states.append(
+                    OrderingState(
+                        role=f"swap_{swap_class}_r{self.probe_rep}",
+                        parent=parent,
+                        event=None,
+                        atoms=parent.atoms,
+                        preview_structure_id=parent.preview_structure_id,
+                        omission_reason=reason,
+                    )
+                )
+                continue
+
+            event = reps[self.probe_rep]
+            atoms = apply_swap_events(
+                parent.atoms,
+                [event],
+                fixed_indices=parent.fixed_indices,
+            )
+            states.append(
+                OrderingState(
+                    role=f"swap_{swap_class}_r{self.probe_rep}",
+                    parent=parent,
+                    event=event,
+                    atoms=atoms,
+                    preview_structure_id=portable_from_ase(atoms).structure_id,
+                )
+            )
+        return states
+
+    def plan_environment(
+        self,
+        parent: Any,
+        states: list[OrderingState],
+    ) -> None:
+        """Apply the inherited O/water suite to ALL selected A-H probe states."""
+        if not self.environment_all:
+            return super().plan_environment(parent, states)
+        if not self._in_environment_subset(parent):
+            return
+
+        for state in states:
+            if state.omission_reason is not None:
+                self.omit(
+                    "environment_state_unavailable",
+                    f"{parent.spec.label}: environment state {state.role} omitted -- "
+                    f"{state.omission_reason}",
+                    facet_label=parent.spec.facet_label,
+                    x_Mo=parent.spec.x_Mo,
+                    role=state.role,
+                )
+                continue
+            state_key = self._state_key(state)
+            state_relax = self.state_relax[state_key]
+            self._plan_oxygen(parent, state, state_key, state_relax)
+            self._plan_water(parent, state, state_key, state_relax)
+
+    def plan_single_adsorbates(
+        self,
+        parent: Any,
+        states: list[OrderingState],
+    ) -> None:
+        """Add isolated H* and OH* controls at the first Volmer pair's sites."""
+        if not self.single_adsorbates.get("enabled", False):
+            return
+
+        pair_index = int(self.single_adsorbates.get("volmer_pair_index", 0))
+        species = dict(self.single_adsorbates.get("species") or {})
+        if not species:
+            return
+
+        protocol = self.campaign_config.relaxation.surface_relax
+
+        for state in states:
+            if state.omission_reason is not None:
+                continue
+
+            state_key = self._state_key(state)
+            state_relax = self.state_relax[state_key]
+            pair_plan = plan_volmer_pairs(
+                state,
+                surface=self.surface,
+                max_pairs=pair_index + 1,
+            )
+            if not pair_plan.available or len(pair_plan.pairs) <= pair_index:
+                self.omit(
+                    "single_adsorbate_site_unavailable",
+                    f"{parent.spec.label} state {state.role}: no Volmer pair "
+                    f"{pair_index} from which to define isolated H/OH sites",
+                    facet_label=parent.spec.facet_label,
+                    x_Mo=parent.spec.x_Mo,
+                    role=state.role,
+                )
+                continue
+
+            water_site, h_site = pair_plan.pairs[pair_index]
+            site_by_role = {
+                "water_site": water_site,
+                "h_site": h_site,
+            }
+
+            for adsorbate, site_role in species.items():
+                if site_role not in site_by_role:
+                    raise ValueError(
+                        f"single adsorbate {adsorbate}: unknown site role {site_role!r}"
+                    )
+                site = site_by_role[site_role]
+                rep = int(site.representative_index)
+                key = (
+                    f"{state_key}/single_ads:{adsorbate}@"
+                    f"{site.local_chemistry_class}:r{rep}"
+                )
+                recipe = {
+                    "kind": "adsorbate_state",
+                    "adsorbate": str(adsorbate),
+                    "site_class": site.local_chemistry_class,
+                    "site_representative_index": rep,
+                    "require_exact_site_class_match": True,
+                    "derive_from": "relaxed_production_parent",
+                }
+                record = self.hypothesis(
+                    HypothesisRecord(
+                        hypothesis_key=key,
+                        tier=parent.spec.tier,
+                        purpose="dry_volmer_probe",
+                        family="adsorbate_state",
+                        parent_key=state_key,
+                        **self._parent_record_fields(parent),
+                        swap_class=state.swap_class,
+                        ordering_state_role=state.role,
+                        environment=f"single_{adsorbate}",
+                        pair_index=pair_index,
+                        structural_json=json.dumps(
+                            {
+                                "adsorbate": str(adsorbate),
+                                "site_role": site_role,
+                                "site_class": site.local_chemistry_class,
+                                "site_representative_index": rep,
+                                "volmer_pair_index": pair_index,
+                            },
+                            sort_keys=True,
+                        ),
+                    )
+                )
+                common = self._provenance(
+                    parent,
+                    family="adsorbate_state",
+                    subtype=f"single_{adsorbate}",
+                    estimated_atoms=len(state.atoms) + (2 if adsorbate == "OH" else 1),
+                )
+                materialize = self.add(
+                    build_node(
+                        hypothesis_key=f"{key}/materialize",
+                        stage="E",
+                        node_kind="interface_materialize",
+                        workflow_kind="materialize",
+                        upstream_node_ids=[state_relax],
+                        workflow_params={
+                            "substitution_policy": self.substitution,
+                            "require_exact_site_class_match": True,
+                        },
+                        materialization_recipe=recipe,
+                        **common,
+                    ),
+                    record=record,
+                )
+                self.add(
+                    build_node(
+                        hypothesis_key=f"{key}/relax",
+                        stage="E",
+                        node_kind="interface_relax",
+                        workflow_kind="relaxation",
+                        upstream_node_ids=[materialize.node_id],
+                        workflow_params=relax_params(protocol),
+                        checkpoint=self.uma.checkpoint,
+                        task_name=self.uma.interface_task,
+                        **common,
+                    ),
+                    record=record,
+                )
+
+    def run(self) -> OrderingPlan:
+        """Base v3 run, changing only the Stage-E state coverage."""
+        parents, parent_issues = build_all_parents(
+            self.config,
+            surface=self.surface,
+            bulk=self.bulk,
+            bulk_table=self.inputs.v2_bulk_table,
+            ledger=self.ledger,
+        )
+        for issue in parent_issues:
+            self.builder.issue(
+                issue.code,
+                issue.severity,
+                issue.message,
+                details={"facet_label": issue.facet_label, "x_Mo": issue.x_Mo},
+            )
+            if issue.severity != "info":
+                self.omissions.append(
+                    {
+                        "code": issue.code,
+                        "message": issue.message,
+                        "facet_label": issue.facet_label,
+                    }
+                )
+        parents.sort(key=lambda p: p.root_key)
+
+        upstream_for = self.plan_bulk(parents)
+        relax_by_key = self.plan_roots(parents, upstream_for)
+
+        committed_nebs = 0
+        for parent in parents:
+            parent_relax = relax_by_key.get(parent.root_key)
+            if parent_relax is None:
+                continue
+
+            enumerations = self.plan_single_swaps(parent, parent_relax)
+            self.plan_double_swaps(parent, parent_relax, enumerations)
+
+            if parent.spec.tier in self.probe_tiers:
+                states = self.comprehensive_probe_states(parent, enumerations)
+                self.plan_volmer_on_states(parent, states)
+                self.plan_single_adsorbates(parent, states)
+                self.plan_environment(parent, states)
+
+            committed_nebs += self.plan_migration(parent, parent_relax)
+
+        committed_nebs += self.plan_oxygen_conditioned_migration(
+            clean_nebs=committed_nebs
+        )
+        if committed_nebs > self.config.migration.max_committed_nebs:
+            raise CampaignCapExceeded(
+                f"REFUSING: {committed_nebs} migration NEBs exceed "
+                f"migration.max_committed_nebs="
+                f"{self.config.migration.max_committed_nebs}"
+            )
+
+        self.plan_descriptors()
+
+        nodes = self.builder.nodes
+        caps = enforce_caps(
+            nodes,
+            n_hypotheses=len(self.hypotheses),
+            caps=self.config.caps,
+        )
+        reuse = classify_reuse(nodes, self.inputs.v2_reference)
+
+        for provenance in self.provenance:
+            decision = reuse.decisions.get(provenance.node_id)
+            if decision is not None:
+                provenance.reused_from_v2 = decision.reused
+                provenance.similar_not_identical_to_v2 = (
+                    decision.similar_not_identical
+                )
+
+        for node in nodes:
+            decision = reuse.decisions.get(node.node_id)
+            if decision is not None and decision.similar_not_identical:
+                self.builder.issue(
+                    "v2_similar_not_identical",
+                    "warning",
+                    f"{node.hypothesis_key}: a v2 node shares this hypothesis key "
+                    "but not this node ID; planned as NEW work, not reused",
+                    node=node,
+                )
+
+        errors = [i for i in self.builder.issues if i.severity == "error"]
+        campaign = CampaignPlan(
+            nodes=nodes,
+            dependencies=self.builder.dependencies,
+            issues=self.builder.issues,
+        )
+        campaign.manifest = {
+            "n_errors": len(errors),
+            "purpose_counts": dict(
+                Counter(p.purpose for p in self.provenance)
+            ),
+        }
+
+        return OrderingPlan(
+            campaign=campaign,
+            hypotheses=list(self.hypotheses.values()),
+            provenance=self.provenance,
+            reuse=reuse,
+            caps=caps,
+            inputs=self.inputs,
+            ledger=self.ledger,
+            omissions=self.omissions,
+            parents=parents,
+        )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument(
+        "--config",
+        type=Path,
+        default=Path("configs/rumpling_response_v4.yaml"),
+    )
+    parser.add_argument(
+        "--probe-config",
+        type=Path,
+        default=Path("configs/rumpling_response_v4_probe.yaml"),
+    )
+    parser.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+    )
+    args = parser.parse_args()
+
+    base = Path.cwd()
+    config_path = _resolve(base, args.config)
+    if not config_path.is_file():
+        raise SystemExit(f"config not found: {config_path}")
+
+    config = load_ordering_config(config_path)
+    ledger = InputLedger(
+        tuple(config.anti_leakage.forbidden_input_path_fragments)
+    )
+
+    try:
+        probe_spec = _load_probe_spec(
+            args.probe_config,
+            ledger=ledger,
+            base=base,
+        )
+        inputs = load_plan_inputs(
+            config,
+            ledger=ledger,
+            base=base,
+        )
+        plan = RumplingResponsePlanner(
+            inputs,
+            ledger,
+            probe_spec,
+        ).run()
+        manifest = write_ordering_plan(
+            root=args.output,
+            plan=plan,
+            config_path=config_path,
+            force=args.force,
+        )
+    except (
+        CampaignCapExceeded,
+        ForbiddenInputError,
+        FileNotFoundError,
+        OrderingPlanExistsError,
+        ValueError,
+    ) as exc:
+        raise SystemExit(f"rumpling-response v4 planning refused: {exc}") from exc
+
+    counts = manifest["counts"]
+    caps = manifest["caps"]
+
+    print("PRESAGE rumpling-response v4 plan")
+    print("=================================")
+    print(f"nodes:                 {manifest['n_nodes']}")
+    print(f"hypotheses:            {manifest['n_hypotheses']}")
+    print(
+        f"GPU nodes:             {caps['n_gpu_nodes']} / "
+        f"{caps['limits']['max_total_gpu_nodes']} cap"
+    )
+    print(f"reused v2 nodes:       {manifest['reuse']['n_reused_nodes']}")
+    print(f"new GPU nodes:         {counts['total_gpu_nodes_new']}")
+    print(f"issues:                {manifest['n_issues']}")
+    print(f"output root:           {args.output}")
+    print()
+    print(
+        "Planning read no outcomes/results and ran no UMA calculation. "
+        "The probe companion YAML is recorded in inputs_read with its SHA256."
+    )
+
+
+if __name__ == "__main__":
+    main()
