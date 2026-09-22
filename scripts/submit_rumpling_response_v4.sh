@@ -10,6 +10,7 @@ set -euo pipefail
 #   PROFILE=/path/to/slurm_profile.yaml
 #   RUNTIME=/home/scratch12/jels/presage/runtime/rumpling_response_v4
 #   V2_RESULTS_ROOT=/path/to/frozen/production_v2/results
+#   V3_RESULTS_ROOT=/path/to/completed/ordering_v3/results
 
 REPO="$(git rev-parse --show-toplevel)"
 cd "$REPO"
@@ -85,6 +86,31 @@ if [ -z "${V2_RESULTS_ROOT:-}" ] && [ -d /home/scratch12/jels/presage/runtime ];
   )"
 fi
 
+# Exact-ID reuse from the completed ordering-landscape v3 run. This is
+# independent of production_v2 reuse: it only avoids recomputing nodes whose
+# scientific/execution identity is byte-for-byte the same in the new plan.
+if [ -z "${V3_RESULTS_ROOT:-}" ]; then
+  for p in \
+    /home/scratch12/jels/presage/runtime/ordering_landscape_v3_effective/results \
+    /home/scratch12/jels/presage/runtime/ordering_landscape_v3/results
+  do
+    if [ -d "$p/nodes" ]; then
+      V3_RESULTS_ROOT="$p"
+      break
+    fi
+  done
+fi
+
+if [ -z "${V3_RESULTS_ROOT:-}" ] && [ -d /home/scratch12/jels/presage/runtime ]; then
+  nodes_dir="$(
+    find /home/scratch12/jels/presage/runtime -maxdepth 4 -type d -name nodes \
+      -path '*ordering_landscape_v3*' -print 2>/dev/null | sort | head -n 1
+  )"
+  if [ -n "$nodes_dir" ]; then
+    V3_RESULTS_ROOT="$(dirname "$nodes_dir")"
+  fi
+fi
+
 echo "Rumpling-response v4"
 echo "===================="
 echo "repo:         $REPO"
@@ -96,6 +122,11 @@ if [ -n "${V2_RESULTS_ROOT:-}" ]; then
   echo "v2 reuse:     $V2_RESULTS_ROOT"
 else
   echo "v2 reuse:     not found (safe; exact old nodes will be recomputed)"
+fi
+if [ -n "${V3_RESULTS_ROOT:-}" ]; then
+  echo "v3 reuse:     $V3_RESULTS_ROOT"
+else
+  echo "v3 reuse:     not found (safe; matching v3 nodes will be recomputed)"
 fi
 echo
 
@@ -109,7 +140,7 @@ fi
 
 # 1) Freeze the scientific plan once.
 if [ ! -f "$PLAN_ROOT/campaign_manifest.json" ]; then
-  echo "[1/3] Building frozen campaign plan..."
+  echo "[1/4] Building frozen campaign plan..."
   PYTHONPATH=src uv run --frozen python scripts/build_rumpling_response_v4.py \
     --config "$CONFIG" \
     --probe-config "$PROBE_CONFIG" \
@@ -117,20 +148,87 @@ if [ ! -f "$PLAN_ROOT/campaign_manifest.json" ]; then
     >"$LOG_ROOT/build.log" 2>&1
   tail -n 20 "$LOG_ROOT/build.log"
 else
-  echo "[1/3] Frozen plan already exists; leaving it untouched."
+  echo "[1/4] Frozen plan already exists; leaving it untouched."
 fi
 
 # 2) Independent identity/DAG/anti-leakage audit.
 echo
-echo "[2/3] Auditing frozen plan..."
+echo "[2/4] Auditing frozen plan..."
 PYTHONPATH=src uv run --frozen presage ordering audit \
   --root "$PLAN_ROOT" \
   >"$LOG_ROOT/audit.log" 2>&1
 tail -n 20 "$LOG_ROOT/audit.log"
 
-# 3) Official launch route: reuse/render/check/sbatch the entire DAG.
+# 3) Reuse exact successful v3 nodes when available.
 echo
-echo "[3/3] Submitting full DAG..."
+echo "[3/4] Reusing exact completed v3 nodes when possible..."
+if [ -n "${V3_RESULTS_ROOT:-}" ] && [ -d "$V3_RESULTS_ROOT/nodes" ]; then
+  PLAN_ROOT="$PLAN_ROOT" RESULTS_ROOT="$RESULTS_ROOT" V3_RESULTS_ROOT="$V3_RESULTS_ROOT" \
+  uv run --frozen python - <<'PY' >"$LOG_ROOT/v3_exact_reuse.log" 2>&1
+import csv
+import json
+import os
+from pathlib import Path
+
+plan_root = Path(os.environ["PLAN_ROOT"])
+results_root = Path(os.environ["RESULTS_ROOT"])
+source_root = Path(os.environ["V3_RESULTS_ROOT"])
+
+with (plan_root / "workflow_nodes.csv").open(newline="") as handle:
+    planned = {row["node_id"] for row in csv.DictReader(handle)}
+
+target_nodes = results_root / "nodes"
+target_nodes.mkdir(parents=True, exist_ok=True)
+
+linked = 0
+already = 0
+not_success = 0
+
+for node_id in sorted(planned):
+    source = source_root / "nodes" / node_id
+    marker = source / "node_result.json"
+    if not marker.is_file():
+        continue
+    try:
+        payload = json.loads(marker.read_text())
+    except Exception:
+        continue
+    if payload.get("node_id") != node_id or payload.get("state") != "success":
+        not_success += 1
+        continue
+
+    target = target_nodes / node_id
+    if (target / "node_result.json").is_file():
+        already += 1
+        continue
+    if target.is_symlink() or target.exists():
+        # Never overwrite a local partial/non-empty result directory.
+        continue
+    target.symlink_to(source.resolve(), target_is_directory=True)
+    linked += 1
+
+manifest = {
+    "identity_rule": "exact_node_id_equality",
+    "source_results_root": str(source_root),
+    "planned_node_count": len(planned),
+    "linked_successful_nodes": linked,
+    "already_present_nodes": already,
+    "non_successful_source_matches": not_success,
+    "source_mutated": False,
+}
+(results_root / "v3_exact_reuse.json").write_text(
+    json.dumps(manifest, indent=2, sort_keys=True)
+)
+print(json.dumps(manifest, indent=2, sort_keys=True))
+PY
+  cat "$LOG_ROOT/v3_exact_reuse.log"
+else
+  echo "No completed v3 result tree detected; skipping this optional reuse step."
+fi
+
+# 4) Official launch route: v2 reuse/render/check/sbatch the entire DAG.
+echo
+echo "[4/4] Submitting full DAG..."
 
 LAUNCH=(
   uv run --frozen presage ordering launch
