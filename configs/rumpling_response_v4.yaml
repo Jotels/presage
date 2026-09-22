@@ -1,0 +1,206 @@
+# PRESAGE rumpling-response v4.
+#
+# PURPOSE
+# -------
+# One-shot, outcome-informed hypothesis-GENERATING UMA campaign following the
+# historical v3 result that sustained HER performance contains a strong signal
+# in differential top-layer rumpling under subsurface Ni/Mo ordering.
+#
+# The expensive calculation campaign is deliberately broad. Descriptor choice
+# is deferred until AFTER the structures/energies exist. The planner itself
+# remains unable to read outcomes or previous descriptor-association files.
+#
+# The companion file configs/rumpling_response_v4_probe.yaml declares which
+# already-planned ordering states receive the comprehensive catalytic probe
+# suite. It is recorded in the plan input ledger by the custom builder.
+#
+# Composition resolution:
+#   * core fcc(111), bcc(110): x_Mo = 0.05 ... 0.90 in exact 0.025 increments
+#     (1 atom in the inherited 40-atom SQS; 2 atoms in the 80-metal slab).
+#   * cross-facet arm: x_Mo = 0.10 ... 0.90 in 0.05 increments.
+#
+# Full catalytic/environment probes are applied to the CORE parents only, but
+# to the parent + representative-0 of EVERY A-H swap class. Clean ordering
+# coverage is broader still: three structural representatives per class on
+# core facets and two on cross facets.
+#
+# This campaign intentionally disables metastability and migration NEBs:
+# they are not needed to answer the rumpling-response question and would spend
+# compute on a different mechanism. Energy-rumpling coupling comes directly
+# from matched relaxed ordering-state energies.
+#
+schema_version: 1
+campaign_name: rumpling_response_v4
+
+motivation: >-
+  Comprehensive mapping of clean, adsorbate-bound and solvated surface
+  corrugation responses to Ni/Mo chemical ordering, across dense composition,
+  lattice, layout, swap-class and environment axes. The campaign was motivated
+  by retrospective historical-outcome analysis and is hypothesis-generating.
+
+anti_leakage:
+  experiment_outcomes_read: false
+  her_performance_labels_used: false
+  targets_optimized_against_performance: false
+  new_uma_results_read_during_planning: false
+  forbidden_input_path_fragments:
+    - outcomes
+    - descriptor_associations
+    - evaluation_v1
+    - evaluation/
+    - legacy_experiments
+    - posthoc
+    - catbot_legacy_data
+    - /results/
+    - descriptors.csv
+    - experiment_descriptors
+
+inherits:
+  production_campaign_config: configs/production_campaign_v2.yaml
+  surface_ensemble_config: configs/surface_ensemble_v2.yaml
+  bulk_ensemble_config: configs/bulk_ensemble_v2.yaml
+
+reuse:
+  v2_plan_root: .presage_runtime/production_v2/campaign
+  v2_bulk_ensemble_root: .presage_runtime/production_v2/ensembles/bulk
+  ordered_parent_structures_root: data/ensembles/bulk
+  identity_rule: exact_node_id_equality
+  require_v2_plan: true
+
+# 4 x 4 x 5 = 80 metal atoms. Every 0.025 is exactly two slab atoms.
+core_grid:
+  - lattice: fcc
+    miller: [1, 1, 1]
+    tier: core
+    layouts: 4
+    x_Mo: &dense_core_x
+      [0.05, 0.075, 0.10, 0.125, 0.15, 0.175, 0.20, 0.225, 0.25, 0.275,
+       0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50, 0.525,
+       0.55, 0.575, 0.60, 0.625, 0.65, 0.675, 0.70, 0.725, 0.75, 0.775,
+       0.80, 0.825, 0.85, 0.875, 0.90]
+  - lattice: bcc
+    miller: [1, 1, 0]
+    tier: core
+    layouts: 4
+    x_Mo: *dense_core_x
+
+# Generalization arm. The custom v4 probe planner leaves these as clean
+# ordering landscapes (no full water/Volmer Cartesian expansion).
+cross_facet_grid:
+  - {lattice: fcc, miller: [1, 0, 0], tier: cross_facet, layouts: 2,
+     x_Mo: &cross_x [0.10, 0.15, 0.20, 0.25, 0.30, 0.35, 0.40, 0.45, 0.50,
+                     0.55, 0.60, 0.65, 0.70, 0.75, 0.80, 0.85, 0.90]}
+  - {lattice: fcc, miller: [1, 1, 0], tier: cross_facet, layouts: 2,
+     x_Mo: *cross_x}
+  - {lattice: bcc, miller: [1, 0, 0], tier: cross_facet, layouts: 2,
+     x_Mo: *cross_x}
+  - {lattice: fcc, miller: [2, 1, 1], tier: cross_facet, layouts: 2, stepped: true,
+     x_Mo: *cross_x}
+
+ordered_anchors:
+  - {phase: Ni3Mo, miller: [1, 0, 1], termination_index: 0}
+  - {phase: Ni3Mo, miller: [1, 1, 1], termination_index: 0}
+  - {phase: Ni4Mo, miller: [0, 0, 1], termination_index: 0}
+  - {phase: Ni4Mo, miller: [1, 1, 0], termination_index: 0}
+
+new_bulk:
+  sqs_replicates: 6
+
+# Clean structural landscape: intentionally broader than catalytic probing.
+single_swaps:
+  classes: [A, B, C, D, E, F, G, H]
+  core_representatives_per_class: 3
+  cross_facet_representatives_per_class: 2
+  ordered_anchor_representatives_per_class: 2
+  coordination_cutoff_factor: 1.2
+  representative_selection: structural_energy_blind_v3
+  plan_single_point_on_unrelaxed: true
+  plan_positions_only_relaxation: true
+
+# Retain a modest cooperativity arm. It is cheap relative to the interface
+# campaign and gives later access to non-additive rumpling/ordering responses.
+double_swaps:
+  enabled: true
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+  layouts: [0, 1]
+  same_class_classes: [A, C, E, F]
+  mixed_pairs: [[A, G], [C, G], [E, H], [F, H]]
+  grammar: [same_class_nearby, same_class_separated, mixed_vertical_lateral]
+
+# The custom builder applies these dry Volmer settings to parent + A-H rep0.
+# volmer_initial = intact H2O*; volmer_final = co-adsorbed H* + OH*.
+her_probes:
+  enabled: true
+  mo_enriching_preference: [A, B]
+  mo_depleting_preference: [C, D]
+  top_lateral_class: G
+  subsurface_lateral_class: H
+  volmer_pairs_per_state: 2
+  include_parent_control: true
+
+# The custom builder applies this environment suite to parent + A-H rep0 at
+# EVERY dense core composition and all four layouts.
+environment:
+  enabled: true
+  x_Mo: *dense_core_x
+  layouts: [0, 1, 2, 3]
+  # Kept schema-compatible; the v4 builder deliberately probes all A-H states.
+  ordering_states: [parent, mo_enriched, mo_depleted]
+  oxygen_states: [low, high]
+  water_packings: 3
+  solvated_volmer_pairs_per_state: 1
+  solvated_volmer_packings: [0, 1, 2]
+
+# Not part of this campaign's expensive question.
+migration:
+  enabled: false
+  x_Mo: [0.20, 0.40, 0.60]
+  layouts: [0]
+  migrating_species: [Ni, Mo]
+  vacancy_species_rule: opposite_of_migrating
+  mechanisms: [surface_lateral, subsurface_to_surface]
+  max_committed_nebs: 0
+
+oxygen_conditioned_migration:
+  enabled: false
+  max_events: 0
+  x_Mo: [0.20, 0.40, 0.60]
+  facets: ["fcc(111)", "bcc(110)"]
+  mechanisms: [surface_lateral, subsurface_to_surface]
+  migrating_species: [Ni, Mo]
+  oxygen_state: low
+  selection: balanced_round_robin_structural_v3
+  explicit_water_nebs_enabled: false
+
+metastability:
+  enabled: false
+  sqs_parent_realizations: 3
+  include_v2_covered_compositions: true
+  modes: [volume_compressed, volume_expanded, rattled, strained_rattled]
+
+# This is intentionally a large campaign. Refuse rather than silently trim.
+caps:
+  max_total_gpu_nodes: 100000
+  max_neb_nodes: 0
+  max_generated_hypotheses: null
+  max_relaxations: null
+
+thermal_accessibility:
+  temperatures_K: [300.0, 350.0, 400.0, 500.0, 600.0]
+  label: sampled_accessibility_proxy
+  same_composition_only: true
+
+scientific_provenance:
+  informed_by_retrospective_historical_observations: true
+  historical_outcome_files_readable_by_planner: false
+  historical_outcome_files_readable_by_execution: false
+  historical_outcome_files_readable_by_descriptor_generation: false
+  refitting_v3_descriptors_against_historical_outcomes_is_exploratory_only: true
+  prospective_loom_validation_required: true
+  mechanistic_chain:
+    - "bath composition and deposition conditions"
+    - "Ni/Mo vertical and lateral chemical ordering"
+    - "clean-surface differential rumpling susceptibility"
+    - "H2O*, H*+OH*, O-covered and explicit-water structural response"
+    - "local displacement fields and energy-rumpling coupling"
+    - "activity hypotheses (historical exploratory; prospective validation required)"
