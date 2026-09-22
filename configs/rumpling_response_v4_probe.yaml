@@ -10,7 +10,19 @@ probe_tiers: [core]
 # representative (rep0) from every A-H class. The clean ordering landscape in
 # the main config separately keeps three representatives/class.
 probe_swap_classes: [A, B, C, D, E, F, G, H]
-probe_representative_index: 0
+# Rep0 of every class gets the full catalytic/environment suite. Because E/H
+# are the two classes implicated by the historical analysis, their second
+# independent structural representatives get the same suite as a built-in
+# robustness check.
+probe_representative_indices_by_class:
+  A: [0]
+  B: [0]
+  C: [0]
+  D: [0]
+  E: [0, 1]
+  F: [0]
+  G: [0]
+  H: [0, 1]
 include_parent: true
 
 # Dry Volmer uses the inherited PR4 pair selector:
