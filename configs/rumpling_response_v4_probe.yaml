@@ -45,3 +45,26 @@ intended_posthoc_axes:
   - explicit_water_packing_dependence
   - solvated_volmer_initial_vs_final_response
   - lattice_and_facet_generalization
+
+
+# Dedicated extended-depth arm. The normal inherited slabs have five metal
+# layers with the bottom two fixed, so "deeper" otherwise means only the third
+# mobile layer. This arm builds 10-layer slabs (bottom two fixed, eight mobile)
+# and explicitly swaps every pair of mobile layer depths in both Mo-up and
+# Mo-down directions. Two deterministic lateral realizations (nearest/farthest
+# valid pair) are retained when available.
+deep_slab_arm:
+  enabled: true
+  size: [4, 4, 10]
+  expected_metal_atoms: 160
+  fixed_layer_count: 2
+  layouts: 1
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+  facets:
+    - {lattice: fcc, miller: [1, 1, 1]}
+    - {lattice: bcc, miller: [1, 1, 0]}
+  layer_pair_policy: all_mobile_layer_pairs
+  directions: [Mo_up, Mo_down]
+  representatives_per_layer_pair_direction: 2
+  representative_policy: nearest_and_farthest_pair
+  catalytic_probes: false
