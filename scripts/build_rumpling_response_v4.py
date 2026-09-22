@@ -87,7 +87,17 @@ class RumplingResponsePlanner(_Planner):
         self.probe_classes = list(
             map(str, probe_spec.get("probe_swap_classes", self.config.single_swaps.classes))
         )
-        self.probe_rep = int(probe_spec.get("probe_representative_index", 0))
+        fallback_rep = int(probe_spec.get("probe_representative_index", 0))
+        raw_reps = probe_spec.get("probe_representative_indices_by_class")
+        if raw_reps is None:
+            self.probe_reps_by_class = {
+                swap_class: [fallback_rep] for swap_class in self.probe_classes
+            }
+        else:
+            self.probe_reps_by_class = {
+                swap_class: [int(v) for v in raw_reps.get(swap_class, [0])]
+                for swap_class in self.probe_classes
+            }
         self.include_parent = bool(probe_spec.get("include_parent", True))
         self.environment_all = bool(
             probe_spec.get("environment_on_all_probe_states", True)
@@ -100,8 +110,37 @@ class RumplingResponsePlanner(_Planner):
             raise ValueError(
                 f"probe_swap_classes contains classes absent from single_swaps: {bad}"
             )
-        if self.probe_rep < 0:
-            raise ValueError("probe_representative_index must be >= 0")
+        if any(
+            rep < 0
+            for reps in self.probe_reps_by_class.values()
+            for rep in reps
+        ):
+            raise ValueError("probe representative indices must be >= 0")
+        if any(
+            len(reps) != len(set(reps))
+            for reps in self.probe_reps_by_class.values()
+        ):
+            raise ValueError("probe representative indices must not repeat")
+
+    def _state_key(self, state: OrderingState) -> str:
+        """Resolve the exact representative encoded in a v4 probe role."""
+        if state.event is None:
+            return state.parent.root_key
+        marker = "_r"
+        if marker in state.role:
+            try:
+                representative_index = int(state.role.rsplit(marker, 1)[1])
+            except ValueError:
+                representative_index = 0
+        else:
+            representative_index = 0
+        from presage.ordering import keys as ordering_keys
+
+        return ordering_keys.swap_key(
+            state.parent.root_key,
+            state.event,
+            representative_index=representative_index,
+        )
 
     def build_deep_slab_parents(self) -> list[PreviewParent]:
         """Build an explicit extended-depth structural arm.
@@ -382,38 +421,40 @@ class RumplingResponsePlanner(_Planner):
         for swap_class in self.probe_classes:
             enumeration = enumerations.get(swap_class)
             reps = [] if enumeration is None else list(enumeration.representatives)
-            if len(reps) <= self.probe_rep:
-                reason = (
-                    f"class {swap_class} has {len(reps)} structurally distinct "
-                    f"representative(s); probe requested index {self.probe_rep}"
+            for representative_index in self.probe_reps_by_class[swap_class]:
+                if len(reps) <= representative_index:
+                    reason = (
+                        f"class {swap_class} has {len(reps)} structurally distinct "
+                        f"representative(s); probe requested index "
+                        f"{representative_index}"
+                    )
+                    states.append(
+                        OrderingState(
+                            role=f"swap_{swap_class}_r{representative_index}",
+                            parent=parent,
+                            event=None,
+                            atoms=parent.atoms,
+                            preview_structure_id=parent.preview_structure_id,
+                            omission_reason=reason,
+                        )
+                    )
+                    continue
+
+                event = reps[representative_index]
+                atoms = apply_swap_events(
+                    parent.atoms,
+                    [event],
+                    fixed_indices=parent.fixed_indices,
                 )
                 states.append(
                     OrderingState(
-                        role=f"swap_{swap_class}_r{self.probe_rep}",
+                        role=f"swap_{swap_class}_r{representative_index}",
                         parent=parent,
-                        event=None,
-                        atoms=parent.atoms,
-                        preview_structure_id=parent.preview_structure_id,
-                        omission_reason=reason,
+                        event=event,
+                        atoms=atoms,
+                        preview_structure_id=portable_from_ase(atoms).structure_id,
                     )
                 )
-                continue
-
-            event = reps[self.probe_rep]
-            atoms = apply_swap_events(
-                parent.atoms,
-                [event],
-                fixed_indices=parent.fixed_indices,
-            )
-            states.append(
-                OrderingState(
-                    role=f"swap_{swap_class}_r{self.probe_rep}",
-                    parent=parent,
-                    event=event,
-                    atoms=atoms,
-                    preview_structure_id=portable_from_ase(atoms).structure_id,
-                )
-            )
         return states
 
     def plan_environment(
