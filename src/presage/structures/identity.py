@@ -42,6 +42,17 @@ def _canonical_constraint(constraint: dict[str, Any]) -> dict[str, Any]:
             "type": "FixAtoms",
             "indices": sorted(int(i) for i in constraint["indices"]),
         }
+    if constraint["type"] == "FixCartesian":
+        mask = [bool(v) for v in constraint["mask"]]
+        if len(mask) != 3:
+            raise ValueError(
+                f"FixCartesian mask must have length 3 in canonicalization: {constraint}"
+            )
+        return {
+            "type": "FixCartesian",
+            "indices": sorted(int(i) for i in constraint["indices"]),
+            "mask": mask,
+        }
     raise ValueError(f"Unknown constraint type in canonicalization: {constraint}")
 
 
