@@ -168,12 +168,17 @@ if [ -n "${V3_RESULTS_ROOT:-}" ] && [ -d "$V3_RESULTS_ROOT/nodes" ]; then
   uv run --frozen python - <<'PY' >"$LOG_ROOT/v3_exact_reuse.log" 2>&1
 import csv
 import json
+import sys
 import os
 from pathlib import Path
 
 plan_root = Path(os.environ["PLAN_ROOT"])
 results_root = Path(os.environ["RESULTS_ROOT"])
 source_root = Path(os.environ["V3_RESULTS_ROOT"])
+
+# workflow_nodes.csv contains large serialized JSON fields; raise Python's
+# conservative default parser limit before reading it.
+csv.field_size_limit(sys.maxsize)
 
 with (plan_root / "workflow_nodes.csv").open(newline="") as handle:
     planned = {row["node_id"] for row in csv.DictReader(handle)}
