@@ -3,7 +3,7 @@ from __future__ import annotations
 import pytest
 from ase import Atoms
 from ase.build import bulk
-from ase.constraints import FixAtoms, FixBondLength
+from ase.constraints import FixAtoms, FixBondLength, FixCartesian
 
 from presage.errors import UnsupportedConstraintError
 from presage.structures.model import (
@@ -79,6 +79,36 @@ def test_no_constraint_differs_from_fixatoms():
     b.set_constraint(FixAtoms(indices=[0]))
     assert portable_from_ase(a).structure_id != portable_from_ase(b).structure_id
 
+
+
+def test_fixcartesian_mask_affects_id():
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    a = atoms.copy()
+    b = atoms.copy()
+    a.set_constraint(FixCartesian([0], mask=[False, False, True]))
+    b.set_constraint(FixCartesian([0], mask=[True, False, False]))
+    assert portable_from_ase(a).structure_id != portable_from_ase(b).structure_id
+
+
+def test_fixatoms_plus_fixcartesian_round_trip_is_exact():
+    atoms = bulk("Cu", "fcc") * (3, 1, 1)
+    atoms.set_constraint(
+        [
+            FixAtoms(indices=[0]),
+            FixCartesian([1, 2], mask=[False, False, True]),
+        ]
+    )
+    structure = portable_from_ase(atoms)
+    reconstructed = portable_to_ase(structure)
+    restructured = portable_from_ase(reconstructed)
+
+    assert restructured.structure_id == structure.structure_id
+    assert len(reconstructed.constraints) == 2
+    assert isinstance(reconstructed.constraints[0], FixAtoms)
+    assert list(reconstructed.constraints[0].get_indices()) == [0]
+    assert isinstance(reconstructed.constraints[1], FixCartesian)
+    assert list(reconstructed.constraints[1].get_indices()) == [1, 2]
+    assert list(reconstructed.constraints[1].mask) == [False, False, True]
 
 def test_unsupported_constraint_fails_explicitly():
     atoms = bulk("Cu", "fcc") * (2, 1, 1)
