@@ -80,3 +80,70 @@ deep_slab_arm:
   representatives_per_layer_pair_direction: 2
   representative_policy: nearest_and_farthest_pair
   catalytic_probes: false
+
+
+# Targeted energetic cost-of-rumpling arm.
+#
+# For each selected fully relaxed state, rebuild the SAME structure while
+# scaling only the tracked top-metal z deviations from their mean plane:
+#
+#   amplitude 1.0 = the unconstrained fully relaxed state (already exists)
+#   amplitude 0.5 = half the relaxed rumpling amplitude, top-metal z fixed
+#   amplitude 0.0 = perfectly planar top-metal layer, top-metal z fixed
+#
+# x/y motion of the top layer, all mobile subsurface atoms, adsorbates and
+# solvent remain free.  Therefore:
+#
+#   E(a=0)-E(a=1)    = stabilization from allowing out-of-plane top-layer
+#                      corrugation plus its coupled relaxation response.
+#   E(a=0.5)         = a second point from which an effective rumpling
+#                      stiffness / anharmonicity proxy can be estimated.
+#
+# This arm is intentionally targeted rather than multiplying every v4 state.
+rumpling_energy_arm:
+  enabled: true
+  amplitudes: [0.0, 0.5]
+
+  # Dense dry arm: all dense compositions, two independent parent layouts,
+  # parent plus both structural realizations of E/H.
+  dense_dry:
+    layouts: [0, 1]
+    states:
+      parent: [0]
+      E: [0, 1]
+      H: [0, 1]
+    contexts:
+      - clean
+      - dry_volmer_initial_pair0
+      - dry_volmer_final_pair0
+      - isolated_H_pair0
+      - isolated_OH_pair0
+
+  # Sparse environment arm: enough points to ask whether the energetic cost
+  # of rumpling itself changes under O coverage / explicit solvent without
+  # spending another full Cartesian campaign.
+  environment:
+    x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+    layouts: [0]
+    states:
+      parent: [0]
+      E: [0]
+      H: [0]
+    amplitudes: [0.0]
+    contexts:
+      - oxygen_low
+      - oxygen_high
+      - solvated_clean_pack0
+      - solvated_volmer_initial_pair0_pack0
+      - solvated_volmer_final_pair0_pack0
+
+# No further GPU calculations are needed for these analyses because the full
+# relaxed coordinates are already retained:
+#   * species-resolved Ni/Mo rumpling
+#   * RMS / max / skewness / peak-to-peak z displacement
+#   * local displacement field versus distance from the ordering perturbation
+#   * lateral localization length / decay
+#   * layer-resolved displacement propagation
+#   * correlation between local Ni/Mo coordination and z response
+#   * clean-to-adsorbate and dry-to-solvated differential displacement fields
+# These are post-hoc geometry descriptors, not additional UMA jobs.
