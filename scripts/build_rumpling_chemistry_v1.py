@@ -227,7 +227,7 @@ def _add_h_states(
     for site in selected:
         rep = int(site.representative_index)
         key = (
-            f"{source_key}/chemistry:H@"
+            f"{source_key}/single_ads:H@"
             f"{site.local_chemistry_class}:r{rep}"
         )
         recipe = {
