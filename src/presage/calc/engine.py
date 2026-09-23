@@ -23,7 +23,7 @@ import ase
 import numpy as np
 from ase import Atoms
 from ase.calculators.calculator import Calculator, PropertyNotImplementedError
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian
 from ase.filters import FrechetCellFilter
 from ase.optimize import FIRE, LBFGS
 
@@ -291,9 +291,25 @@ def _execute(
 
 
 def _snapshot(atoms: Atoms) -> Atoms:
-    """A structure-only copy for the trajectory (no attached calculator)."""
+    """A structure-only copy for the trajectory (no attached calculator).
+
+    Preserve every constraint type that PRESAGE can serialize.  Trajectory
+    frames are convenience artifacts, but silently dropping a z-only
+    FixCartesian here would make them describe different physics from the
+    authoritative final structure.
+    """
     snap: Atoms = atoms.copy()
-    fixed = [c for c in atoms.constraints if isinstance(c, FixAtoms)]
-    if fixed:
-        snap.set_constraint([FixAtoms(indices=c.get_indices()) for c in fixed])
+    constraints = []
+    for constraint in atoms.constraints:
+        if isinstance(constraint, FixAtoms):
+            constraints.append(FixAtoms(indices=constraint.get_indices()))
+        elif isinstance(constraint, FixCartesian):
+            constraints.append(
+                FixCartesian(
+                    constraint.get_indices(),
+                    mask=np.asarray(constraint.mask, dtype=bool).tolist(),
+                )
+            )
+    if constraints:
+        snap.set_constraint(constraints)
     return snap
