@@ -102,6 +102,7 @@ PURPOSES: tuple[str, ...] = (
     "environment_oxygen",
     "environment_water",
     "solvated_volmer",
+    "rumpling_energy_reference",
     "migration_endpoint",
     "migration_neb",
     "oxygen_conditioned_migration_endpoint",
