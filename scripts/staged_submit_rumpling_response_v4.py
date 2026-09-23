@@ -28,6 +28,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shlex
 import subprocess
 import time
@@ -47,6 +48,8 @@ LIMIT_MARKERS = (
     "job submit limit",
     "violates accounting/QOS policy",
 )
+
+DEFAULT_ARRAY_CHUNK_SIZE = 400
 
 
 class ResumeError(RuntimeError):
@@ -78,10 +81,14 @@ def _sha256(path: Path) -> str:
 def _sbatch(
     script: Path,
     dependency: list[str] | None = None,
+    *,
+    array_override: str | None = None,
 ) -> tuple[str | None, str]:
     command = ["sbatch", "--parsable"]
     if dependency:
         command.append(f"--dependency=afterany:{':'.join(dependency)}")
+    if array_override is not None:
+        command.append(f"--array={array_override}")
     command.append(str(script))
     run = subprocess.run(command, capture_output=True, text=True, check=False)
     output = (run.stderr.strip() or run.stdout.strip())
@@ -222,12 +229,88 @@ def _planned_jobs(manifest: dict[str, Any]) -> list[dict[str, Any]]:
     return rows
 
 
-def _submitted_by_script(manifest: dict[str, Any]) -> dict[str, dict[str, Any]]:
-    return {
-        str(row["script"]): row
+def _array_throttle(script: Path) -> str:
+    """Return the rendered Slurm array throttle suffix, e.g. '%8'."""
+    for line in script.read_text().splitlines():
+        match = re.match(r"^#SBATCH\\s+--array=\\S+(%\\d+)\\s*$", line)
+        if match:
+            return match.group(1)
+    return ""
+
+
+def _chunk_entries(
+    manifest: dict[str, Any],
+    script: str,
+) -> list[dict[str, Any]]:
+    return [
+        row
         for row in manifest.get("jobs") or []
-        if row.get("script") and row.get("slurm_job_id")
-    }
+        if str(row.get("script") or "") == script
+        and row.get("slurm_job_id")
+        and row.get("array_start") is not None
+        and row.get("array_end") is not None
+    ]
+
+
+def _has_legacy_full_submission(
+    manifest: dict[str, Any],
+    script: str,
+) -> bool:
+    return any(
+        str(row.get("script") or "") == script
+        and row.get("slurm_job_id")
+        and row.get("array_start") is None
+        and row.get("array_end") is None
+        for row in manifest.get("jobs") or []
+    )
+
+
+def _covered_indices(
+    manifest: dict[str, Any],
+    script: str,
+) -> set[int]:
+    covered: set[int] = set()
+    for row in _chunk_entries(manifest, script):
+        start = int(row["array_start"])
+        end = int(row["array_end"])
+        covered.update(range(start, end + 1))
+    return covered
+
+
+def _job_fully_submitted(
+    manifest: dict[str, Any],
+    job: dict[str, Any],
+) -> bool:
+    script = str(job["script"])
+    if _has_legacy_full_submission(manifest, script):
+        return True
+    total = int(job.get("n_array_tasks") or 0)
+    if total <= 0:
+        return False
+    return len(_covered_indices(manifest, script)) >= total
+
+
+def _next_missing_chunk(
+    manifest: dict[str, Any],
+    job: dict[str, Any],
+    *,
+    max_chunk_size: int,
+) -> tuple[int, int] | None:
+    total = int(job.get("n_array_tasks") or 0)
+    if total <= 0:
+        raise ResumeError(
+            f"{job.get('script')}: planned job has invalid n_array_tasks={total}"
+        )
+    covered = _covered_indices(manifest, str(job["script"]))
+    start = next((i for i in range(total) if i not in covered), None)
+    if start is None:
+        return None
+    end = min(total - 1, start + max_chunk_size - 1)
+    while end >= start and any(i in covered for i in range(start, end + 1)):
+        end -= 1
+    if end < start:
+        end = start
+    return start, end
 
 
 def _write_stage_state(
@@ -378,9 +461,7 @@ def advance(
     _validate_rendered_scripts(slurm_root, manifest)
 
     planned = _planned_jobs(manifest)
-    submitted = _submitted_by_script(manifest)
-
-    missing = [row for row in planned if str(row["script"]) not in submitted]
+    missing = [row for row in planned if not _job_fully_submitted(manifest, row)]
     if not missing:
         audit_script = str(manifest["final_audit_script"])
         if manifest.get("final_audit_job_id"):
@@ -422,38 +503,76 @@ def advance(
 
     next_wave = min(int(row["wave"]) for row in missing)
     wave_missing = [row for row in missing if int(row["wave"]) == next_wave]
-    newly_submitted: list[dict[str, Any]] = []
 
-    for job in wave_missing:
-        script = str(job["script"])
-        job_id, output = _sbatch(slurm_root / script, None)
-        if job_id is None:
-            if _is_limit_error(output):
-                # Stop here.  The controller below will wait on everything
-                # successfully submitted in this invocation, then retry the
-                # remaining members of this same wave.
-                break
-            raise ResumeError(f"{script}: sbatch failed: {output}")
-        entry = {
-            **job,
-            "slurm_job_id": job_id,
-            "dependency": "staged_controller_afterany",
-            "sbatch_output": output,
-        }
-        manifest.setdefault("jobs", []).append(entry)
-        manifest.setdefault("slurm_job_ids", []).append(job_id)
-        manifest["n_jobs_submitted"] = len(manifest["jobs"])
-        _atomic_json(manifest_path, manifest)
-        newly_submitted.append(entry)
+    # Sara counts every array element against the association submit-job
+    # limit. A rendered array can therefore be too large to submit even when
+    # the user's queue is empty. Submit exactly ONE bounded slice per
+    # controller cycle, preserving the rendered script and bundle manifest.
+    # The following controller is dependent on that slice, so at most one
+    # slice plus one controller needs association slots at a time.
+    chunk_size = max(
+        1,
+        int(os.environ.get("PRESAGE_STAGED_ARRAY_CHUNK", DEFAULT_ARRAY_CHUNK_SIZE)),
+    )
 
-    if not newly_submitted:
+    job = wave_missing[0]
+    script = str(job["script"])
+    chunk = _next_missing_chunk(
+        manifest,
+        job,
+        max_chunk_size=chunk_size,
+    )
+    if chunk is None:
         raise ResumeError(
-            f"wave {next_wave} could not submit even one job under the current "
-            "association limit"
+            f"{script}: marked missing but no uncovered array indices remain"
         )
 
-    dependency = [str(row["slurm_job_id"]) for row in newly_submitted]
-    cancellable = {str(row["script"]) for row in newly_submitted}
+    start_index, end_index = chunk
+    throttle = _array_throttle(slurm_root / script)
+    array_override = f"{start_index}-{end_index}{throttle}"
+
+    # Defensive backoff: if even the configured slice is too large for the
+    # current association policy, halve it until Slurm accepts it (down to
+    # one task). No submitted slice is repeated because coverage is journaled
+    # immediately after sbatch succeeds.
+    while True:
+        job_id, output = _sbatch(
+            slurm_root / script,
+            None,
+            array_override=array_override,
+        )
+        if job_id is not None:
+            break
+        if not _is_limit_error(output):
+            raise ResumeError(
+                f"{script} [{array_override}]: sbatch failed: {output}"
+            )
+        if end_index == start_index:
+            raise ResumeError(
+                f"{script}: even a one-task array slice hit the association "
+                f"submit-job limit: {output}"
+            )
+        end_index = start_index + max(0, (end_index - start_index) // 2)
+        array_override = f"{start_index}-{end_index}{throttle}"
+
+    entry = {
+        **job,
+        "slurm_job_id": job_id,
+        "dependency": "staged_controller_afterany",
+        "sbatch_output": output,
+        "chunked_submission": True,
+        "array_start": start_index,
+        "array_end": end_index,
+        "array_override": array_override,
+        "planned_n_array_tasks": int(job["n_array_tasks"]),
+        "n_array_tasks": end_index - start_index + 1,
+    }
+    manifest.setdefault("jobs", []).append(entry)
+    manifest.setdefault("slurm_job_ids", []).append(job_id)
+    manifest["n_jobs_submitted"] = len(manifest["jobs"])
+    _atomic_json(manifest_path, manifest)
+
+    dependency = [str(job_id)]
     controller_id = _queue_controller(
         slurm_root=slurm_root,
         profile_path=profile_path,
@@ -461,12 +580,12 @@ def advance(
         dependency=dependency,
         manifest=manifest,
         manifest_path=manifest_path,
-        cancellable_scripts=cancellable,
+        cancellable_scripts={script},
     )
     manifest["state"] = "partial"
     manifest["complete"] = False
     manifest["partial_submission_failure"] = (
-        f"staged resume active; wave {next_wave} submitted incrementally"
+        f"staged resume active; wave {next_wave} chunked under association limit"
     )
     _atomic_json(manifest_path, manifest)
     _write_stage_state(
@@ -475,9 +594,11 @@ def advance(
         last_submitted_wave=next_wave,
         next_controller_job_id=controller_id,
         current_wave_job_ids=dependency,
+        current_script=script,
+        current_array_override=array_override,
     )
     print(
-        f"wave {next_wave}: submitted {len(newly_submitted)} job(s); "
+        f"wave {next_wave}: submitted {script} [{array_override}] as {job_id}; "
         f"controller {controller_id} will continue afterany."
     )
 
