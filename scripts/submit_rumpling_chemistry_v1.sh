@@ -124,29 +124,58 @@ target = Path(os.environ["RESULTS_ROOT"])
 source = Path(os.environ["V4_RESULTS"])
 contract = json.loads((plan / "rumpling_chemistry_source.json").read_text())
 
-linked = already = 0
-for node_id in contract["source_node_ids"]:
+linked = already = optional_reused = 0
+
+def link_success(node_id: str, *, required: bool) -> bool:
+    global linked, already, optional_reused
     src = source / "nodes" / node_id
     marker = src / "node_result.json"
     if not marker.is_file():
-        raise SystemExit(f"required v4 source node has no completion marker: {node_id}")
+        if required:
+            raise SystemExit(
+                f"required v4 source node has no completion marker: {node_id}"
+            )
+        return False
     payload = json.loads(marker.read_text())
     if payload.get("state") != "success":
-        raise SystemExit(
-            f"required v4 source node is not successful: {node_id} "
-            f"({payload.get('state')})"
-        )
+        if required:
+            raise SystemExit(
+                f"required v4 source node is not successful: {node_id} "
+                f"({payload.get('state')})"
+            )
+        return False
+
     dst = target / "nodes" / node_id
     if (dst / "node_result.json").is_file():
         already += 1
-        continue
+        return True
     if dst.exists() or dst.is_symlink():
-        raise SystemExit(f"refusing to overwrite nonempty companion node path: {dst}")
+        if required:
+            raise SystemExit(
+                f"refusing to overwrite nonempty companion node path: {dst}"
+            )
+        return False
     dst.parent.mkdir(parents=True, exist_ok=True)
     dst.symlink_to(src.resolve(), target_is_directory=True)
     linked += 1
+    if not required:
+        optional_reused += 1
+    return True
 
-print(json.dumps({"linked": linked, "already_present": already}, indent=2))
+for node_id in contract["source_node_ids"]:
+    link_success(node_id, required=True)
+
+# Opportunistically reuse exact chemistry nodes already computed by v4
+# (typically pair-0/pair-1 Volmer and some isolated-H states). Anything
+# without an exact successful node ID simply remains new companion work.
+for node_id in contract.get("generated_node_ids", []):
+    link_success(node_id, required=False)
+
+print(json.dumps({
+    "linked_total": linked,
+    "already_present": already,
+    "optional_exact_v4_chemistry_reused": optional_reused,
+}, indent=2))
 PY
 cat "$LOG_ROOT/source_reuse.log"
 
@@ -175,22 +204,33 @@ slurm = Path(os.environ["SLURM_ROOT"])
 profile = load_slurm_profile(Path(os.environ["PROFILE_DERIVED"]))
 
 all_nodes = store.read_nodes(plan)
-pending = []
-for node in all_nodes:
-    result = read_node_result(results, node.node_id)
-    if result is None or result.state != "success":
-        pending.append(node)
+contract = json.loads((plan / "rumpling_chemistry_source.json").read_text())
+generated_ids = set(contract["generated_node_ids"])
+generated = [node for node in all_nodes if node.node_id in generated_ids]
 
 summary = render_campaign(
-    nodes=pending,
+    # Render the entire companion-generated sub-DAG, including exact-v4
+    # chemistry nodes already symlinked above. Workers skip successful nodes,
+    # while keeping those endpoints in the rendered DAG preserves the correct
+    # topological gate for their Stage-G NEBs.
+    nodes=generated,
     profile=profile,
     campaign_root=plan,
     output_root=slurm,
 )
+already_generated = sum(
+    1
+    for node in generated
+    if (
+        (result := read_node_result(results, node.node_id)) is not None
+        and result.state == "success"
+    )
+)
 print(json.dumps({
     "plan_nodes": len(all_nodes),
-    "already_complete_source_nodes": len(all_nodes) - len(pending),
-    "new_nodes_to_execute": len(pending),
+    "source_nodes_not_rendered": len(all_nodes) - len(generated),
+    "generated_nodes": len(generated),
+    "generated_nodes_exactly_reused": already_generated,
     "mandatory_scripts": len(summary["stage_jobs"]),
     "stage_g_scripts": len(summary["stage_g_jobs"]),
     "array_tasks": summary["n_bundles"],
