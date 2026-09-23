@@ -26,8 +26,9 @@ from typing import Any
 import yaml
 
 from presage.campaign import keys as campaign_keys
-from presage.campaign.nodes import build_node
+from presage.campaign.nodes import WorkflowNodeSpec, build_node
 from presage.campaign.plan import CampaignPlan, relax_params
+from presage.ordering import keys as ordering_keys
 from presage.ordering.caps import CampaignCapExceeded, enforce_caps
 from presage.ordering.config import load_ordering_config
 from presage.ensemble.surface.disordered import (
@@ -44,7 +45,12 @@ from presage.ordering.plan import (
     _Planner,
     load_plan_inputs,
 )
-from presage.ordering.probes import OrderingState, parent_state, plan_volmer_pairs
+from presage.ordering.probes import (
+    OrderingState,
+    parent_state,
+    plan_volmer_pairs,
+    volmer_pair_payload,
+)
 from presage.ordering.reuse import classify_reuse
 from presage.ordering.store import OrderingPlanExistsError, write_ordering_plan
 from presage.ordering.swaps import apply_swap_events
@@ -104,6 +110,7 @@ class RumplingResponsePlanner(_Planner):
         )
         self.single_adsorbates = dict(probe_spec.get("single_adsorbates") or {})
         self.deep_arm = dict(probe_spec.get("deep_slab_arm") or {})
+        self.rumpling_energy = dict(probe_spec.get("rumpling_energy_arm") or {})
 
         bad = [c for c in self.probe_classes if c not in self.config.single_swaps.classes]
         if bad:
@@ -608,6 +615,365 @@ class RumplingResponsePlanner(_Planner):
                     record=record,
                 )
 
+    @staticmethod
+    def _state_rep_index(state: OrderingState) -> int:
+        if state.event is None:
+            return 0
+        marker = "_r"
+        if marker not in state.role:
+            return 0
+        try:
+            return int(state.role.rsplit(marker, 1)[1])
+        except ValueError:
+            return 0
+
+    def _state_in_reference_scope(
+        self,
+        state: OrderingState,
+        state_spec: dict[str, Any],
+    ) -> bool:
+        if state.event is None:
+            return "parent" in state_spec
+        swap_class = str(state.event.swap_class)
+        wanted = [int(v) for v in state_spec.get(swap_class, [])]
+        return self._state_rep_index(state) in wanted
+
+    def _planned_node(
+        self,
+        hypothesis_key: str,
+    ) -> WorkflowNodeSpec | None:
+        matches = [
+            node
+            for node in self.builder.nodes
+            if node.hypothesis_key == hypothesis_key
+        ]
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError(
+                f"expected one node for {hypothesis_key!r}, found {len(matches)}"
+            )
+        return matches[0]
+
+    def _rumpling_source_keys(
+        self,
+        state: OrderingState,
+        contexts: list[str],
+    ) -> dict[str, str]:
+        state_key = self._state_key(state)
+        out: dict[str, str] = {}
+
+        if "clean" in contexts:
+            out["clean"] = state_key
+
+        pair_contexts = {
+            "dry_volmer_initial_pair0",
+            "dry_volmer_final_pair0",
+            "isolated_H_pair0",
+            "isolated_OH_pair0",
+            "solvated_volmer_initial_pair0_pack0",
+            "solvated_volmer_final_pair0_pack0",
+        }
+        pair_payload: dict[str, Any] | None = None
+        water_site = None
+        h_site = None
+        if pair_contexts.intersection(contexts):
+            pair_plan = plan_volmer_pairs(
+                state,
+                surface=self.surface,
+                max_pairs=1,
+            )
+            if pair_plan.available and pair_plan.pairs:
+                water_site, h_site = pair_plan.pairs[0]
+                pair_payload = volmer_pair_payload(
+                    water_site,
+                    h_site,
+                    pair_index=0,
+                )
+
+        if pair_payload is not None:
+            role_by_context = {
+                "dry_volmer_initial_pair0": "volmer_initial",
+                "dry_volmer_final_pair0": "volmer_final",
+            }
+            for context, role in role_by_context.items():
+                if context not in contexts:
+                    continue
+                key, _recipe = ordering_keys.volmer_member(
+                    state_key,
+                    role=role,
+                    pair_payload=pair_payload,
+                    pair_index=0,
+                )
+                out[context] = key
+
+            if "isolated_H_pair0" in contexts and h_site is not None:
+                out["isolated_H_pair0"] = (
+                    f"{state_key}/single_ads:H@"
+                    f"{h_site.local_chemistry_class}:"
+                    f"r{int(h_site.representative_index)}"
+                )
+            if "isolated_OH_pair0" in contexts and water_site is not None:
+                out["isolated_OH_pair0"] = (
+                    f"{state_key}/single_ads:OH@"
+                    f"{water_site.local_chemistry_class}:"
+                    f"r{int(water_site.representative_index)}"
+                )
+
+        for oxygen_state in ("low", "high"):
+            context = f"oxygen_{oxygen_state}"
+            if context not in contexts:
+                continue
+            fraction = self.surface.oxygen_coverage.states[oxygen_state]
+            key, _recipe = ordering_keys.oxygen_member(
+                state_key,
+                oxygen_state=oxygen_state,
+                target_coverage_ML=fraction,
+            )
+            out[context] = key
+
+        if "solvated_clean_pack0" in contexts:
+            key, _recipe = ordering_keys.water_member(
+                state_key,
+                solvent_state="solvated_clean",
+                packing_index=0,
+                surface_config=self.surface,
+                pair_payload=None,
+            )
+            out["solvated_clean_pack0"] = key
+
+        if pair_payload is not None:
+            wet_roles = {
+                "solvated_volmer_initial_pair0_pack0":
+                    "solvated_volmer_initial",
+                "solvated_volmer_final_pair0_pack0":
+                    "solvated_volmer_final",
+            }
+            for context, role in wet_roles.items():
+                if context not in contexts:
+                    continue
+                key, _recipe = ordering_keys.water_member(
+                    state_key,
+                    solvent_state=role,
+                    packing_index=0,
+                    surface_config=self.surface,
+                    pair_payload=pair_payload,
+                )
+                out[context] = key
+
+        return out
+
+    @staticmethod
+    def _amplitude_tag(amplitude: float) -> str:
+        return f"{amplitude:.3f}".rstrip("0").rstrip(".").replace(".", "p")
+
+    def _plan_one_rumpling_reference(
+        self,
+        parent: Any,
+        state: OrderingState,
+        *,
+        context: str,
+        source_key: str,
+        amplitude: float,
+    ) -> None:
+        source_relax_key = f"{source_key}/relax"
+        source_node = self._planned_node(source_relax_key)
+        if source_node is None:
+            self.omit(
+                "rumpling_reference_source_missing",
+                f"{parent.spec.label} state {state.role}: {context} source "
+                f"{source_relax_key!r} is not planned",
+                facet_label=parent.spec.facet_label,
+                x_Mo=parent.spec.x_Mo,
+                role=state.role,
+            )
+            return
+        if source_node.workflow_kind != "relaxation":
+            raise ValueError(
+                f"rumpling reference source {source_relax_key!r} is not a relaxation"
+            )
+
+        tag = self._amplitude_tag(amplitude)
+        key = f"{source_key}/rumpling_ref:a{tag}"
+        recipe = {
+            "kind": "rumpling_amplitude_reference",
+            "rumpling_amplitude": float(amplitude),
+            "source_hypothesis_key": source_key,
+            "source_context": context,
+            "top_layer_definition": "root_tracked_crystallographic_membership",
+            "constraint": "top_metal_z_only",
+            "allow_top_xy_relaxation": True,
+            "allow_subsurface_relaxation": True,
+            "allow_adsorbate_solvent_relaxation": True,
+        }
+        record = self.hypothesis(
+            HypothesisRecord(
+                hypothesis_key=key,
+                tier=parent.spec.tier,
+                purpose="rumpling_energy_reference",
+                family="rumpling_energy_reference",
+                parent_key=source_key,
+                **self._parent_record_fields(parent),
+                swap_class=state.swap_class,
+                ordering_state_role=state.role,
+                control_hypothesis_key=source_key,
+                environment=context,
+                role=f"rumpling_amplitude_{amplitude:.3f}",
+                structural_json=json.dumps(
+                    {
+                        "rumpling_amplitude": float(amplitude),
+                        "source_context": context,
+                        "source_hypothesis_key": source_key,
+                        "constraint": "top_metal_z_only",
+                    },
+                    sort_keys=True,
+                ),
+            )
+        )
+
+        estimated_atoms = source_node.estimated_atoms
+        if estimated_atoms is None:
+            estimated_atoms = len(state.atoms)
+
+        common = self._provenance(
+            parent,
+            family="rumpling_energy_reference",
+            subtype=f"{context}_a{tag}",
+            estimated_atoms=int(estimated_atoms),
+        )
+        interface = source_node.node_kind == "interface_relax"
+        materialize = self.add(
+            build_node(
+                hypothesis_key=f"{key}/materialize",
+                stage="E",
+                node_kind=(
+                    "interface_materialize"
+                    if interface
+                    else "surface_derived_materialize"
+                ),
+                workflow_kind="materialize",
+                upstream_node_ids=[source_node.node_id],
+                workflow_params={
+                    "substitution_policy": self.substitution,
+                    "rumpling_reference": True,
+                },
+                materialization_recipe=recipe,
+                notes=(
+                    "copy the fully relaxed source, rescale tracked top-metal "
+                    "z deviations about their mean plane, then constrain only "
+                    "those top-metal z coordinates"
+                ),
+                **common,
+            ),
+            record=record,
+        )
+        protocol = self.campaign_config.relaxation.surface_relax
+        self.add(
+            build_node(
+                hypothesis_key=f"{key}/relax",
+                stage="E",
+                node_kind=(
+                    "interface_relax" if interface else "surface_derived_relax"
+                ),
+                workflow_kind="relaxation",
+                upstream_node_ids=[materialize.node_id],
+                workflow_params=relax_params(protocol),
+                checkpoint=self.uma.checkpoint,
+                task_name=self.uma.interface_task,
+                notes=(
+                    "constrained top-z relaxation; compare energy with the "
+                    "unconstrained source state"
+                ),
+                **common,
+            ),
+            record=record,
+        )
+
+    def _plan_reference_scope(
+        self,
+        parent: Any,
+        states: list[OrderingState],
+        scope: dict[str, Any],
+        *,
+        default_amplitudes: list[float],
+    ) -> None:
+        layouts = {int(v) for v in scope.get("layouts", [])}
+        if layouts and int(parent.spec.layout) not in layouts:
+            return
+
+        xs = scope.get("x_Mo")
+        if xs is not None:
+            wanted_x = {round(float(v), 8) for v in xs}
+            if round(float(parent.spec.x_Mo), 8) not in wanted_x:
+                return
+
+        state_spec = dict(scope.get("states") or {})
+        contexts = [str(v) for v in scope.get("contexts", [])]
+        amplitudes = [
+            float(v)
+            for v in scope.get("amplitudes", default_amplitudes)
+        ]
+
+        for state in states:
+            if state.omission_reason is not None:
+                continue
+            if not self._state_in_reference_scope(state, state_spec):
+                continue
+            sources = self._rumpling_source_keys(state, contexts)
+            for context in contexts:
+                source_key = sources.get(context)
+                if source_key is None:
+                    self.omit(
+                        "rumpling_reference_context_unavailable",
+                        f"{parent.spec.label} state {state.role}: no source "
+                        f"for constrained context {context}",
+                        facet_label=parent.spec.facet_label,
+                        x_Mo=parent.spec.x_Mo,
+                        role=state.role,
+                    )
+                    continue
+                for amplitude in amplitudes:
+                    self._plan_one_rumpling_reference(
+                        parent,
+                        state,
+                        context=context,
+                        source_key=source_key,
+                        amplitude=amplitude,
+                    )
+
+    def plan_rumpling_energy_references(
+        self,
+        parent: Any,
+        states: list[OrderingState],
+    ) -> None:
+        cfg = self.rumpling_energy
+        if not cfg.get("enabled", False):
+            return
+        amplitudes = [float(v) for v in cfg.get("amplitudes", [0.0])]
+        if any(not 0.0 <= value < 1.0 for value in amplitudes):
+            raise ValueError(
+                "rumpling reference amplitudes must lie in [0,1); "
+                "amplitude 1 is the already-existing unconstrained state"
+            )
+
+        dense = dict(cfg.get("dense_dry") or {})
+        if dense:
+            self._plan_reference_scope(
+                parent,
+                states,
+                dense,
+                default_amplitudes=amplitudes,
+            )
+
+        environment = dict(cfg.get("environment") or {})
+        if environment:
+            self._plan_reference_scope(
+                parent,
+                states,
+                environment,
+                default_amplitudes=amplitudes,
+            )
+
     def run(self) -> OrderingPlan:
         """Base v3 run, changing only the Stage-E state coverage."""
         parents, parent_issues = build_all_parents(
@@ -653,6 +1019,7 @@ class RumplingResponsePlanner(_Planner):
                 self.plan_volmer_on_states(parent, states)
                 self.plan_single_adsorbates(parent, states)
                 self.plan_environment(parent, states)
+                self.plan_rumpling_energy_references(parent, states)
 
             committed_nebs += self.plan_migration(parent, parent_relax)
 
