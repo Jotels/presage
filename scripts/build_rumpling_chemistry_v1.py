@@ -645,6 +645,9 @@ def main() -> None:
             source_plan / "campaign_manifest.json"
         ),
         "source_node_ids": sorted(closure),
+        "generated_node_ids": sorted(
+            node.node_id for node in plan.nodes if node.node_id not in closure
+        ),
         "target_source_relax_node_ids": sorted(set(source_ids)),
         "states": source_state_manifest,
         "historical_outcomes_read": False,
