@@ -94,6 +94,17 @@ def _write_controller(
     else:
         lines.append(f'cd "{repo_root}"')
     lines.extend(
+        [f'module load "{name}"' for name in profile.environment.modules]
+    )
+    lines.extend(
+        [
+            f'export {key}="{value}"'
+            for key, value in sorted(profile.environment.env.items())
+            if value is not None
+        ]
+    )
+    lines.extend(profile.environment.pre_commands)
+    lines.extend(
         [
             "PYTHONPATH=src uv run --frozen python "
             "scripts/staged_submit_rumpling_chemistry_v1.py "
