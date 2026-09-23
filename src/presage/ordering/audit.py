@@ -255,7 +255,17 @@ def _audit_gates(
                 node.node_id,
             )
         if node.node_kind in ("surface_derived_materialize", "interface_materialize"):
-            if not (kinds & {"surface_root_relax", "surface_derived_relax"}):
+            allowed_parents = {"surface_root_relax", "surface_derived_relax"}
+            if (
+                (node.materialization_recipe or {}).get("kind")
+                == "rumpling_amplitude_reference"
+            ):
+                # Targeted v4 constrained references may derive directly
+                # from an already-relaxed interface state (Volmer, O-covered,
+                # or explicit-water) so that exactly the same chemistry is
+                # retained while only the top-metal z amplitude is changed.
+                allowed_parents.add("interface_relax")
+            if not (kinds & allowed_parents):
                 fail(
                     "child_before_parent_relaxation",
                     f"{node.node_kind} must derive from a RELAXED parent",
