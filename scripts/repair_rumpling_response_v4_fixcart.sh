@@ -35,14 +35,20 @@ for marker in sorted((results / "nodes").glob("*/node_result.json")):
     node = by_id.get(node_id)
     reason = str(payload.get("failure_reason") or "")
     recipe = node.materialization_recipe if node is not None else None
+    fixcart_failure = (
+        ("UnsupportedConstraintError" in reason and "FixCartesian" in reason)
+        or (
+            "Unknown constraint type in canonicalization" in reason
+            and "FixCartesian" in reason
+        )
+    )
     is_target = (
         node is not None
         and node.node_kind == "surface_derived_materialize"
         and node.workflow_kind == "materialize"
         and isinstance(recipe, dict)
         and recipe.get("kind") == "rumpling_amplitude_reference"
-        and "UnsupportedConstraintError" in reason
-        and "FixCartesian" in reason
+        and fixcart_failure
     )
     if is_target:
         failed.append(node_id)
