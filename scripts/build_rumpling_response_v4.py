@@ -352,6 +352,8 @@ class RumplingResponsePlanner(_Planner):
                     f"{parent.root_key}/depthswap:"
                     f"d{shallow}-d{deep}:{direction}:r{rep_index}"
                 )
+                ni_depth = shallow if direction != "Mo_down" else deep
+                mo_depth = deep if direction != "Mo_down" else shallow
                 recipe = {
                     "kind": "ordering_swap",
                     "swap_class": class_label,
@@ -364,12 +366,8 @@ class RumplingResponsePlanner(_Planner):
                         {
                             "ni_index": ni,
                             "mo_index": mo,
-                            "ni_layer_role": f"surface_depth_{(
-                                shallow if direction != 'Mo_down' else deep
-                            )}",
-                            "mo_layer_role": f"surface_depth_{(
-                                deep if direction != 'Mo_down' else shallow
-                            )}",
+                            "ni_layer_role": f"surface_depth_{ni_depth}",
+                            "mo_layer_role": f"surface_depth_{mo_depth}",
                         }
                     ],
                     "preserve_total_composition": True,
