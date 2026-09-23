@@ -232,7 +232,7 @@ def _planned_jobs(manifest: dict[str, Any]) -> list[dict[str, Any]]:
 def _array_throttle(script: Path) -> str:
     """Return the rendered Slurm array throttle suffix, e.g. '%8'."""
     for line in script.read_text().splitlines():
-        match = re.match(r"^#SBATCH\\s+--array=\\S+(%\\d+)\\s*$", line)
+        match = re.match(r"^#SBATCH\s+--array=\S+(%\d+)\s*$", line)
         if match:
             return match.group(1)
     return ""
