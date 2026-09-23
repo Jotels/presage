@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from ase.build import bulk
 from ase.calculators.emt import EMT
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian
 
 from presage.calc.engine import run_calculation
 from presage.calc.spec import CalculationSpec
@@ -107,6 +107,47 @@ def test_fixed_cell_relaxation_converges_and_honors_fixatoms():
     assert result.final_structure_id is not None
     assert outcome.trajectory is not None
     assert len(outcome.trajectory) >= 2
+
+
+def test_relaxation_honors_and_snapshots_fixcartesian():
+    atoms = bulk("Cu", "fcc") * (2, 1, 1)
+    atoms.rattle(stdev=0.05, seed=17)
+    z0 = float(atoms.positions[0, 2])
+    atoms.set_constraint(
+        [
+            FixAtoms(indices=[1]),
+            FixCartesian([0], mask=[False, False, True]),
+        ]
+    )
+
+    spec = CalculationSpec(
+        structure_id=_structure_id(atoms),
+        checkpoint="fake-checkpoint",
+        task_name="omat",
+        calculation_mode="relax_positions",
+        inference_settings="batch",
+        optimizer="LBFGS",
+        fmax_eV_per_A=1e-3,
+        max_steps=200,
+    )
+
+    outcome = run_calculation(
+        atoms=atoms,
+        spec=spec,
+        calculator=FakeHarmonicCalculator(),
+        requested_device="cpu",
+        resolved_device="cpu",
+    )
+
+    assert outcome.result.status == "success"
+    assert outcome.final_atoms is not None
+    assert np.isclose(outcome.final_atoms.positions[0, 2], z0)
+    assert outcome.trajectory is not None
+    for frame in outcome.trajectory:
+        carts = [c for c in frame.constraints if isinstance(c, FixCartesian)]
+        assert len(carts) == 1
+        assert list(carts[0].get_indices()) == [0]
+        assert list(carts[0].mask) == [False, False, True]
 
 
 def test_cell_relaxation_changes_cell_and_is_reported():
