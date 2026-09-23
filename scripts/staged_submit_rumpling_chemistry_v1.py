@@ -17,6 +17,8 @@ from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
+from presage.campaign.slurm import load_slurm_profile, sbatch_directives
+
 LIMIT_MARKERS = (
     "AssocMaxSubmitJobLimit",
     "QOSMaxSubmitJob",
@@ -69,27 +71,40 @@ def _write_controller(
     *,
     slurm_root: Path,
     repo_root: Path,
+    profile_path: Path,
 ) -> Path:
-    # Tiny CPU controller. Use the same generic CPU partition conventions as
-    # the user's existing profile without consuming a GPU.
+    profile = load_slurm_profile(profile_path)
     path = _controller_path(slurm_root)
-    text = f"""#!/bin/bash
-#SBATCH --job-name=rc1-stage
-#SBATCH --nodes=1
-#SBATCH --ntasks=1
-#SBATCH --cpus-per-task=1
-#SBATCH --mem=2G
-#SBATCH --time=00:30:00
-#SBATCH --partition=xeon24el9
-
-set -euo pipefail
-cd {repo_root}
-PYTHONPATH=src uv run --frozen python scripts/staged_submit_rumpling_chemistry_v1.py \
-  --advance \
-  --slurm-root {slurm_root} \
-  --repo-root {repo_root}
-"""
-    path.write_text(text)
+    header = sbatch_directives(
+        profile=profile,
+        job_name="rc1-stage",
+        resource_class="cpu_materialize",
+        stage="F",
+        n_tasks=1,
+        wave=99,
+    )
+    lines = [
+        "#!/bin/bash",
+        *header,
+        "",
+        "set -euo pipefail",
+    ]
+    if profile.environment.working_directory:
+        lines.append(f'cd "{profile.environment.working_directory}"')
+    else:
+        lines.append(f'cd "{repo_root}"')
+    lines.extend(
+        [
+            "PYTHONPATH=src uv run --frozen python "
+            "scripts/staged_submit_rumpling_chemistry_v1.py "
+            "--advance "
+            f'--slurm-root "{slurm_root}" '
+            f'--repo-root "{repo_root}" '
+            f'--profile "{profile_path}"',
+            "",
+        ]
+    )
+    path.write_text("\n".join(lines))
     path.chmod(path.stat().st_mode | 0o100)
     return path
 
@@ -131,13 +146,18 @@ def _queue_controller(
     *,
     slurm_root: Path,
     repo_root: Path,
+    profile_path: Path,
     dependency: list[str],
 ) -> str:
-    controller = _write_controller(slurm_root=slurm_root, repo_root=repo_root)
+    controller = _write_controller(
+        slurm_root=slurm_root,
+        repo_root=repo_root,
+        profile_path=profile_path,
+    )
     return _submit_with_retry(controller, dependency)
 
 
-def bootstrap(slurm_root: Path, repo_root: Path) -> None:
+def bootstrap(slurm_root: Path, repo_root: Path, profile_path: Path) -> None:
     summary_path = slurm_root / "render_summary.json"
     if not summary_path.is_file():
         raise SubmitError(f"missing render summary: {summary_path}")
@@ -150,7 +170,7 @@ def bootstrap(slurm_root: Path, repo_root: Path) -> None:
             print("rumpling-chemistry v1 is already fully submitted")
             return
         print("existing chemistry submission manifest found; advancing it")
-        advance(slurm_root, repo_root)
+        advance(slurm_root, repo_root, profile_path)
         return
 
     by_wave = _jobs_by_wave(summary)
@@ -168,6 +188,7 @@ def bootstrap(slurm_root: Path, repo_root: Path) -> None:
     controller_id = _queue_controller(
         slurm_root=slurm_root,
         repo_root=repo_root,
+        profile_path=profile_path,
         dependency=wave_ids,
     )
     manifest = {
@@ -187,7 +208,7 @@ def bootstrap(slurm_root: Path, repo_root: Path) -> None:
     )
 
 
-def advance(slurm_root: Path, repo_root: Path) -> None:
+def advance(slurm_root: Path, repo_root: Path, profile_path: Path) -> None:
     summary = _read(slurm_root / "render_summary.json")
     manifest_path = slurm_root / "chemistry_submission_manifest.json"
     manifest = _read(manifest_path)
@@ -218,6 +239,7 @@ def advance(slurm_root: Path, repo_root: Path) -> None:
         controller_id = _queue_controller(
             slurm_root=slurm_root,
             repo_root=repo_root,
+            profile_path=profile_path,
             dependency=wave_ids,
         )
         manifest["controller_job_id"] = controller_id
@@ -259,14 +281,16 @@ def main() -> None:
     mode.add_argument("--advance", action="store_true")
     parser.add_argument("--slurm-root", type=Path, required=True)
     parser.add_argument("--repo-root", type=Path, required=True)
+    parser.add_argument("--profile", type=Path, required=True)
     args = parser.parse_args()
 
     slurm_root = args.slurm_root.resolve()
     repo_root = args.repo_root.resolve()
+    profile_path = args.profile.resolve()
     if args.bootstrap:
-        bootstrap(slurm_root, repo_root)
+        bootstrap(slurm_root, repo_root, profile_path)
     else:
-        advance(slurm_root, repo_root)
+        advance(slurm_root, repo_root, profile_path)
 
 
 if __name__ == "__main__":
