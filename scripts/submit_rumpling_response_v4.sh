@@ -138,18 +138,19 @@ if [ -f "$SLURM_ROOT/submission_manifest.json" ]; then
   exit 0
 fi
 
-# 1) Freeze the scientific plan once.
-if [ ! -f "$PLAN_ROOT/campaign_manifest.json" ]; then
-  echo "[1/4] Building frozen campaign plan..."
-  PYTHONPATH=src uv run --frozen python scripts/build_rumpling_response_v4.py \
-    --config "$CONFIG" \
-    --probe-config "$PROBE_CONFIG" \
-    --output "$PLAN_ROOT" \
-    >"$LOG_ROOT/build.log" 2>&1
-  tail -n 20 "$LOG_ROOT/build.log"
-else
-  echo "[1/4] Frozen plan already exists; leaving it untouched."
-fi
+# 1) Freeze the scientific plan from THIS checkout.
+#
+# The wrapper already refuses to touch a campaign with a submission manifest,
+# so before first submission it is safer to regenerate than to trust a stale
+# plan built from an earlier v4 branch revision.
+echo "[1/4] Building frozen campaign plan from current checkout..."
+PYTHONPATH=src uv run --frozen python scripts/build_rumpling_response_v4.py \
+  --config "$CONFIG" \
+  --probe-config "$PROBE_CONFIG" \
+  --output "$PLAN_ROOT" \
+  --force \
+  >"$LOG_ROOT/build.log" 2>&1
+tail -n 20 "$LOG_ROOT/build.log"
 
 # 2) Independent identity/DAG/anti-leakage audit.
 echo
