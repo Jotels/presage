@@ -1,0 +1,64 @@
+schema_version: 1
+campaign_name: rumpling_chemistry_v1
+
+source_v4:
+  plan_root: /home/scratch12/jels/presage/runtime/rumpling_response_v4/plan
+  results_root: /home/scratch12/jels/presage/runtime/rumpling_response_v4/results
+  require_successful_source_states: true
+
+# Main dense mechanistic arm.
+selection:
+  facets: ["fcc(111)", "bcc(110)"]
+  x_Mo:
+    [0.05, 0.075, 0.10, 0.125, 0.15, 0.175, 0.20, 0.225, 0.25, 0.275,
+     0.30, 0.325, 0.35, 0.375, 0.40, 0.425, 0.45, 0.475, 0.50, 0.525,
+     0.55, 0.575, 0.60, 0.625, 0.65, 0.675, 0.70, 0.725, 0.75, 0.775,
+     0.80, 0.825, 0.85, 0.875, 0.90]
+  layouts: [0]
+  states:
+    parent: [0]
+    E: [0, 1]
+    H: [0, 1]
+
+# Smaller independent-layout robustness arm.
+validation:
+  enabled: true
+  facets: ["fcc(111)", "bcc(110)"]
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+  layouts: [1]
+  states:
+    parent: [0]
+    E: [0]
+    H: [0]
+
+hydrogen_site_distribution:
+  enabled: true
+  max_sites_per_state: 8
+  selection: chemistry_diversity_then_representative_index
+  # These are raw same-species parent-relative OC25 energy differences.
+  # Their absolute H reference offset is undefined, but that offset is common
+  # to all H* states, so site-to-site widths/rankings are meaningful.
+  quantity_name: oc25_raw_H_attachment_delta_E_eV
+  claim_delta_G_H: false
+
+dry_volmer_distribution:
+  enabled: true
+  max_pairs_per_state: 4
+  use_existing_pair_selector: true
+  run_neb: true
+  # The inherited gated OC25 dry-Volmer NEB: 9 images, IDPP, FIRE,
+  # preclimb fmax 0.20 eV/A, climbing fmax 0.08 eV/A.
+  solvated_neb: false
+
+scientific_questions:
+  - "Does the H/E rumpling-response signature track the width and location of the H* binding-energy distribution?"
+  - "Does it track the width and location of dry Volmer water-dissociation barriers?"
+  - "Do structurally responsive states retain local relaxation while avoiding patchy catalytic energetics?"
+  - "Are these relationships stable to an independent parent layout?"
+
+anti_leakage:
+  historical_outcomes_read: false
+  historical_descriptor_associations_read: false
+  source_v4_energies_and_structures_read: true
+  source_v4_was_outcome_motivated: true
+  interpretation_status: exploratory_mechanistic_followup
