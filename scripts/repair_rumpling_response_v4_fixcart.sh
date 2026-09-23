@@ -16,7 +16,7 @@ import json
 import os
 from pathlib import Path
 
-from presage.ordering import store
+from presage.campaign import store
 
 plan = Path(os.environ["PLAN"])
 results = Path(os.environ["RESULTS"])
@@ -101,7 +101,7 @@ import os
 from collections import Counter
 from pathlib import Path
 
-from presage.ordering import store
+from presage.campaign import store
 
 plan = Path(os.environ["PLAN"])
 results = Path(os.environ["RESULTS"])
