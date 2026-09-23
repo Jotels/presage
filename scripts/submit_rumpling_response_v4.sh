@@ -130,11 +130,38 @@ else
 fi
 echo
 
-# Never overwrite a submitted Slurm tree.
+# Never overwrite a submitted Slurm tree. A partial submission caused by a
+# cluster submit-job limit is the one deliberate exception: resume it through
+# the staged controller without re-rendering any script/bundle already visible
+# to Slurm.
 if [ -f "$SLURM_ROOT/submission_manifest.json" ]; then
-  echo "This campaign is already submitted:"
-  echo "  $SLURM_ROOT/submission_manifest.json"
-  echo "Nothing was resubmitted."
+  COMPLETE="$(
+    uv run --frozen python - <<PY
+import json
+from pathlib import Path
+p=Path("$SLURM_ROOT/submission_manifest.json")
+x=json.loads(p.read_text())
+print("1" if x.get("complete") else "0")
+PY
+  )"
+  if [ "$COMPLETE" = "1" ]; then
+    echo "This campaign submission is already complete:"
+    echo "  $SLURM_ROOT/submission_manifest.json"
+    echo "Nothing was resubmitted."
+    exit 0
+  fi
+
+  echo "Partial submission detected; arming staged wave-by-wave resume..."
+  PYTHONPATH=src uv run --frozen python \
+    scripts/staged_submit_rumpling_response_v4.py \
+    --bootstrap \
+    --slurm-root "$SLURM_ROOT" \
+    --profile "$PROFILE" \
+    --repo-root "$REPO"
+  echo
+  echo "Staged resume is now controlled by Slurm; no login-shell process needs to stay alive."
+  echo "Status file:"
+  echo "  $SLURM_ROOT/staged_resume.json"
   exit 0
 fi
 
