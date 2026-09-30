@@ -238,6 +238,50 @@ def _array_throttle(script: Path) -> str:
     return ""
 
 
+def _chunk_worker_shim(
+    *,
+    original_script: Path,
+    slurm_root: Path,
+    global_start: int,
+) -> Path:
+    """Create an execution-only shim mapping local array IDs to bundle IDs.
+
+    Sara limits the maximum ARRAY INDEX as well as the number of submitted
+    array elements.  A frozen worker script for 4,769 bundles therefore cannot
+    be submitted as --array=2000-2399 even though that slice is only 400 tasks.
+    We preserve the original rendered worker byte-for-byte and derive a shim
+    which changes only its TASK_ID assignment:
+
+        TASK_ID = global_start + SLURM_ARRAY_TASK_ID
+
+    All Slurm variables themselves remain local, so preemption/requeue targets
+    the actual submitted array element rather than a nonexistent global index.
+    """
+    if global_start < 0:
+        raise ResumeError(f"invalid negative chunk offset: {global_start}")
+
+    text = original_script.read_text()
+    needle = 'TASK_ID="${SLURM_ARRAY_TASK_ID:-0}"'
+    replacement = (
+        f'TASK_ID="$(( {global_start} + ${{SLURM_ARRAY_TASK_ID:-0}} ))"'
+    )
+    if text.count(needle) != 1:
+        raise ResumeError(
+            f"{original_script.name}: expected exactly one frozen TASK_ID "
+            f"assignment, found {text.count(needle)}"
+        )
+
+    shim_root = slurm_root / "staged_chunk_shims"
+    shim_root.mkdir(parents=True, exist_ok=True)
+    shim = shim_root / f"{original_script.stem}__offset_{global_start}.sbatch"
+    rendered = text.replace(needle, replacement)
+    if shim.is_file() and shim.read_text() != rendered:
+        raise ResumeError(f"refusing to overwrite drifted chunk shim: {shim}")
+    shim.write_text(rendered)
+    shim.chmod(shim.stat().st_mode | 0o100)
+    return shim
+
+
 def _chunk_entries(
     manifest: dict[str, Any],
     script: str,
@@ -528,16 +572,28 @@ def advance(
         )
 
     start_index, end_index = chunk
-    throttle = _array_throttle(slurm_root / script)
-    array_override = f"{start_index}-{end_index}{throttle}"
+    original_script = slurm_root / script
+    throttle = _array_throttle(original_script)
+
+    # Slurm's maximum array INDEX on Sara is lower than several of our frozen
+    # manifests. Keep submitted indices local (always starting at zero) and
+    # map them to the frozen global bundle index in a derived worker shim.
+    # This also keeps SLURM_ARRAY_TASK_ID local for correct requeue semantics.
+    shim = _chunk_worker_shim(
+        original_script=original_script,
+        slurm_root=slurm_root,
+        global_start=start_index,
+    )
+    local_end = end_index - start_index
+    array_override = f"0-{local_end}{throttle}"
 
     # Defensive backoff: if even the configured slice is too large for the
     # current association policy, halve it until Slurm accepts it (down to
-    # one task). No submitted slice is repeated because coverage is journaled
-    # immediately after sbatch succeeds.
+    # one task). No submitted GLOBAL slice is repeated because coverage is
+    # journaled immediately after sbatch succeeds.
     while True:
         job_id, output = _sbatch(
-            slurm_root / script,
+            shim,
             None,
             array_override=array_override,
         )
@@ -545,7 +601,8 @@ def advance(
             break
         if not _is_limit_error(output):
             raise ResumeError(
-                f"{script} [{array_override}]: sbatch failed: {output}"
+                f"{script} global[{start_index}-{end_index}] "
+                f"local[{array_override}]: sbatch failed: {output}"
             )
         if end_index == start_index:
             raise ResumeError(
@@ -553,7 +610,13 @@ def advance(
                 f"submit-job limit: {output}"
             )
         end_index = start_index + max(0, (end_index - start_index) // 2)
-        array_override = f"{start_index}-{end_index}{throttle}"
+        local_end = end_index - start_index
+        array_override = f"0-{local_end}{throttle}"
+        shim = _chunk_worker_shim(
+            original_script=original_script,
+            slurm_root=slurm_root,
+            global_start=start_index,
+        )
 
     entry = {
         **job,
@@ -564,6 +627,9 @@ def advance(
         "array_start": start_index,
         "array_end": end_index,
         "array_override": array_override,
+        "global_array_start": start_index,
+        "global_array_end": end_index,
+        "chunk_worker_shim": str(shim),
         "planned_n_array_tasks": int(job["n_array_tasks"]),
         "n_array_tasks": end_index - start_index + 1,
     }
@@ -596,9 +662,12 @@ def advance(
         current_wave_job_ids=dependency,
         current_script=script,
         current_array_override=array_override,
+        current_global_array_range=f"{start_index}-{end_index}",
+        current_chunk_worker_shim=str(shim),
     )
     print(
-        f"wave {next_wave}: submitted {script} [{array_override}] as {job_id}; "
+        f"wave {next_wave}: submitted {script} "
+        f"global[{start_index}-{end_index}] local[{array_override}] as {job_id}; "
         f"controller {controller_id} will continue afterany."
     )
 
