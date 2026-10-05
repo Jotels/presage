@@ -64,6 +64,40 @@ def index(executed_ordering_v3):
     )
 
 
+# --- Scaling / lazy result loading -----------------------------------------
+
+
+def test_index_does_not_open_every_result_marker_during_construction(
+    executed_ordering_v3, monkeypatch
+):
+    """Large descriptor groups must not pay one filesystem open per plan node."""
+
+    from presage.ordering import extract as module
+
+    calls: list[str] = []
+    real = module.read_node_result
+
+    def counted(results_root, node_id):
+        calls.append(str(node_id))
+        return real(results_root, node_id)
+
+    monkeypatch.setattr(module, "read_node_result", counted)
+    lazy = V3Index(
+        plan_root=executed_ordering_v3["plan_root"],
+        results_root=executed_ordering_v3["results_root"],
+    )
+    assert calls == []
+
+    first = next(iter(lazy.by_id.values()))
+    expected = real(executed_ordering_v3["results_root"], first.node.node_id)
+    assert first.result == expected
+    assert calls == [first.node.node_id]
+
+    # The first access is cached: repeated descriptor use does not hit disk.
+    assert first.result == expected
+    assert calls == [first.node.node_id]
+
+
 # --- Coverage --------------------------------------------------------------
 
 
