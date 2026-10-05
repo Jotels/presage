@@ -161,12 +161,41 @@ class V3ExtractionIssue(BaseModel):
 # --- Plan + results index ---------------------------------------------------
 
 
-@dataclass
-class Rec:
-    """One frozen plan node joined with whatever result exists on disk."""
+_UNLOADED_RESULT = object()
 
-    node: WorkflowNodeSpec
-    result: NodeResult | None
+
+class Rec:
+    """One frozen plan node joined lazily with whatever result exists on disk.
+
+    Large v4 plans contain >100k nodes. Descriptor groups only touch a subset
+    of them, so eagerly opening every `node_result.json` at index
+    construction turns a CPU-only reduction into a filesystem crawl. Results
+    are therefore loaded on first access and cached for the lifetime of the
+    extraction pass.
+
+    The optional positional `result` argument is kept for tests and callers
+    that deliberately construct a record around an already-loaded result.
+    """
+
+    def __init__(
+        self,
+        node: WorkflowNodeSpec,
+        result: NodeResult | None | object = _UNLOADED_RESULT,
+        *,
+        results_root: Path | None = None,
+    ) -> None:
+        self.node = node
+        self._result = result
+        self._results_root = results_root
+
+    @property
+    def result(self) -> NodeResult | None:
+        if self._result is _UNLOADED_RESULT:
+            if self._results_root is None:
+                self._result = None
+            else:
+                self._result = read_node_result(self._results_root, self.node.node_id)
+        return self._result  # type: ignore[return-value]
 
     @property
     def ok(self) -> bool:
@@ -245,8 +274,7 @@ class V3Index:
         self.results_root = results_root
         self.nodes: list[WorkflowNodeSpec] = campaign_store.read_nodes(plan_root)
         self.by_id: dict[str, Rec] = {
-            node.node_id: Rec(node, read_node_result(results_root, node.node_id))
-            for node in self.nodes
+            node.node_id: Rec(node, results_root=results_root) for node in self.nodes
         }
         self.by_key: dict[str, Rec] = {
             rec.node.hypothesis_key: rec for rec in self.by_id.values()
