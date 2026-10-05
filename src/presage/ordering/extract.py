@@ -971,6 +971,12 @@ class Extractor:
         self.surface_config = surface_config
         self.cutoff_factor = float(coordination_cutoff_factor)
         self._layers: dict[str, ParentLayers | None] = {}
+        # Several environment descriptors query the same operational active
+        # site for one relaxed state.  Computing it repeatedly is expensive:
+        # it includes an O(N_metal^2) nearest-metal-spacing search.  Cache the
+        # resolved coordinating metals (or the scientific unavailability)
+        # once per state for this extraction pass.
+        self._active_sites: dict[str, list[int] | Unavailable] = {}
 
     # -- parents and states --------------------------------------------------
 
@@ -2799,31 +2805,49 @@ class V3SurfaceExtractors(V3Extractors):
         locus, which is the operational clean-state definition. A state
         with neither has no defined active site and the descriptor is left
         undefined rather than centred on the cell, or on a bystander.
+
+        The answer is cached per frozen state key.  This is execution-only
+        memoization: it changes neither the active-site definition nor any
+        descriptor value, but avoids repeating the O(N_metal^2) nearest
+        metal-spacing search for every descriptor emitted for the same state.
         """
         from presage.ordering.geometry import minimum_image_distance
 
-        positions = atoms.get_positions()
+        cached = self._active_sites.get(ref.key)
+        if isinstance(cached, Unavailable):
+            raise Unavailable(str(cached))
+        if cached is not None:
+            return cached
+
         try:
-            point = positions[self.triad_of(ref, atoms).oxygen]
-        except Unavailable:
-            indices = [
+            positions = atoms.get_positions()
+            try:
+                point = positions[self.triad_of(ref, atoms).oxygen]
+            except Unavailable:
+                indices = [
+                    i
+                    for i in self.ordering_locus_indices(ref.hypothesis)
+                    if 0 <= i < len(atoms)
+                ]
+                if not indices:
+                    raise Unavailable(
+                        f"{ref.key!r} carries neither a reactive triad nor a recorded "
+                        "ordering locus, so it has no defined active site"
+                    ) from None
+                point = np.mean([positions[i] for i in indices], axis=0)
+            cutoff = nearest_metal_metal_A(atoms) * self.cutoff_factor
+            cell = np.asarray(atoms.get_cell().array, dtype=float)
+            resolved = [
                 i
-                for i in self.ordering_locus_indices(ref.hypothesis)
-                if 0 <= i < len(atoms)
+                for i in metal_index_list(atoms)
+                if minimum_image_distance(cell, point, positions[i]) <= cutoff
             ]
-            if not indices:
-                raise Unavailable(
-                    f"{ref.key!r} carries neither a reactive triad nor a recorded "
-                    "ordering locus, so it has no defined active site"
-                ) from None
-            point = np.mean([positions[i] for i in indices], axis=0)
-        cutoff = nearest_metal_metal_A(atoms) * self.cutoff_factor
-        cell = np.asarray(atoms.get_cell().array, dtype=float)
-        return [
-            i
-            for i in metal_index_list(atoms)
-            if minimum_image_distance(cell, point, positions[i]) <= cutoff
-        ]
+        except Unavailable as exc:
+            self._active_sites[ref.key] = exc
+            raise
+
+        self._active_sites[ref.key] = resolved
+        return resolved
 
     def her_geometry(
         self, atoms: Atoms, top_indices: Sequence[int] | None, triad: Triad
