@@ -3275,13 +3275,31 @@ class V3FullExtractor(V3SurfaceExtractors):
     # =====================================================================
 
     def extract_environment(self) -> None:
+        print("[presage] Stage-F environment descriptors: state geometry", flush=True)
         self._emit_state_geometry()
+        print("[presage] Stage-F environment descriptors: Volmer shifts", flush=True)
         self._emit_volmer_shifts()
+        print(
+            "[presage] Stage-F environment descriptors: environment landscapes",
+            flush=True,
+        )
         self._emit_environment_landscapes()
+        print("[presage] Stage-F environment descriptors: complete", flush=True)
 
     def _emit_state_geometry(self) -> None:
         group = G_ENV
-        for ref in self.surface_states():
+        refs = self.surface_states()
+        print(
+            f"[presage] environment state geometry: {len(refs)} relaxed states",
+            flush=True,
+        )
+        for state_index, ref in enumerate(refs, start=1):
+            if state_index == 1 or state_index % 1000 == 0:
+                print(
+                    f"[presage] environment state geometry: "
+                    f"{state_index}/{len(refs)} states",
+                    flush=True,
+                )
             rec = self.index.relax(ref.key)
             atoms = self.index.relaxed_atoms(ref.key)
             columns = _state_columns(ref.hypothesis)
