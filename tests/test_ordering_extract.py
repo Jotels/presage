@@ -68,34 +68,48 @@ def index(executed_ordering_v3):
 
 
 def test_index_does_not_open_every_result_marker_during_construction(
-    executed_ordering_v3, monkeypatch
+    tmp_path, monkeypatch
 ):
     """Large descriptor groups must not pay one filesystem open per plan node."""
 
+    from presage.campaign.nodes import build_node
     from presage.ordering import extract as module
+    from presage.ordering import store as ordering_store
+
+    node = build_node(
+        hypothesis_key="descriptors/unit",
+        stage="F",
+        node_kind="descriptor_extract",
+        workflow_kind="descriptor",
+        workflow_params={"descriptor_group": "unit", "descriptor_names": []},
+    )
+    plan_root = tmp_path / "plan"
+    results_root = tmp_path / "results"
+    plan_root.mkdir()
+    results_root.mkdir()
+    (plan_root / ordering_store.CONTRACT_JSON).write_text("{}")
+
+    monkeypatch.setattr(module.campaign_store, "read_nodes", lambda root: [node])
+    monkeypatch.setattr(module, "_read_hypotheses", lambda root: {})
 
     calls: list[str] = []
-    real = module.read_node_result
 
-    def counted(results_root, node_id):
+    def counted(root, node_id):
         calls.append(str(node_id))
-        return real(results_root, node_id)
+        return None
 
     monkeypatch.setattr(module, "read_node_result", counted)
-    lazy = V3Index(
-        plan_root=executed_ordering_v3["plan_root"],
-        results_root=executed_ordering_v3["results_root"],
-    )
+
+    lazy = V3Index(plan_root=plan_root, results_root=results_root)
     assert calls == []
 
-    first = next(iter(lazy.by_id.values()))
-    expected = real(executed_ordering_v3["results_root"], first.node.node_id)
-    assert first.result == expected
-    assert calls == [first.node.node_id]
+    first = lazy.by_id[node.node_id]
+    assert first.result is None
+    assert calls == [node.node_id]
 
     # The first access is cached: repeated descriptor use does not hit disk.
-    assert first.result == expected
-    assert calls == [first.node.node_id]
+    assert first.result is None
+    assert calls == [node.node_id]
 
 
 # --- Coverage --------------------------------------------------------------
