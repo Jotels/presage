@@ -109,6 +109,7 @@ def audit_campaign_plan(
     *,
     bulk_root: Path | None = None,
     surface_root: Path | None = None,
+    static_spec_exempt_node_ids: set[str] | frozenset[str] | None = None,
 ) -> CampaignAuditReport:
     report = CampaignAuditReport()
 
@@ -152,7 +153,27 @@ def audit_campaign_plan(
     _audit_non_identity_fields(nodes, fail)
     _audit_task_routing(nodes, config, fail)
     _audit_preview_vs_production(nodes, fail)
-    report.n_static_specs_checked = _audit_static_specs(nodes, config, fail)
+
+    # A companion campaign may embed immutable, already-completed source
+    # nodes from a separately frozen campaign so its generated sub-DAG keeps
+    # exact provenance and dependency identity. Those imported nodes must
+    # still pass identity, routing, DAG, gate, hash, and contract checks
+    # above/below. The only inapplicable check is rebuilding their static
+    # CalculationSpec from THIS campaign's config, because they were not
+    # planned by this campaign.
+    exempt = set(static_spec_exempt_node_ids or ())
+    unknown_exempt = sorted(exempt - set(by_id))
+    for node_id in unknown_exempt:
+        fail(
+            "unknown_static_spec_exemption",
+            "static-spec exemption names a node not present in this plan",
+            node_id,
+        )
+    static_spec_nodes = [node for node in nodes if node.node_id not in exempt]
+    report.n_static_specs_checked = _audit_static_specs(
+        static_spec_nodes, config, fail
+    )
+
     _audit_dag(root, nodes, by_id, report, fail)
     _audit_stage_gates(nodes, by_id, fail)
     _audit_descriptor_contract(root, fail)
