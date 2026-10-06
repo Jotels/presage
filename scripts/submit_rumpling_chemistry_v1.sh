@@ -10,7 +10,7 @@ set -euo pipefail
 #
 # It never modifies the v4 plan or results.
 
-REPO="$($(git rev-parse --show-toplevel))"
+REPO="$(git rev-parse --show-toplevel)"
 cd "$REPO"
 
 RUNTIME="${RUNTIME:-/home/scratch12/jels/presage/runtime/rumpling_chemistry_v1}"
