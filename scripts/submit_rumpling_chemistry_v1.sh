@@ -181,9 +181,47 @@ cat "$LOG_ROOT/source_reuse.log"
 
 echo
 echo "[3/4] Auditing and rendering only NEW chemistry work..."
-PYTHONPATH=src uv run --frozen presage campaign audit \
-  --root "$PLAN_ROOT" >"$LOG_ROOT/audit.log" 2>&1
-tail -n 20 "$LOG_ROOT/audit.log"
+PLAN_ROOT="$PLAN_ROOT" CAMPAIGN_CONFIG="$CAMPAIGN_CONFIG" \
+PYTHONPATH=src uv run --frozen python - <<'PY' >"$LOG_ROOT/audit.log" 2>&1
+import json
+import os
+from pathlib import Path
+
+from presage.campaign.audit import audit_campaign_plan
+from presage.campaign.config import load_campaign_config
+
+plan = Path(os.environ["PLAN_ROOT"])
+config = load_campaign_config(Path(os.environ["CAMPAIGN_CONFIG"]))
+contract = json.loads((plan / "rumpling_chemistry_source.json").read_text())
+source_ids = frozenset(str(x) for x in contract["source_node_ids"])
+
+report = audit_campaign_plan(
+    plan,
+    config,
+    bulk_root=None,
+    surface_root=None,
+    static_spec_exempt_node_ids=source_ids,
+)
+
+print("PRESAGE rumpling chemistry companion audit")
+print("===========================================")
+print(f"nodes checked:         {report.n_nodes_checked}")
+print(f"dependencies checked:  {report.n_dependencies_checked}")
+print(f"static specs checked:  {report.n_static_specs_checked}")
+print(f"imported source nodes: {len(source_ids)}")
+print(f"errors:                {len(report.errors)}")
+print(f"warnings:              {len(report.warnings)}")
+for finding in report.findings:
+    marker = {"error": "ERROR", "warning": "warn ", "info": "info "}.get(
+        finding.severity, "info "
+    )
+    suffix = f" [{finding.node_id[:12]}]" if finding.node_id else ""
+    print(f"  {marker} {finding.code}: {finding.message}{suffix}")
+if not report.ok:
+    raise SystemExit(1)
+print("audit: OK")
+PY
+tail -n 30 "$LOG_ROOT/audit.log"
 
 rm -rf "$SLURM_ROOT"
 mkdir -p "$SLURM_ROOT"
