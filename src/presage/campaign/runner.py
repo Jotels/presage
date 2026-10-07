@@ -928,9 +928,12 @@ def _dispatch_neb(
             continue
         if not upstream.produced_structure_ids:
             continue
-        # ".../volmer:volmer_initial/relax" -> "volmer_initial": take the
-        # segment after the marker, not the rest of the path.
+        # ".../volmer:volmer_initial/relax" -> "volmer_initial".
+        # Multi-pair chemistry keys append "#pairN" to the endpoint role
+        # (e.g. "volmer_initial#pair2"); that suffix identifies the pair,
+        # not a distinct reaction ROLE, and must not enter the NEB gate.
         role = upstream.hypothesis_key.rsplit("/volmer:", 1)[-1].split("/", 1)[0]
+        role = role.split("#", 1)[0]
         endpoints[role] = read_produced_structure(
             context.results_root, upstream_id, upstream.produced_structure_ids[0]
         )
