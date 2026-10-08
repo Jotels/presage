@@ -114,10 +114,17 @@ def _distribution(values: list[float], prefix: str) -> dict[str, float | int]:
     out[f"{prefix}_std_eV"] = (
         float(np.std(arr, ddof=1)) if arr.size >= 2 else math.nan
     )
-    q25 = _quantile(arr, 0.25)
-    q75 = _quantile(arr, 0.75)
-    out[f"{prefix}_iqr_eV"] = q75 - q25
-    out[f"{prefix}_range_eV"] = float(np.max(arr) - np.min(arr))
+    # Dispersion is undefined for a one-point sample.  NumPy would return
+    # IQR=range=0, but that is not evidence of a homogeneous catalytic
+    # landscape; it is simply no information about landscape width.
+    if arr.size >= 2:
+        q25 = _quantile(arr, 0.25)
+        q75 = _quantile(arr, 0.75)
+        out[f"{prefix}_iqr_eV"] = q75 - q25
+        out[f"{prefix}_range_eV"] = float(np.max(arr) - np.min(arr))
+    else:
+        out[f"{prefix}_iqr_eV"] = math.nan
+        out[f"{prefix}_range_eV"] = math.nan
     out[f"{prefix}_q10_eV"] = _quantile(arr, 0.10)
     out[f"{prefix}_q90_eV"] = _quantile(arr, 0.90)
     return out
@@ -129,6 +136,39 @@ def _spearman(frame: pd.DataFrame, x: str, y: str) -> tuple[int, float, float]:
         return len(clean), math.nan, math.nan
     result = spearmanr(clean[x], clean[y])
     return len(clean), float(result.statistic), float(result.pvalue)
+
+
+def _partial_spearman_one_control(
+    frame: pd.DataFrame,
+    x: str,
+    y: str,
+    control: str,
+) -> tuple[int, float]:
+    """Partial Spearman rho for x/y after controlling one continuous axis.
+
+    This is the ordinary partial-correlation identity applied to Spearman
+    rank correlations.  It is descriptive only; no permutation procedure
+    is used and no p-value is reported for this adjusted statistic.
+    """
+    clean = (
+        frame[[x, y, control]]
+        .replace([np.inf, -np.inf], np.nan)
+        .dropna()
+    )
+    if (
+        len(clean) < 4
+        or clean[x].nunique() < 2
+        or clean[y].nunique() < 2
+        or clean[control].nunique() < 2
+    ):
+        return len(clean), math.nan
+    r_xy = float(spearmanr(clean[x], clean[y]).statistic)
+    r_xz = float(spearmanr(clean[x], clean[control]).statistic)
+    r_yz = float(spearmanr(clean[y], clean[control]).statistic)
+    denom = math.sqrt(max(0.0, (1.0 - r_xz**2) * (1.0 - r_yz**2)))
+    if denom <= 0.0:
+        return len(clean), math.nan
+    return len(clean), (r_xy - r_xz * r_yz) / denom
 
 
 def _descriptor_map(
@@ -350,6 +390,8 @@ def main() -> None:
                 "converged": None if result is None else result.converged,
                 "forward_barrier_eV": diagnostics.get("forward_barrier_eV"),
                 "reverse_barrier_eV": diagnostics.get("reverse_barrier_eV"),
+                "preclimb_steps": diagnostics.get("preclimb_steps"),
+                "climbing_steps": diagnostics.get("climbing_steps"),
                 "reaction_delta_E_eV": reaction_delta,
                 "initial_state": endpoint_state.get("volmer_initial"),
                 "final_state": endpoint_state.get("volmer_final"),
@@ -386,6 +428,11 @@ def main() -> None:
             "n_H_success": int(len(h_state)),
             "n_volmer_planned": int(meta.get("n_volmer_pairs") or 0),
             "n_volmer_neb_converged": int(len(neb_state)),
+            "volmer_convergence_fraction": (
+                float(len(neb_state)) / float(int(meta.get("n_volmer_pairs") or 0))
+                if int(meta.get("n_volmer_pairs") or 0) > 0
+                else math.nan
+            ),
         }
         row.update(
             _distribution(
@@ -539,6 +586,160 @@ def main() -> None:
         )
     )
 
+    # ------------------------------------------------------------------
+    # Robustness checks requested for the mechanistic interpretation.
+    # ------------------------------------------------------------------
+    convergence_group = (
+        states.groupby(["arm", "facet_label", "state_role"], dropna=False)
+        .agg(
+            n_states=("hypothesis_key", "size"),
+            mean_convergence_fraction=("volmer_convergence_fraction", "mean"),
+            median_convergence_fraction=("volmer_convergence_fraction", "median"),
+            full_coverage_states=(
+                "n_volmer_neb_converged",
+                lambda s: int(
+                    (
+                        s.to_numpy()
+                        == states.loc[s.index, "n_volmer_planned"].to_numpy()
+                    ).sum()
+                ),
+            ),
+        )
+        .reset_index()
+    )
+    convergence_group.to_csv(
+        output / "neb_convergence_by_group.csv", index=False
+    )
+
+    bias_rows: list[dict[str, Any]] = []
+    bias_strata: list[tuple[str, pd.DataFrame]] = [
+        ("core_all", states[states["arm"] == "core"]),
+        ("core_fcc111", states[(states["arm"] == "core") & (states["facet_label"] == "fcc(111)")]),
+        ("core_bcc110", states[(states["arm"] == "core") & (states["facet_label"] == "bcc(110)")]),
+        ("validation_all", states[states["arm"] == "validation"]),
+    ]
+    for label, frame in bias_strata:
+        for predictor in ("rumpling_std_A", "x_Mo"):
+            n, rho, p = _spearman(
+                frame, predictor, "volmer_convergence_fraction"
+            )
+            bias_rows.append(
+                {
+                    "stratum": label,
+                    "predictor": predictor,
+                    "n": n,
+                    "spearman_rho": rho,
+                    "p_value": p,
+                }
+            )
+    convergence_bias = pd.DataFrame(bias_rows)
+    convergence_bias.to_csv(
+        output / "neb_convergence_bias.csv", index=False
+    )
+
+    robustness_rows: list[dict[str, Any]] = []
+    robustness_strata: list[tuple[str, pd.DataFrame]] = [
+        (
+            "core_fcc111",
+            changes[
+                (changes["arm"] == "core")
+                & (changes["facet_label"] == "fcc(111)")
+            ],
+        ),
+        (
+            "core_bcc110",
+            changes[
+                (changes["arm"] == "core")
+                & (changes["facet_label"] == "bcc(110)")
+            ],
+        ),
+        (
+            "validation_fcc111",
+            changes[
+                (changes["arm"] == "validation")
+                & (changes["facet_label"] == "fcc(111)")
+            ],
+        ),
+        (
+            "validation_bcc110",
+            changes[
+                (changes["arm"] == "validation")
+                & (changes["facet_label"] == "bcc(110)")
+            ],
+        ),
+    ]
+    for label, frame in robustness_strata:
+        n, rho, p = _spearman(
+            frame,
+            "delta_rumpling_std_A",
+            "delta_H_attach_iqr_eV",
+        )
+        n_adj, partial = _partial_spearman_one_control(
+            frame,
+            "delta_rumpling_std_A",
+            "delta_H_attach_iqr_eV",
+            "x_Mo",
+        )
+        robustness_rows.append(
+            {
+                "stratum": label,
+                "n": n,
+                "spearman_rho": rho,
+                "p_value": p,
+                "n_partial_xMo": n_adj,
+                "partial_spearman_rho_controlling_xMo": partial,
+            }
+        )
+    h_iqr_robustness = pd.DataFrame(robustness_rows)
+    h_iqr_robustness.to_csv(
+        output / "h_iqr_robustness.csv", index=False
+    )
+
+    nonconv = volmer[volmer["result_state"] == "not_converged"].copy()
+    step_summary = {
+        "n_not_converged": int(len(nonconv)),
+        "preclimb_steps_median": (
+            float(nonconv["preclimb_steps"].dropna().median())
+            if nonconv["preclimb_steps"].notna().any()
+            else None
+        ),
+        "preclimb_steps_max": (
+            float(nonconv["preclimb_steps"].dropna().max())
+            if nonconv["preclimb_steps"].notna().any()
+            else None
+        ),
+        "climbing_steps_median": (
+            float(nonconv["climbing_steps"].dropna().median())
+            if nonconv["climbing_steps"].notna().any()
+            else None
+        ),
+        "climbing_steps_max": (
+            float(nonconv["climbing_steps"].dropna().max())
+            if nonconv["climbing_steps"].notna().any()
+            else None
+        ),
+        "n_at_climbing_300": int(
+            (pd.to_numeric(nonconv["climbing_steps"], errors="coerce") >= 300).sum()
+        ),
+    }
+
+    print("\nH-IQR ROBUSTNESS BY FACET")
+    print(
+        h_iqr_robustness.to_string(
+            index=False,
+            float_format=lambda x: f"{x:.4f}",
+        )
+    )
+    print("\nNEB CONVERGENCE BIAS")
+    print(
+        convergence_bias.to_string(
+            index=False,
+            float_format=lambda x: f"{x:.4f}",
+        )
+    )
+    print("\nNON-CONVERGED NEB STEP USAGE")
+    print(json.dumps(step_summary, indent=2, sort_keys=True))
+
     summary = {
         "source_states": int(len(states)),
         "h_rows": int(len(h)),
@@ -559,12 +760,16 @@ def main() -> None:
         "historical_outcomes_read": False,
         "absolute_delta_G_H_claimed": False,
         "permutation_tests_performed": False,
+        "not_converged_step_summary": step_summary,
         "outputs": [
             "h_site_rows.csv",
             "volmer_pair_rows.csv",
             "state_summary.csv",
             "matched_changes.csv",
             "matched_change_correlations.csv",
+            "neb_convergence_by_group.csv",
+            "neb_convergence_bias.csv",
+            "h_iqr_robustness.csv",
         ],
     }
     (output / "analysis_summary.json").write_text(
