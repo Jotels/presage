@@ -51,6 +51,9 @@ DEFAULT_RUNTIME = Path(
 DEFAULT_V4 = Path(
     "/home/scratch12/jels/presage/runtime/rumpling_response_v4"
 )
+DEFAULT_RESCUE = Path(
+    "/home/scratch12/jels/presage/runtime/rumpling_chemistry_neb_rescue_v1"
+)
 
 H_RE = re.compile(r"/single_ads:H@(?P<site>.+):r(?P<rep>\d+)/relax$")
 PAIR_RE = re.compile(r"/volmer_pair(?:#pair(?P<pair>\d+))?/neb$")
@@ -204,11 +207,22 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--runtime", type=Path, default=DEFAULT_RUNTIME)
     parser.add_argument("--v4-runtime", type=Path, default=DEFAULT_V4)
+    parser.add_argument(
+        "--neb-rescue-runtime",
+        type=Path,
+        default=DEFAULT_RESCUE,
+        help=(
+            "optional append-only extended-step NEB rescue runtime; "
+            "successful rescue results replace only their matching original "
+            "not-converged barrier in the effective analysis"
+        ),
+    )
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args()
 
     runtime = args.runtime
     v4_runtime = args.v4_runtime
+    rescue_runtime = args.neb_rescue_runtime
     plan_root = runtime / "plan"
     results_root = runtime / "results"
     v4_plan = v4_runtime / "plan"
@@ -266,6 +280,19 @@ def main() -> None:
 
     cache: dict[tuple[str, str], NodeResult | None] = {}
     read_counter = [0]
+
+    # Optional append-only rescue of the original not-converged NEBs.
+    # Mapping is original node ID -> scientifically distinct rescue node ID.
+    # We never replace an original success; rescue is fallback-only.
+    rescue_results_root = rescue_runtime / "results"
+    rescue_contract_path = rescue_runtime / "plan" / "neb_rescue_source.json"
+    rescue_by_original: dict[str, str] = {}
+    if rescue_contract_path.is_file():
+        rescue_contract = json.loads(rescue_contract_path.read_text())
+        rescue_by_original = {
+            str(row["original_node_id"]): str(row["rescue_node_id"])
+            for row in rescue_contract.get("mapping", [])
+        }
 
     source_energy: dict[str, float | None] = {}
     source_state_status: dict[str, str] = {}
@@ -341,11 +368,46 @@ def main() -> None:
             else 0
         )
 
-        result = _result(
+        original_result = _result(
             results_root, node.node_id, cache=cache, counter=read_counter
         )
-        state = "no_result" if result is None else str(result.state)
-        diagnostics = _safe_json(None if result is None else result.diagnostics_json)
+        original_state = (
+            "no_result" if original_result is None else str(original_result.state)
+        )
+        rescue_result = None
+        rescue_state = None
+        rescue_node_id = rescue_by_original.get(node.node_id)
+        if (
+            rescue_node_id is not None
+            and original_result is not None
+            and original_result.state != "success"
+        ):
+            rescue_result = _result(
+                rescue_results_root,
+                rescue_node_id,
+                cache=cache,
+                counter=read_counter,
+            )
+            rescue_state = (
+                "no_result" if rescue_result is None else str(rescue_result.state)
+            )
+
+        effective_result = original_result
+        barrier_source = "original"
+        if (
+            original_result is not None
+            and original_result.state != "success"
+            and rescue_result is not None
+        ):
+            effective_result = rescue_result
+            barrier_source = "rescue"
+
+        state = (
+            "no_result" if effective_result is None else str(effective_result.state)
+        )
+        diagnostics = _safe_json(
+            None if effective_result is None else effective_result.diagnostics_json
+        )
 
         endpoint_energy: dict[str, float] = {}
         endpoint_state: dict[str, str] = {}
@@ -386,8 +448,14 @@ def main() -> None:
                 "node_id": node.node_id,
                 "hypothesis_key": node.hypothesis_key,
                 "pair_index": pair_index,
+                "original_result_state": original_state,
+                "rescue_node_id": rescue_node_id,
+                "rescue_result_state": rescue_state,
+                "barrier_source": barrier_source,
                 "result_state": state,
-                "converged": None if result is None else result.converged,
+                "converged": (
+                    None if effective_result is None else effective_result.converged
+                ),
                 "forward_barrier_eV": diagnostics.get("forward_barrier_eV"),
                 "reverse_barrier_eV": diagnostics.get("reverse_barrier_eV"),
                 "preclimb_steps": diagnostics.get("preclimb_steps"),
@@ -522,9 +590,22 @@ def main() -> None:
     print(f"source states:          {len(states)}")
     print(f"H relax rows:           {len(h)}  states={dict(h_status)}")
     print(
-        f"Volmer NEB rows:        {len(volmer)}  states={dict(neb_status)}  "
+        f"Volmer NEB rows:        {len(volmer)}  effective_states={dict(neb_status)}  "
         f"converged={neb_converged}"
     )
+    if rescue_by_original:
+        rescue_used = int((volmer["barrier_source"] == "rescue").sum())
+        rescue_success = int(
+            (
+                (volmer["barrier_source"] == "rescue")
+                & (volmer["result_state"] == "success")
+                & (volmer["converged"] == True)  # noqa: E712
+            ).sum()
+        )
+        print(
+            f"rescue fallback:        mapped={len(rescue_by_original)}  "
+            f"used={rescue_used}  converged={rescue_success}"
+        )
     print(
         "rumpling coverage:      "
         f"{states['rumpling_std_A'].notna().sum()}/{len(states)}"
@@ -747,6 +828,26 @@ def main() -> None:
         "volmer_rows": int(len(volmer)),
         "volmer_result_states": dict(neb_status),
         "volmer_converged": neb_converged,
+        "neb_rescue_runtime": (
+            str(rescue_runtime) if rescue_contract_path.is_file() else None
+        ),
+        "neb_rescue_mapped": int(len(rescue_by_original)),
+        "neb_rescue_used": (
+            int((volmer["barrier_source"] == "rescue").sum())
+            if "barrier_source" in volmer.columns
+            else 0
+        ),
+        "neb_rescue_converged": (
+            int(
+                (
+                    (volmer["barrier_source"] == "rescue")
+                    & (volmer["result_state"] == "success")
+                    & (volmer["converged"] == True)  # noqa: E712
+                ).sum()
+            )
+            if "barrier_source" in volmer.columns
+            else 0
+        ),
         "rumpling_states_computed": int(states["rumpling_std_A"].notna().sum()),
         "states_full_H_coverage": int(
             (states["n_H_success"] == states["n_H_planned"]).sum()
