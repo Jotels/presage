@@ -802,6 +802,9 @@ def main() -> None:
         "n_at_climbing_300": int(
             (pd.to_numeric(nonconv["climbing_steps"], errors="coerce") >= 300).sum()
         ),
+        "n_at_climbing_600": int(
+            (pd.to_numeric(nonconv["climbing_steps"], errors="coerce") >= 600).sum()
+        ),
     }
 
     print("\nH-IQR ROBUSTNESS BY FACET")
