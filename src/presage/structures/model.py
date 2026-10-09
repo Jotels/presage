@@ -15,7 +15,7 @@ from typing import Literal
 
 import numpy as np
 from ase import Atoms
-from ase.constraints import FixAtoms
+from ase.constraints import FixAtoms, FixCartesian
 from pydantic import BaseModel, ConfigDict, model_validator
 
 from presage.errors import UnsupportedConstraintError
@@ -43,10 +43,41 @@ class FixAtomsSpec(BaseModel):
         return self
 
 
-# The only supported constraint type in PR2. Extend deliberately, not
-# implicitly -- an unsupported constraint must fail loudly (see
-# `portable_from_ase`), never be silently dropped.
-ConstraintSpec = FixAtomsSpec
+class FixCartesianSpec(BaseModel):
+    """Portable representation of `ase.constraints.FixCartesian`.
+
+    `mask=(True, False, True)` means x/z are fixed while y remains free,
+    exactly matching ASE's semantics.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["FixCartesian"] = "FixCartesian"
+    indices: list[int]
+    mask: list[bool]
+
+    @model_validator(mode="after")
+    def _check_payload(self) -> FixCartesianSpec:
+        if any(i < 0 for i in self.indices):
+            raise ValueError(
+                f"FixCartesian indices must be non-negative: {self.indices}"
+            )
+        if len(set(self.indices)) != len(self.indices):
+            raise ValueError(
+                "FixCartesian indices must not contain duplicates: "
+                f"{self.indices}"
+            )
+        if len(self.mask) != 3:
+            raise ValueError(
+                f"FixCartesian mask must have length 3, got {self.mask}"
+            )
+        return self
+
+
+# Supported portable constraint types. Extend deliberately, not implicitly:
+# an unsupported constraint must fail loudly (see `portable_from_ase`),
+# never be silently dropped.
+ConstraintSpec = FixAtomsSpec | FixCartesianSpec
 
 
 class PortableStructure(BaseModel):
@@ -125,12 +156,19 @@ def _extract_constraints(atoms: Atoms) -> list[ConstraintSpec]:
             specs.append(
                 FixAtomsSpec(indices=[int(i) for i in constraint.get_indices()])
             )
+        elif isinstance(constraint, FixCartesian):
+            specs.append(
+                FixCartesianSpec(
+                    indices=[int(i) for i in constraint.get_indices()],
+                    mask=[bool(v) for v in constraint.mask.tolist()],
+                )
+            )
         else:
             raise UnsupportedConstraintError(
                 "Unsupported ASE constraint type "
                 f"{type(constraint).__name__!r}. PRESAGE currently supports "
-                "only ase.constraints.FixAtoms; add explicit support before "
-                "using this constraint type."
+                "ase.constraints.FixAtoms and FixCartesian; add explicit "
+                "support before using this constraint type."
             )
     return specs
 
@@ -139,7 +177,8 @@ def portable_from_ase(atoms: Atoms) -> PortableStructure:
     """Build a `PortableStructure` from an ASE `Atoms` object.
 
     Raises `UnsupportedConstraintError` if `atoms` carries a constraint
-    type other than `FixAtoms` -- constraints are never silently dropped.
+    type other than `FixAtoms` or `FixCartesian` -- constraints are never
+    silently dropped.
     """
     atomic_numbers = [int(z) for z in atoms.get_atomic_numbers()]
     positions_A = [
@@ -177,16 +216,20 @@ def portable_to_ase(structure: PortableStructure) -> Atoms:
         cell=np.array(structure.cell_A, dtype=float),
         pbc=structure.pbc,
     )
-    fix_indices: list[int] = []
+    constraints = []
     for constraint in structure.constraints:
         if isinstance(constraint, FixAtomsSpec):
-            fix_indices.extend(constraint.indices)
+            constraints.append(FixAtoms(indices=constraint.indices))
+        elif isinstance(constraint, FixCartesianSpec):
+            constraints.append(
+                FixCartesian(constraint.indices, mask=constraint.mask)
+            )
         else:  # pragma: no cover - exhaustive with current ConstraintSpec union
             raise UnsupportedConstraintError(
                 f"Unsupported constraint spec type {type(constraint).__name__!r}"
             )
-    if fix_indices:
-        atoms.set_constraint(FixAtoms(indices=sorted(set(fix_indices))))
+    if constraints:
+        atoms.set_constraint(constraints)
     return atoms
 
 

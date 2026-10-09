@@ -33,6 +33,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import numpy as np
 from ase import Atoms
+from ase.constraints import FixCartesian
 
 from presage.campaign import produce
 from presage.campaign.materialize import (
@@ -72,6 +73,7 @@ V3_RECIPE_KINDS: frozenset[str] = frozenset(
         "ordering_double_swap",
         "vacancy_migration_pair",
         "oxygen_conditioned_migration_pair",
+        "rumpling_amplitude_reference",
     }
 )
 
@@ -349,6 +351,73 @@ def materialize_v3_node(
 
     if kind in ("ordering_swap", "ordering_double_swap"):
         atoms = _materialize_swaps(recipe, parent, fixed, diagnostics)
+        return {own_key: atoms}, diagnostics
+
+    if kind == "rumpling_amplitude_reference":
+        if surface_config is None:
+            raise MaterializationBlocked(
+                "a rumpling-amplitude reference needs the inherited surface "
+                "config to recover the frozen crystallographic top layer"
+            )
+        membership = produce.parent_layer_membership(
+            node=node,
+            parent_node_id=parent_node_id,
+            parent_structure_id=parent_structure_id,
+            plan_nodes=plan_nodes,
+            results_root=results_root,
+            surface_config=surface_config,
+            layer_semantics=produce.ROOT_TRACKED,
+        )
+        diagnostics.update(membership.diagnostics())
+        layers = parent_surface_layers(
+            parent,
+            surface_config,
+            layers=membership.layers,
+            n_layers=None,
+        )
+        top = top_layer_indices(layers)
+        if not top:
+            raise MaterializationBlocked(
+                "the tracked parent has no top-layer metal atoms"
+            )
+
+        amplitude = float(recipe["rumpling_amplitude"])
+        if not 0.0 <= amplitude <= 1.0:
+            raise MaterializationBlocked(
+                f"rumpling_amplitude must lie in [0,1], got {amplitude}"
+            )
+
+        atoms = parent.copy()
+        z = atoms.positions[top, 2].copy()
+        z_mean = float(np.mean(z))
+        initial_std = float(np.std(z))
+        atoms.positions[top, 2] = z_mean + amplitude * (z - z_mean)
+
+        inherited_constraints = [
+            constraint.copy() if hasattr(constraint, "copy") else constraint
+            for constraint in atoms.constraints
+        ]
+        # Freeze only the out-of-plane coordinate of the tracked top metal
+        # layer.  x/y motion, every mobile subsurface atom and every
+        # adsorbate/solvent atom remain free.
+        inherited_constraints.append(
+            FixCartesian(top, mask=(False, False, True))
+        )
+        atoms.set_constraint(inherited_constraints)
+
+        diagnostics.update(
+            {
+                "rumpling_reference": True,
+                "rumpling_amplitude": amplitude,
+                "top_layer_indices": list(map(int, top)),
+                "top_layer_mean_z_A": z_mean,
+                "source_top_layer_rumpling_std_A": initial_std,
+                "imposed_top_layer_rumpling_std_A": float(
+                    np.std(atoms.positions[top, 2])
+                ),
+                "top_z_fixed_only": True,
+            }
+        )
         return {own_key: atoms}, diagnostics
 
     if kind == "vacancy_migration_pair":

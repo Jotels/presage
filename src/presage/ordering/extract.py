@@ -161,12 +161,41 @@ class V3ExtractionIssue(BaseModel):
 # --- Plan + results index ---------------------------------------------------
 
 
-@dataclass
-class Rec:
-    """One frozen plan node joined with whatever result exists on disk."""
+_UNLOADED_RESULT = object()
 
-    node: WorkflowNodeSpec
-    result: NodeResult | None
+
+class Rec:
+    """One frozen plan node joined lazily with whatever result exists on disk.
+
+    Large v4 plans contain >100k nodes. Descriptor groups only touch a subset
+    of them, so eagerly opening every `node_result.json` at index
+    construction turns a CPU-only reduction into a filesystem crawl. Results
+    are therefore loaded on first access and cached for the lifetime of the
+    extraction pass.
+
+    The optional positional `result` argument is kept for tests and callers
+    that deliberately construct a record around an already-loaded result.
+    """
+
+    def __init__(
+        self,
+        node: WorkflowNodeSpec,
+        result: NodeResult | None | object = _UNLOADED_RESULT,
+        *,
+        results_root: Path | None = None,
+    ) -> None:
+        self.node = node
+        self._result = result
+        self._results_root = results_root
+
+    @property
+    def result(self) -> NodeResult | None:
+        if self._result is _UNLOADED_RESULT:
+            if self._results_root is None:
+                self._result = None
+            else:
+                self._result = read_node_result(self._results_root, self.node.node_id)
+        return self._result  # type: ignore[return-value]
 
     @property
     def ok(self) -> bool:
@@ -245,8 +274,7 @@ class V3Index:
         self.results_root = results_root
         self.nodes: list[WorkflowNodeSpec] = campaign_store.read_nodes(plan_root)
         self.by_id: dict[str, Rec] = {
-            node.node_id: Rec(node, read_node_result(results_root, node.node_id))
-            for node in self.nodes
+            node.node_id: Rec(node, results_root=results_root) for node in self.nodes
         }
         self.by_key: dict[str, Rec] = {
             rec.node.hypothesis_key: rec for rec in self.by_id.values()
@@ -943,6 +971,12 @@ class Extractor:
         self.surface_config = surface_config
         self.cutoff_factor = float(coordination_cutoff_factor)
         self._layers: dict[str, ParentLayers | None] = {}
+        # Several environment descriptors query the same operational active
+        # site for one relaxed state.  Computing it repeatedly is expensive:
+        # it includes an O(N_metal^2) nearest-metal-spacing search.  Cache the
+        # resolved coordinating metals (or the scientific unavailability)
+        # once per state for this extraction pass.
+        self._active_sites: dict[str, list[int] | Unavailable] = {}
 
     # -- parents and states --------------------------------------------------
 
@@ -2771,31 +2805,49 @@ class V3SurfaceExtractors(V3Extractors):
         locus, which is the operational clean-state definition. A state
         with neither has no defined active site and the descriptor is left
         undefined rather than centred on the cell, or on a bystander.
+
+        The answer is cached per frozen state key.  This is execution-only
+        memoization: it changes neither the active-site definition nor any
+        descriptor value, but avoids repeating the O(N_metal^2) nearest
+        metal-spacing search for every descriptor emitted for the same state.
         """
         from presage.ordering.geometry import minimum_image_distance
 
-        positions = atoms.get_positions()
+        cached = self._active_sites.get(ref.key)
+        if isinstance(cached, Unavailable):
+            raise Unavailable(str(cached))
+        if cached is not None:
+            return cached
+
         try:
-            point = positions[self.triad_of(ref, atoms).oxygen]
-        except Unavailable:
-            indices = [
+            positions = atoms.get_positions()
+            try:
+                point = positions[self.triad_of(ref, atoms).oxygen]
+            except Unavailable:
+                indices = [
+                    i
+                    for i in self.ordering_locus_indices(ref.hypothesis)
+                    if 0 <= i < len(atoms)
+                ]
+                if not indices:
+                    raise Unavailable(
+                        f"{ref.key!r} carries neither a reactive triad nor a recorded "
+                        "ordering locus, so it has no defined active site"
+                    ) from None
+                point = np.mean([positions[i] for i in indices], axis=0)
+            cutoff = nearest_metal_metal_A(atoms) * self.cutoff_factor
+            cell = np.asarray(atoms.get_cell().array, dtype=float)
+            resolved = [
                 i
-                for i in self.ordering_locus_indices(ref.hypothesis)
-                if 0 <= i < len(atoms)
+                for i in metal_index_list(atoms)
+                if minimum_image_distance(cell, point, positions[i]) <= cutoff
             ]
-            if not indices:
-                raise Unavailable(
-                    f"{ref.key!r} carries neither a reactive triad nor a recorded "
-                    "ordering locus, so it has no defined active site"
-                ) from None
-            point = np.mean([positions[i] for i in indices], axis=0)
-        cutoff = nearest_metal_metal_A(atoms) * self.cutoff_factor
-        cell = np.asarray(atoms.get_cell().array, dtype=float)
-        return [
-            i
-            for i in metal_index_list(atoms)
-            if minimum_image_distance(cell, point, positions[i]) <= cutoff
-        ]
+        except Unavailable as exc:
+            self._active_sites[ref.key] = exc
+            raise
+
+        self._active_sites[ref.key] = resolved
+        return resolved
 
     def her_geometry(
         self, atoms: Atoms, top_indices: Sequence[int] | None, triad: Triad
@@ -3223,13 +3275,31 @@ class V3FullExtractor(V3SurfaceExtractors):
     # =====================================================================
 
     def extract_environment(self) -> None:
+        print("[presage] Stage-F environment descriptors: state geometry", flush=True)
         self._emit_state_geometry()
+        print("[presage] Stage-F environment descriptors: Volmer shifts", flush=True)
         self._emit_volmer_shifts()
+        print(
+            "[presage] Stage-F environment descriptors: environment landscapes",
+            flush=True,
+        )
         self._emit_environment_landscapes()
+        print("[presage] Stage-F environment descriptors: complete", flush=True)
 
     def _emit_state_geometry(self) -> None:
         group = G_ENV
-        for ref in self.surface_states():
+        refs = self.surface_states()
+        print(
+            f"[presage] environment state geometry: {len(refs)} relaxed states",
+            flush=True,
+        )
+        for state_index, ref in enumerate(refs, start=1):
+            if state_index == 1 or state_index % 1000 == 0:
+                print(
+                    f"[presage] environment state geometry: "
+                    f"{state_index}/{len(refs)} states",
+                    flush=True,
+                )
             rec = self.index.relax(ref.key)
             atoms = self.index.relaxed_atoms(ref.key)
             columns = _state_columns(ref.hypothesis)

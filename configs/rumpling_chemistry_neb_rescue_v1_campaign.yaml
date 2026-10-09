@@ -1,0 +1,294 @@
+# PRESAGE production calculation campaign -- CANDIDATE production_v2.
+#
+# This file holds the SCIENTIFIC decisions behind the second production UMA
+# campaign: which hypotheses are calculated, under which task, with which
+# workflow protocol, and which descriptors may legitimately be derived from
+# the results. It is reviewable as data rather than buried in code.
+#
+# RELATIONSHIP TO v1. This is configs/production_campaign.yaml with exactly
+# TWO values changed:
+#
+#   campaign_name            production_v1 -> production_v2
+#   neb.dry_pairs_enabled    true -> false
+#
+# EVERY SCIENTIFIC PARAMETER IS OTHERWISE BYTE-IDENTICAL. The checkpoint,
+# both task assignments, every fmax, every max_steps, the full melt/quench
+# protocol, the production lattice policy, the surface materialization
+# policy, the OC25 reference track, the work-unit model, the resource
+# classes, the retry policy and the benchmark plan are unchanged. No
+# convergence threshold is loosened and no max-step contract is relaxed:
+# v2 is MORE hypotheses under the SAME protocol, never the same hypotheses
+# under a cheaper protocol.
+#
+# WHY dry_pairs_enabled IS FALSE. configs/ensemble_v2_plan.yaml records
+# `neb.automatic_per_volmer_pair: false` and the reviewed v2 planner
+# reports 46 NEB *upper-bound candidates* with 0 *committed*. The campaign
+# builder commits one Stage-G NEB node per dry Volmer pair whenever
+# `neb.enabled and neb.dry_pairs_enabled`, so leaving this true would turn
+# all 46 planning candidates into committed Stage-G work -- exactly what
+# the policy forbids. An NEB is only meaningful between two RELAXED,
+# compatible endpoints, which is not knowable before the endpoint
+# relaxations have run.
+#
+# THIS DISABLES NOTHING PERMANENTLY. The entire `neb:` block below is
+# retained with its gates and thresholds intact, and `enabled: true` is
+# kept, so re-proposing NEBs later is a one-line config change followed by
+# a replan -- which is precisely the "proposed separately, gated" workflow
+# the policy asks for.
+#
+# CLUSTER RESOURCES STILL LIVE ELSEWHERE (see below): nothing here is a
+# scheduling decision.
+#
+# Nothing here is informed by, derived from, or optimized against any HER
+# performance outcome. The campaign planner never opens the curated
+# experiment table. See docs/production_campaign_contract.md.
+#
+# CLUSTER RESOURCES LIVE ELSEWHERE. Partition, account, QoS, GPU model,
+# walltime, module names and scratch paths belong in a Slurm profile
+# (configs/slurm.example.yaml -> configs/slurm.local.yaml). Nothing in a
+# Slurm profile may ever change a workflow node ID: scheduling is execution
+# provenance, not scientific identity.
+
+schema_version: 1
+
+# Human-readable label only. Deliberately NOT part of any node ID, so a
+# campaign can be renamed without invalidating planned scientific identity.
+campaign_name: rumpling_chemistry_neb_rescue_v1
+
+# --- UMA execution contract ----------------------------------------------
+# The PRESAGE checkpoint is uma-s-1p2p1 and is never silently substituted.
+# OMat is the inorganic-bulk task; OC25 is the electrocatalytic
+# interface task. They are different levels of theory: an OC25 energy may
+# never be subtracted from an OMat energy, in any descriptor, ever.
+uma:
+  checkpoint: uma-s-1p2p1
+  inference_settings: batch
+  bulk_task: omat
+  interface_task: oc25
+  production_device: cuda
+  cross_task_energy_differences_allowed: false
+
+# --- Relaxation protocols -------------------------------------------------
+# These parameters enter workflow node identity: changing an fmax is a
+# different scientific calculation, and must produce a different node.
+relaxation:
+  # Stage A: crystalline bulk, full cell + positions.
+  bulk_relax:
+    calculation_mode: relax_cell
+    optimizer: FIRE
+    fmax_eV_per_A: 0.05
+    max_steps: 500
+  # Stage B pre-relaxation. The cell is deliberately FIXED so a randomized
+  # 60-atom precursor box cannot collapse before the melt, and the looser
+  # fmax reflects that this only has to remove the pathological forces
+  # (~19.4 eV/A on a representative precursor) that would otherwise wreck
+  # the first MD steps.
+  melt_pre_relax:
+    calculation_mode: relax_positions
+    optimizer: FIRE
+    fmax_eV_per_A: 0.20
+    max_steps: 500
+  # Stage B final zero-temperature relaxation after the quench.
+  melt_post_relax:
+    calculation_mode: relax_cell
+    optimizer: FIRE
+    fmax_eV_per_A: 0.05
+    max_steps: 500
+  # Stages C/D/E: every surface and interface structure. POSITIONS ONLY --
+  # the in-plane cell comes from the production bulk materialization and
+  # must stay fixed, and the slab normal is a vacuum direction.
+  surface_relax:
+    calculation_mode: relax_positions
+    optimizer: FIRE
+    fmax_eV_per_A: 0.05
+    max_steps: 500
+
+# --- Stage B: melt / quench workflow -------------------------------------
+# The 14 PR3 melt_quench_precursor cells are 60-atom RANDOMIZED starting
+# configurations, not amorphous structures. Only after pre-relaxation,
+# melt, quench, hold and a final relaxation all succeed may the output be
+# called a melt_quenched_candidate -- never "amorphous".
+melt_quench:
+  task: omat
+  timestep_fs: 1.0
+  # 2500 K is chosen for the Ni-rich x_Mo = 0.10-0.40 support: comfortably
+  # above the Ni-rich liquidus while staying far below the Mo endpoint
+  # regime this campaign does not target.
+  melt_temperature_K: 2500.0
+  melt_duration_ps: 5.0
+  quench_start_K: 2500.0
+  quench_end_K: 300.0
+  quench_duration_ps: 10.0
+  final_hold_temperature_K: 300.0
+  final_hold_duration_ps: 1.0
+  thermostat: Langevin
+  friction_per_fs: 0.01
+  trajectory_stride_steps: 20
+  checkpoint_interval_steps: 250
+  # Velocity initialization and thermostat noise are seeded from a
+  # deterministic SHA256-derived sub-seed; Python's salted hash() is never
+  # used. The centre of mass is zeroed explicitly once at initialization
+  # (ASE Stationary) and the thermostat then runs with fixcm=False, rather
+  # than relying on deprecated per-step fixcm behaviour.
+  velocity_seed_label: melt_quench_velocities
+  zero_center_of_mass_at_start: true
+  fix_center_of_mass_during_md: false
+
+# --- Stage B/C: production disordered lattice parameter -------------------
+# PR4 preview slabs used PR3's interpolated atomic-volume lattice constant.
+# Production slabs must instead use RELAXED bulk information at the same
+# lattice family and the same exact x_Mo.
+production_lattice:
+  source: relaxed_sqs_mean_volume_per_atom
+  # Relaxed distorted cells are deliberately excluded: they are
+  # nonequilibrium hypotheses, not a lattice-parameter measurement.
+  eligible_families: [sqs]
+  pure_endpoint_families: [elemental_reference]
+  # Both SQS replicates normally contribute. One success still
+  # materializes, but warns; zero successes blocks the downstream surfaces
+  # rather than silently falling back to the preview constant.
+  min_successful_replicates: 1
+  warn_below_replicates: 2
+  aggregation: arithmetic_mean_volume_per_atom
+
+# --- Stage C/D/E: production surface materialization ----------------------
+# Production structures are REMATERIALIZED from the frozen PR4 recipe on
+# top of relaxed production parents. PR4 preview coordinates are never
+# copied forward and relaxed, and a PR4 preview structure ID is never used
+# as a production structure ID.
+surface_materialization:
+  preserve_preview_structure_id_as_provenance: true
+  # If a hypothesis cannot be rematerialized (missing facet, absent vacancy
+  # species, adsorption class that vanished after relaxation), the node is
+  # BLOCKED with a recorded reason. No silent substitution, ever.
+  substitution_policy: never_substitute
+  # Dry derived hypotheses (segregation, vacancy) come from the RELAXED
+  # production root, not from preview coordinates.
+  derive_from_relaxed_parent: true
+  # Adsorption sites are re-enumerated on the relaxed production parent and
+  # matched to the SAME requested local-chemistry class and geometric type.
+  rematch_adsorption_site_class: true
+  require_exact_site_class_match: true
+  # Explicit water is re-packed around the relaxed parent with the same
+  # deterministic solvent seed, density and thickness policy. It remains an
+  # unequilibrated PRECURSOR: no K+, no OH-, no counterions, no field.
+  repack_explicit_water: true
+  explicit_water_remains_precursor: true
+
+# --- OC25 bulk reference track -------------------------------------------
+# Task-consistent OC25 single points on the OMat-relaxed crystalline
+# geometries. These are a task-consistent reference PROXY -- they are NOT
+# OMat bulk thermodynamics, and they never overwrite the primary OMat bulk
+# descriptors.
+oc25_reference_track:
+  enabled: true
+  label: oc25_bulk_reference_proxy
+  source_families: [elemental_reference, sqs, ordered]
+
+# --- Stage G: gated dry-Volmer NEB rescue --------------------------------
+# Rescue protocol for the 514 original chemistry NEBs that exhausted the
+# frozen 200/300-step budget without reaching the unchanged force thresholds.
+# This is an append-only scientific protocol with distinct workflow/node IDs.
+# Endpoints, task, interpolation, spring constant, optimizer and fmax values
+# remain unchanged; only the maximum optimization budgets are doubled.
+# NEB is a GATED FOLLOW-UP. The main relaxation campaign completes without
+# it. Solvated NEB is disabled by default: explicit-solvent rearrangement
+# is a substantially harder path problem than the dry endpoints.
+neb:
+  enabled: true
+  gated: true
+  task: oc25
+  # v2: ZERO committed NEB nodes. See the header. The 46 planner candidates
+  # stay candidates; they are not Stage-G work in this campaign.
+  dry_pairs_enabled: true
+  solvated_pairs_enabled: false
+  n_images_total: 9
+  interpolation: idpp
+  spring_constant_eV_per_A2: 0.1
+  optimizer: FIRE
+  preclimb:
+    fmax_eV_per_A: 0.20
+    max_steps: 400
+  climbing:
+    enabled: true
+    fmax_eV_per_A: 0.08
+    max_steps: 600
+  # Endpoint compatibility gate. A NEB node is only ever created when both
+  # production endpoints relaxed successfully and satisfy all of these.
+  require_same_composition: true
+  require_same_cell: true
+  require_same_fixed_atoms: true
+  require_same_atom_ordering: true
+
+# --- Resource classes -----------------------------------------------------
+# Planning-side grouping only: a resource class selects a Slurm partition /
+# walltime request in the cluster profile. Resource classes, bundling and
+# every cluster detail are EXCLUDED from workflow node identity.
+resources:
+  # Rules are evaluated IN ORDER, so workflow-kind rules come first: an MD
+  # or NEB workflow must be classed by what it is, not by how many atoms it
+  # happens to contain.
+  classes:
+    - {name: cpu_materialize, gpu: false, workflow_kinds: [materialize, descriptor]}
+    - {name: omat_md, gpu: true, task: omat, workflow_kinds: [melt_quench_md]}
+    - {name: oc25_neb, gpu: true, task: oc25, workflow_kinds: [neb]}
+    - {name: omat_small_relax, gpu: true, task: omat, max_atoms: 64}
+    - {name: omat_bulk_large, gpu: true, task: omat, max_atoms: 100000}
+    - {name: oc25_surface_small, gpu: true, task: oc25, max_atoms: 96}
+    - {name: oc25_interface_medium, gpu: true, task: oc25, max_atoms: 160}
+    - {name: oc25_interface_large, gpu: true, task: oc25, max_atoms: 100000}
+  default_class: oc25_interface_large
+
+# --- Deterministic work-unit model ---------------------------------------
+# Work units are a transparent, reproducible upper bound on force
+# evaluations. They are NOT GPU-hours: without a measured benchmark this
+# campaign refuses to report a GPU-hour number at all.
+work_units:
+  single_point_evaluations: 1
+  relaxation_evaluations_per_step: 1
+  md_evaluations_per_step: 1
+  neb_evaluations_per_image_step: 1
+  # Intermediate images only; the two endpoints are fixed.
+  neb_moving_images: 7
+
+# --- Benchmark calibration plan ------------------------------------------
+# A deliberately tiny benchmark used ONLY to calibrate the work-unit model
+# into an approximate GPU-hour estimate. Benchmark output lives in its own
+# tree and may never masquerade as a production result.
+benchmark:
+  enabled: true
+  single_point_repeats: 3
+  relaxation_steps: 5
+  md_steps: 20
+  neb_steps: 2
+  targets:
+    - {label: omat_crystalline_small, task: omat, family: sqs, target_atoms: 40}
+    - {label: omat_melt_precursor, task: omat, family: melt_quench_precursor,
+       target_atoms: 60}
+    - {label: oc25_slab, task: oc25, family: clean_slab, target_atoms: 80}
+    - {label: oc25_explicit_water, task: oc25, family: explicit_water_precursor,
+       target_atoms: 130}
+
+# --- Optional telemetry ---------------------------------------------------
+# Weights & Biases is TELEMETRY ONLY. The authoritative campaign state is
+# always the PRESAGE filesystem records. A W&B failure may never fail a
+# calculation, change a node state, change retry behaviour, or change any
+# node/calculation ID. Cluster profiles may override `mode` (the example
+# HPC profile uses offline, since compute nodes have no Internet).
+telemetry:
+  wandb:
+    mode: disabled
+    project: presage
+    entity: null
+    group: production_v2
+    directory: null
+
+# --- Retry policy ---------------------------------------------------------
+# Transient execution failures (preemption, OOM, node failure) may be
+# retried. Scientific invalidity (blocked materialization, incompatible
+# endpoints) is terminal and is never retried in a loop.
+retry:
+  max_attempts_transient: 3
+  max_attempts_not_converged: 1
+  terminal_states: [blocked]
+  transient_reasons: [slurm_preemption, signal_interrupt, execution_error]

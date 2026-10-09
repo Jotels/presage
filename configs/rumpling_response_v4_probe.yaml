@@ -1,0 +1,149 @@
+# Companion scientific scope for scripts/build_rumpling_response_v4.py.
+#
+# This file is read through the same anti-leakage InputLedger as the main
+# ordering config and its SHA256 is therefore frozen in campaign provenance.
+schema_version: 1
+
+probe_tiers: [core]
+
+# The expensive catalytic arm uses the canonical structurally selected
+# representative (rep0) from every A-H class. The clean ordering landscape in
+# the main config separately keeps three representatives/class.
+probe_swap_classes: [A, B, C, D, E, F, G, H]
+# Rep0 of every class gets the full catalytic/environment suite. Because E/H
+# are the two classes implicated by the historical analysis, their second
+# independent structural representatives get the same suite as a built-in
+# robustness check.
+probe_representative_indices_by_class:
+  A: [0]
+  B: [0]
+  C: [0]
+  D: [0]
+  E: [0, 1]
+  F: [0]
+  G: [0]
+  H: [0, 1]
+include_parent: true
+
+# Dry Volmer uses the inherited PR4 pair selector:
+#   initial = adsorbed intact H2O*
+#   final   = co-adsorbed H* + OH*
+# Two dry pairs/state are requested in the main campaign config.
+
+# Add isolated H* and OH* at the SAME first Volmer pair's sites so later
+# structural analysis can separate H, OH, coadsorption and H2O effects.
+single_adsorbates:
+  enabled: true
+  volmer_pair_index: 0
+  species:
+    H: h_site
+    OH: water_site
+
+# Apply O-covered + explicit-water environment arms to every probed state,
+# rather than only parent / enriched / depleted representatives.
+environment_on_all_probe_states: true
+
+# Scientific analysis axes that this one-shot raw-data campaign is intended
+# to support after execution. They do not affect node construction.
+intended_posthoc_axes:
+  - composition_resolved_rumpling_landscape
+  - vertical_vs_lateral_ordering_susceptibility
+  - depth_resolved_top_second_deeper_response
+  - local_vs_global_rumpling_and_displacement_fields
+  - ordering_energy_vs_rumpling_coupling
+  - dry_H2O_vs_H_plus_OH_rumpling
+  - isolated_H_vs_isolated_OH_rumpling
+  - oxygen_coverage_dependence
+  - explicit_water_packing_dependence
+  - solvated_volmer_initial_vs_final_response
+  - lattice_and_facet_generalization
+
+
+# Dedicated extended-depth arm. The normal inherited slabs have five metal
+# layers with the bottom two fixed, so "deeper" otherwise means only the third
+# mobile layer. This arm builds 10-layer slabs (bottom two fixed, eight mobile)
+# and explicitly swaps every pair of mobile layer depths in both Mo-up and
+# Mo-down directions. Two deterministic lateral realizations (nearest/farthest
+# valid pair) are retained when available.
+deep_slab_arm:
+  enabled: true
+  size: [4, 4, 10]
+  expected_metal_atoms: 160
+  fixed_layer_count: 2
+  layouts: 1
+  x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+  facets:
+    - {lattice: fcc, miller: [1, 1, 1]}
+    - {lattice: bcc, miller: [1, 1, 0]}
+  layer_pair_policy: all_mobile_layer_pairs
+  directions: [Mo_up, Mo_down]
+  representatives_per_layer_pair_direction: 2
+  representative_policy: nearest_and_farthest_pair
+  catalytic_probes: false
+
+
+# Targeted energetic cost-of-rumpling arm.
+#
+# For each selected fully relaxed state, rebuild the SAME structure while
+# scaling only the tracked top-metal z deviations from their mean plane:
+#
+#   amplitude 1.0 = the unconstrained fully relaxed state (already exists)
+#   amplitude 0.5 = half the relaxed rumpling amplitude, top-metal z fixed
+#   amplitude 0.0 = perfectly planar top-metal layer, top-metal z fixed
+#
+# x/y motion of the top layer, all mobile subsurface atoms, adsorbates and
+# solvent remain free.  Therefore:
+#
+#   E(a=0)-E(a=1)    = stabilization from allowing out-of-plane top-layer
+#                      corrugation plus its coupled relaxation response.
+#   E(a=0.5)         = a second point from which an effective rumpling
+#                      stiffness / anharmonicity proxy can be estimated.
+#
+# This arm is intentionally targeted rather than multiplying every v4 state.
+rumpling_energy_arm:
+  enabled: true
+  amplitudes: [0.0, 0.5]
+
+  # Dense dry arm: all dense compositions, two independent parent layouts,
+  # parent plus both structural realizations of E/H.
+  dense_dry:
+    layouts: [0, 1]
+    states:
+      parent: [0]
+      E: [0, 1]
+      H: [0, 1]
+    contexts:
+      - clean
+      - dry_volmer_initial_pair0
+      - dry_volmer_final_pair0
+      - isolated_H_pair0
+      - isolated_OH_pair0
+
+  # Sparse environment arm: enough points to ask whether the energetic cost
+  # of rumpling itself changes under O coverage / explicit solvent without
+  # spending another full Cartesian campaign.
+  environment:
+    x_Mo: [0.10, 0.20, 0.30, 0.40, 0.50, 0.60, 0.70, 0.80, 0.90]
+    layouts: [0]
+    states:
+      parent: [0]
+      E: [0]
+      H: [0]
+    amplitudes: [0.0]
+    contexts:
+      - oxygen_low
+      - oxygen_high
+      - solvated_clean_pack0
+      - solvated_volmer_initial_pair0_pack0
+      - solvated_volmer_final_pair0_pack0
+
+# No further GPU calculations are needed for these analyses because the full
+# relaxed coordinates are already retained:
+#   * species-resolved Ni/Mo rumpling
+#   * RMS / max / skewness / peak-to-peak z displacement
+#   * local displacement field versus distance from the ordering perturbation
+#   * lateral localization length / decay
+#   * layer-resolved displacement propagation
+#   * correlation between local Ni/Mo coordination and z response
+#   * clean-to-adsorbate and dry-to-solvated differential displacement fields
+# These are post-hoc geometry descriptors, not additional UMA jobs.
